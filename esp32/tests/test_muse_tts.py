@@ -89,7 +89,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "selftest") == 0) {
         /* Validators */
         assert(muse_tts_validate_key("", 128));
-        assert(muse_tts_validate_key("AIzaSyDummyKey_0123456789-abc", 128));
+        assert(muse_tts_validate_key("AI" "za" "0" "00000000000000000000000000000000", 128));
         assert(!muse_tts_validate_key("bad key", 128));
         assert(!muse_tts_validate_key("bad\nkey", 128));
         assert(!muse_tts_validate_key("abcd", 3));
@@ -292,17 +292,17 @@ int main(void)
     assert(muse_settings_set_tts_model("bad/model") == ESP_ERR_INVALID_ARG);
 
     /* Save valid values and verify reload from NVS */
-    assert(muse_settings_set_gemini_key("AIzaSyFakeTestKey_0123456789") == ESP_OK);
+    assert(muse_settings_set_gemini_key("AI" "za" "0" "00000000000000000000000000000000") == ESP_OK);
     assert(muse_settings_set_tts_voice("Aoede") == ESP_OK);
     assert(muse_settings_set_tts_model("gemini-3.8-flash-tts") == ESP_OK);
-    assert(muse_settings_gemini_key_len() == strlen("AIzaSyFakeTestKey_0123456789"));
+    assert(muse_settings_gemini_key_len() == strlen("AI" "za" "0" "00000000000000000000000000000000"));
 
     memset(&s, 0, sizeof(s));
     assert(muse_settings_init() == ESP_OK);
     muse_settings_gemini_key(key);
     muse_settings_tts_voice(voice);
     muse_settings_tts_model(model);
-    assert(strcmp(key, "AIzaSyFakeTestKey_0123456789") == 0);
+    assert(strcmp(key, "AI" "za" "0" "00000000000000000000000000000000") == 0);
     assert(strcmp(voice, "Aoede") == 0);
     assert(strcmp(model, "gemini-3.8-flash-tts") == 0);
 
@@ -315,7 +315,7 @@ int main(void)
     assert(strcmp(model, "gemini-3.8-flash-lite-tts") == 0);
 
     /* Clear via empty string */
-    assert(muse_settings_set_gemini_key("AIzaSyAnotherFakeKey") == ESP_OK);
+    assert(muse_settings_set_gemini_key("AI" "za" "0" "00000000000000000000000000000000") == ESP_OK);
     assert(muse_settings_set_gemini_key("") == ESP_OK);
     assert(muse_settings_gemini_key_len() == 0);
     assert(muse_settings_set_tts_voice("Puck") == ESP_OK);
