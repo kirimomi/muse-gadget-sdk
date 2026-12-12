@@ -32,6 +32,9 @@
 #include "muse_link.h"
 #include "muse_owner_keys.h"
 #include "muse_server_hosts.h"
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts_core.h"
+#endif
 
 static const char *TAG = "muse_settings";
 
@@ -39,6 +42,18 @@ static const char *TAG = "muse_settings";
 #define DEFAULT_HOST "hatch.metaaivm.com"
 #define TEXT_SIZE_KEY "text_sz5"     /* MUSE_TEXT_*; "text_size" had three */
 #define TEXT_SIZE_UNSET 0xff
+#if CONFIG_MUSE_GEMINI_TTS
+#ifdef CONFIG_MUSE_GEMINI_TTS_MODEL
+#define DEFAULT_TTS_MODEL CONFIG_MUSE_GEMINI_TTS_MODEL
+#else
+#define DEFAULT_TTS_MODEL "gemini-3.8-flash-lite-tts"
+#endif
+#ifdef CONFIG_MUSE_GEMINI_TTS_VOICE
+#define DEFAULT_TTS_VOICE CONFIG_MUSE_GEMINI_TTS_VOICE
+#else
+#define DEFAULT_TTS_VOICE "Kore"
+#endif
+#endif
 
 static struct {
     uint8_t volume;
@@ -58,6 +73,11 @@ static struct {
     char host[MUSE_HOST_MAX + 1];
     char vm[MUSE_VM_MAX + 1];
     char token[MUSE_TOKEN_MAX + 1];
+#if CONFIG_MUSE_GEMINI_TTS
+    char gemini_key[MUSE_GEMINI_KEY_MAX + 1];
+    char tts_voice[MUSE_TTS_VOICE_MAX + 1];
+    char tts_model[MUSE_TTS_MODEL_MAX + 1];
+#endif
 } s = {
     .volume = CONFIG_MUSE_DEFAULT_VOLUME,
     .speaker_on = true,
@@ -70,6 +90,10 @@ static struct {
     .text_size = TEXT_SIZE_UNSET,
     .wifi_on = true,
     .host = DEFAULT_HOST,
+#if CONFIG_MUSE_GEMINI_TTS
+    .tts_voice = DEFAULT_TTS_VOICE,
+    .tts_model = DEFAULT_TTS_MODEL,
+#endif
 };
 
 static SemaphoreHandle_t s_lock;
@@ -256,6 +280,22 @@ esp_err_t muse_settings_init(void)
         memset(s.token, 0, sizeof(s.token));
     }
     s.token[MUSE_TOKEN_MAX] = '\0';
+#if CONFIG_MUSE_GEMINI_TTS
+    size_t gkey_n = sizeof(s.gemini_key);
+    if (nvs_get_str(s_nvs, MUSE_SETTINGS_KEY_GEMINI_KEY, s.gemini_key, &gkey_n) != ESP_OK ||
+        !muse_tts_validate_key(s.gemini_key, MUSE_GEMINI_KEY_MAX)) {
+        memset(s.gemini_key, 0, sizeof(s.gemini_key));
+    }
+    s.gemini_key[MUSE_GEMINI_KEY_MAX] = '\0';
+    load_str(MUSE_SETTINGS_KEY_TTS_VOICE, s.tts_voice, sizeof(s.tts_voice));
+    if (!s.tts_voice[0] || !muse_tts_validate_ident(s.tts_voice, MUSE_TTS_VOICE_MAX)) {
+        strlcpy(s.tts_voice, DEFAULT_TTS_VOICE, sizeof(s.tts_voice));
+    }
+    load_str(MUSE_SETTINGS_KEY_TTS_MODEL, s.tts_model, sizeof(s.tts_model));
+    if (!s.tts_model[0] || !muse_tts_validate_ident(s.tts_model, MUSE_TTS_MODEL_MAX)) {
+        strlcpy(s.tts_model, DEFAULT_TTS_MODEL, sizeof(s.tts_model));
+    }
+#endif
 
     s.volume = clampi(s.volume, 0, 100);
     s.mic_gain = clampi(s.mic_gain, 0, MUSE_MIC_GAIN_MAX);
@@ -263,6 +303,9 @@ esp_err_t muse_settings_init(void)
     ESP_LOGI(TAG, "vol %d%s, mic %d dB, bright %d, sleep %ds, wifi %s (%s), ble %s, muse %s",
              s.volume, s.speaker_on ? "" : " (speaker off)", s.mic_gain, s.brightness, s.sleep_s, s.wifi_on ? "on" : "off",
              "network saved by Link", s.ble_on ? "on" : "off", s.token[0] ? "token set" : "no token");
+#if CONFIG_MUSE_GEMINI_TTS
+    ESP_LOGI(TAG, "gemini tts: %s, voice %s, model %s", s.gemini_key[0] ? "key set" : "no key", s.tts_voice, s.tts_model);
+#endif
     return ESP_OK;
 }
 
@@ -777,6 +820,138 @@ void muse_settings_set_photo_notes(bool on)
 }
 #endif
 
+#if CONFIG_MUSE_GEMINI_TTS
+void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1])
+{
+    LOCKED(strlcpy(out, s.gemini_key, MUSE_GEMINI_KEY_MAX + 1));
+}
+
+size_t muse_settings_gemini_key_len(void)
+{
+    size_t n;
+    LOCKED(n = strlen(s.gemini_key));
+    return n;
+}
+
+esp_err_t muse_settings_set_gemini_key(const char *key)
+{
+    const char *k = key ? key : "";
+    if (!muse_tts_validate_key(k, MUSE_GEMINI_KEY_MAX)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        if (!k[0]) {
+            err = nvs_erase_key(s_nvs, MUSE_SETTINGS_KEY_GEMINI_KEY);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                err = ESP_OK;
+            } else if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+            if (err == ESP_OK) {
+                memset(s.gemini_key, 0, sizeof(s.gemini_key));
+            }
+        } else {
+            err = nvs_set_str(s_nvs, MUSE_SETTINGS_KEY_GEMINI_KEY, k);
+            if (err == ESP_ERR_NVS_REMOVE_FAILED) {
+                err = ESP_OK;
+            }
+            if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+            if (err == ESP_OK) {
+                memset(s.gemini_key, 0, sizeof(s.gemini_key));
+                strlcpy(s.gemini_key, k, sizeof(s.gemini_key));
+            }
+        }
+    });
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "gemini tts key not saved: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "gemini tts key %s", k[0] ? "saved" : "cleared");
+    }
+    return err;
+}
+
+void muse_settings_tts_voice(char out[MUSE_TTS_VOICE_MAX + 1])
+{
+    LOCKED(strlcpy(out, s.tts_voice, MUSE_TTS_VOICE_MAX + 1));
+}
+
+esp_err_t muse_settings_set_tts_voice(const char *voice)
+{
+    const char *v = voice ? voice : "";
+    if (!muse_tts_validate_ident(v, MUSE_TTS_VOICE_MAX)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        if (!v[0]) {
+            err = nvs_erase_key(s_nvs, MUSE_SETTINGS_KEY_TTS_VOICE);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                err = ESP_OK;
+            } else if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+            if (err == ESP_OK) {
+                strlcpy(s.tts_voice, DEFAULT_TTS_VOICE, sizeof(s.tts_voice));
+            }
+        } else {
+            err = nvs_set_str(s_nvs, MUSE_SETTINGS_KEY_TTS_VOICE, v);
+            if (err == ESP_ERR_NVS_REMOVE_FAILED) {
+                err = ESP_OK;
+            }
+            if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+            if (err == ESP_OK) {
+                strlcpy(s.tts_voice, v, sizeof(s.tts_voice));
+            }
+        }
+    });
+    return err;
+}
+
+void muse_settings_tts_model(char out[MUSE_TTS_MODEL_MAX + 1])
+{
+    LOCKED(strlcpy(out, s.tts_model, MUSE_TTS_MODEL_MAX + 1));
+}
+
+esp_err_t muse_settings_set_tts_model(const char *model)
+{
+    const char *m = model ? model : "";
+    if (!muse_tts_validate_ident(m, MUSE_TTS_MODEL_MAX)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        if (!m[0]) {
+            err = nvs_erase_key(s_nvs, MUSE_SETTINGS_KEY_TTS_MODEL);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                err = ESP_OK;
+            } else if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+            if (err == ESP_OK) {
+                strlcpy(s.tts_model, DEFAULT_TTS_MODEL, sizeof(s.tts_model));
+            }
+        } else {
+            err = nvs_set_str(s_nvs, MUSE_SETTINGS_KEY_TTS_MODEL, m);
+            if (err == ESP_ERR_NVS_REMOVE_FAILED) {
+                err = ESP_OK;
+            }
+            if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+            if (err == ESP_OK) {
+                strlcpy(s.tts_model, m, sizeof(s.tts_model));
+            }
+        }
+    });
+    return err;
+}
+#endif
+
 /* An owner change: the live server, VM and token Muse talks to go now, so its session with the last owner's VM ends
  * (MUSE_SETTING_HATCH) before a new owner's setup completes. Their records went with the rest (main/owner_data.c);
  * everything else this file holds goes at the restart that follows. */
@@ -787,6 +962,11 @@ void muse_settings_forget_owner(void)
             strlcpy(s.host, DEFAULT_HOST, sizeof(s.host));
             s.vm[0] = '\0';
             memset(s.token, 0, sizeof(s.token));
+#if CONFIG_MUSE_GEMINI_TTS
+            memset(s.gemini_key, 0, sizeof(s.gemini_key));
+            strlcpy(s.tts_voice, DEFAULT_TTS_VOICE, sizeof(s.tts_voice));
+            strlcpy(s.tts_model, DEFAULT_TTS_MODEL, sizeof(s.tts_model));
+#endif
         });
     }
     s.developer = false;

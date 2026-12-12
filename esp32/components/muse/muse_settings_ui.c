@@ -314,6 +314,10 @@ static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
 #endif
+#if CONFIG_MUSE_GEMINI_TTS
+static lv_obj_t *s_tts_key, *s_tts_voice;
+static int64_t s_tts_key_bad_us, s_tts_voice_bad_us;
+#endif
 
 /* Sleep page. */
 /* The timeout choices; 2 min is the desk boards' default (muse_settings.c). */
@@ -1873,6 +1877,32 @@ static void on_photo_sw(lv_event_t *e)
 }
 #endif
 
+#if CONFIG_MUSE_GEMINI_TTS
+static void on_tts_key_done(const char *text)
+{
+    s_tts_key_bad_us = muse_settings_set_gemini_key(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_tts_key(lv_event_t *e)
+{
+    (void)e;
+    open_text("Gemini API key", "", true, MUSE_GEMINI_KEY_MAX, "Empty clears the key", on_tts_key_done, s_sound);
+}
+
+static void on_tts_voice_done(const char *text)
+{
+    s_tts_voice_bad_us = muse_settings_set_tts_voice(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_tts_voice(lv_event_t *e)
+{
+    (void)e;
+    char voice[MUSE_TTS_VOICE_MAX + 1];
+    muse_settings_tts_voice(voice);
+    open_text("TTS voice", voice, false, MUSE_TTS_VOICE_MAX, "Empty for default", on_tts_voice_done, s_sound);
+}
+#endif
+
 static void on_volume(lv_event_t *e)
 {
     int v = lv_slider_get_value(s_vol_sl);
@@ -2006,6 +2036,13 @@ static void build_sound_page(lv_obj_t *tile)
     switch_row(list, "Photo with voice notes", muse_settings_photo_notes(), on_photo_sw);
     note(list, "Holding the talk button also takes a photo, which goes to Muse with your voice note.");
 #endif
+#if CONFIG_MUSE_GEMINI_TTS
+    if (muse_board->audio_init) {
+        row(list, NULL, "Gemini TTS key", &s_tts_key, on_tts_key, NULL);
+        row(list, NULL, "TTS voice", &s_tts_voice, on_tts_voice, NULL);
+        note(list, "Set a Gemini API key here or over USB (>tts.key=...) to read replies aloud. Clear it to show text only.");
+    }
+#endif
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
     set_val(s_gain_val, "%d dB", muse_settings_mic_gain() / 3 * 3);
 }
@@ -2039,6 +2076,26 @@ static void tick_sound(void)
         lv_slider_set_value(s_vol_sl, muse_settings_volume(), LV_ANIM_OFF);
         set_val(s_vol_val, "%d%%", muse_settings_volume());
     }
+#if CONFIG_MUSE_GEMINI_TTS
+    if (s_tts_key) {
+        if (s_tts_key_bad_us && esp_timer_get_time() - s_tts_key_bad_us < 5000000) {
+            set_text(s_tts_key, "Invalid");
+        } else {
+            s_tts_key_bad_us = 0;
+            set_text(s_tts_key, muse_settings_gemini_key_len() ? "Set" : "Not set");
+        }
+    }
+    if (s_tts_voice) {
+        if (s_tts_voice_bad_us && esp_timer_get_time() - s_tts_voice_bad_us < 5000000) {
+            set_text(s_tts_voice, "Invalid");
+        } else {
+            s_tts_voice_bad_us = 0;
+            char voice[MUSE_TTS_VOICE_MAX + 1];
+            muse_settings_tts_voice(voice);
+            set_text(s_tts_voice, voice[0] ? voice : "Default");
+        }
+    }
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     return;
 #endif

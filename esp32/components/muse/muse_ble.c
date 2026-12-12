@@ -110,11 +110,17 @@ static int build_status(char *out, size_t len)
                     "\"wifi\":{\"on\":%s,\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d},"
                     "\"hatch\":{\"host\":\"%s\",\"vm\":\"%s\",\"token\":%s,\"state\":\"%s\"},"
                     "\"link\":{\"paired\":%s,\"state\":\"%s\"},"
+#if CONFIG_MUSE_GEMINI_TTS
+                    "\"tts\":%s,"
+#endif
                     "\"volume\":%d,\"speaker\":%s,\"mic_gain\":%d,\"brightness\":%d,\"sleep\":%d,\"last\":\"%s\"}",
                     s_name, esp_app_get_description()->version, p.battery_pct,
                     muse_settings_wifi_on() ? "true" : "false", wifi_state_name(w.state), ssid_e, w.ip, w.rssi,
                     host_e, vm_e, muse_settings_hatch_token_len() ? "true" : "false", muse_hatch_state_name(h.state),
                     muse_link_hatch_linked() ? "true" : "false", muse_link_state_name(muse_link_state()),
+#if CONFIG_MUSE_GEMINI_TTS
+                    muse_settings_gemini_key_len() ? "true" : "false",
+#endif
                     muse_settings_volume(), muse_settings_speaker_on() ? "true" : "false",
                     muse_settings_mic_gain(), muse_settings_brightness(),
                     muse_settings_sleep_s(), last_e);
@@ -217,7 +223,7 @@ static void forget_link_secrets(void)
 static void report(const char *cmd, const char *v, const char *res)
 {
     bool secret = !strcmp(cmd, "wifi.pass") || !strncmp(cmd, "hatch.token", 11) ||
-                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy");
+                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy") || !strcmp(cmd, "tts.key");
     snprintf(s_last, sizeof(s_last), "%s: %s", cmd, res);
     ESP_LOGI(TAG, "cmd %s%s%s -> %s", cmd, secret ? "" : "=", secret ? "" : v, res);
     muse_state_poke();
@@ -337,6 +343,25 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         muse_settings_set_lift_wake(n);
     } else if (!strcmp(cmd, "motion.quiet") && parse_int(v, 0, 1, &n)) {
         muse_settings_set_face_down_quiet(n);
+#endif
+#if CONFIG_MUSE_GEMINI_TTS
+    } else if (!strcmp(cmd, "tts.key")) {
+        esp_err_t err = muse_settings_set_gemini_key(v);
+        if (err != ESP_OK) {
+            res = err == ESP_ERR_INVALID_ARG ? "error: invalid key" : "error: key not saved";
+        } else {
+            res = v[0] ? "ok: saved" : "ok: cleared";
+        }
+    } else if (!strcmp(cmd, "tts.voice")) {
+        esp_err_t err = muse_settings_set_tts_voice(v);
+        if (err != ESP_OK) {
+            res = err == ESP_ERR_INVALID_ARG ? "error: invalid voice" : "error: voice not saved";
+        }
+    } else if (!strcmp(cmd, "tts.model")) {
+        esp_err_t err = muse_settings_set_tts_model(v);
+        if (err != ESP_OK) {
+            res = err == ESP_ERR_INVALID_ARG ? "error: invalid model" : "error: model not saved";
+        }
 #endif
     } else {
         res = "error: unknown command or bad value";

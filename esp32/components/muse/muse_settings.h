@@ -41,6 +41,9 @@
 #define MUSE_HOST_MAX 63
 #define MUSE_VM_MAX 63
 #define MUSE_TOKEN_MAX 1023
+#define MUSE_GEMINI_KEY_MAX 128
+#define MUSE_TTS_VOICE_MAX 31
+#define MUSE_TTS_MODEL_MAX 63
 
 #define MUSE_MIC_GAIN_MAX 36      /* dB; ES7210 PGA, applied in 3 dB steps */
 #define MUSE_MIC_GAIN_TUNED 30    /* dB; the default Settings gain, the boards' tuned capture gain */
@@ -221,3 +224,15 @@ bool muse_settings_set_hatch_host(const char *host);
 void muse_settings_set_hatch_vm(const char *vm);
 /* append=true adds to the stored token (for chunked BLE writes). */
 esp_err_t muse_settings_set_hatch_token(const char *token, bool append);
+
+#if CONFIG_MUSE_GEMINI_TTS
+/* Gemini TTS settings (CONFIG_MUSE_GEMINI_TTS): kept in RAM for PSRAM-stack
+ * callers and persisted in NVS under MUSE_SETTINGS_NS (wiped on owner change). */
+void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1]);
+size_t muse_settings_gemini_key_len(void);
+esp_err_t muse_settings_set_gemini_key(const char *key);
+void muse_settings_tts_voice(char out[MUSE_TTS_VOICE_MAX + 1]);
+esp_err_t muse_settings_set_tts_voice(const char *voice);
+void muse_settings_tts_model(char out[MUSE_TTS_MODEL_MAX + 1]);
+esp_err_t muse_settings_set_tts_model(const char *model);
+#endif

@@ -94,6 +94,9 @@ extern "C" {
 #if CONFIG_MUSE_RESEND_NOTES
 #include "muse_resend.h"
 #endif
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts.h"
+#endif
 
 #include "noise_device_key_attestation.h"
 #include "noise_device_key_auth.h"
@@ -331,6 +334,9 @@ struct turn_t {
     /* TTS */
     int tts_msg;             /* message being fetched (or shown, speaker off), or -1 */
     bool silent;             /* speaker off: tts_msg is paced by silence, not fetched */
+#if CONFIG_MUSE_GEMINI_TTS
+    bool tts_gemini;         /* tts_msg is streaming from Gemini TTS */
+#endif
     uint8_t *mp3;            /* MP3_BUF */
     size_t mp3_len;
     bool mp3_ended;
@@ -1372,6 +1378,10 @@ static void turn_finish(void)
     s_turn.dict_id = s_turn.chat_id = 0;
     s_turn.tts_msg = -1;
     s_turn.silent = false;
+#if CONFIG_MUSE_GEMINI_TTS
+    muse_tts_cancel();
+    s_turn.tts_gemini = false;
+#endif
     s_turn.mp3_len = 0;
 #if CONFIG_MUSE_PHOTO_NOTES
     free(s_turn.photo);   /* never sent: the note was cancelled, failed or replaced */
@@ -2626,6 +2636,33 @@ static void start_tts(void)
         if (m.tts != TTS_QUEUED) {
             continue;
         }
+#if CONFIG_MUSE_GEMINI_TTS
+        bool can_speak = !s_turn.text && s_turn.texts && m.len > 0 &&
+                         muse_settings_speaker_on() && muse_settings_volume() > 0 &&
+                         muse_settings_gemini_key_len() > 0 && muse_wifi_connected();
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+        if (s_turn.ui_text) {
+            can_speak = false;
+        }
+#endif
+        if (can_speak) {
+            const char *text = s_turn.texts + i * TEXT_MAX;
+            size_t tlen = CAPTION_LEN(text);
+            if (tlen > 0 && muse_tts_start(text, tlen)) {
+                m.pcm_start = s_turn.pcm_out;
+                m.pcm_frames = 0;
+                m.tts = TTS_ACTIVE;
+                s_turn.tts_msg = i;
+                s_turn.silent = false;
+                s_turn.tts_gemini = true;
+                s_turn.down_rate = 0;
+                mark(M_TTS);
+                ESP_LOGI(TAG, "speaking message %s via Gemini TTS (%u bytes)", m.id, (unsigned)tlen);
+                show_reply_start(m);
+                return;
+            }
+        }
+#endif
         /*
          * Replies are text, shown at reading pace: silence in place of speech
          * paces the captions and ends the turn. To speak them instead, send
@@ -2733,6 +2770,65 @@ static void pace_silently(void)
     }
 }
 
+#if CONFIG_MUSE_GEMINI_TTS
+/* Drains decoded PCM from Gemini TTS, resamples to MIC_RATE, and feeds s_out. */
+static void decode_gemini_tts(void)
+{
+    /* Read status before draining: once the worker reports DONE, no more PCM
+     * will be queued for this job, so draining until empty is complete. */
+    muse_tts_status_t st = muse_tts_status();
+    enum { IN_CHUNK = 256, OUT_ROOM = 520 };
+    bool drained = false;
+    while (xStreamBufferSpacesAvailable(s_out) >= OUT_ROOM * sizeof(int16_t)) {
+        int rate = 0;
+        size_t samples = muse_tts_read_pcm(s_pcm, IN_CHUNK, &rate);
+        if (!samples) {
+            drained = true;
+            break;
+        }
+        if (rate <= 0) {
+            rate = 24000;
+        }
+        size_t n;
+        const int16_t *out;
+        if (rate == MIC_RATE) {
+            out = s_pcm;
+            n = samples;
+        } else {
+            if (s_turn.down_rate != rate) {
+                ESP_LOGI(TAG, "Gemini TTS audio: %d Hz -> %d Hz", rate, MIC_RATE);
+                s_turn.down_rate = rate;
+                resampler_init(&s_turn.down, rate, MIC_RATE);
+            }
+            n = resample(&s_turn.down, s_pcm, samples, s_pcm16);
+            out = s_pcm16;
+        }
+        if (n && s_turn.gen == s_gen.load()) {
+            mark(M_AUDIO);
+            xStreamBufferSend(s_out, out, n * sizeof(int16_t), 0);
+        }
+        s_turn.pcm_out += n;
+    }
+    if (st == MUSE_TTS_RUNNING || !drained) {
+        return;
+    }
+    msg_t &m = s_turn.msgs[s_turn.tts_msg];
+    s_turn.tts_gemini = false;
+    if (st == MUSE_TTS_DONE_ERROR && s_turn.pcm_out == m.pcm_start) {
+        /* TTS failed before any audio played: fall back cleanly to reading-pace captions. */
+        size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + s_turn.tts_msg * TEXT_MAX) : m.len;
+        m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
+        s_turn.silent = true;
+        ESP_LOGW(TAG, "Gemini TTS failed for %s; falling back to text captions", m.id);
+        return;
+    }
+    m.pcm_end = s_turn.pcm_out;
+    m.pcm_frames = s_turn.pcm_out - m.pcm_start;
+    m.tts = TTS_FINISHED;
+    s_turn.tts_msg = -1;
+}
+#endif
+
 /* Decodes buffered MP3 while the reply buffer has room. */
 static void decode(void)
 {
@@ -2743,6 +2839,12 @@ static void decode(void)
         pace_silently();
         return;
     }
+#if CONFIG_MUSE_GEMINI_TTS
+    if (s_turn.tts_gemini) {
+        decode_gemini_tts();
+        return;
+    }
+#endif
     /*
      * minimp3 only takes a frame once it can see the next one's header. Given
      * less, it resets and says to skip all of it, which drops speech and clicks.
@@ -3511,6 +3613,10 @@ extern "C" void muse_hatch_start(void)
             heap_caps_free(s.line);
             s.line = nullptr;
         }
+    } else {
+#if CONFIG_MUSE_GEMINI_TTS
+        muse_tts_init();   /* replies stay text-only if TTS init fails */
+#endif
     }
 }
 

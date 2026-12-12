@@ -34,6 +34,9 @@
 #define MUSE_SETTINGS_KEY_PHOTO_NOTES "photo_notes"
 #define MUSE_SETTINGS_KEY_PASSCODE "passcode"
 #define MUSE_SETTINGS_KEY_PASSCODE_SET "passcode_set"   /* 1 while the record has a passcode on */
+#define MUSE_SETTINGS_KEY_GEMINI_KEY "gemini_key"
+#define MUSE_SETTINGS_KEY_TTS_VOICE "tts_voice"
+#define MUSE_SETTINGS_KEY_TTS_MODEL "tts_model"
 /* muse_settings.c's own Wi-Fi network, kept only when Link's isn't there. */
 #define MUSE_SETTINGS_KEY_SSID "ssid"
 #define MUSE_SETTINGS_KEY_PASS "pass"
