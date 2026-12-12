@@ -501,7 +501,7 @@ int main(void) {
         subprocess.run([str(self.settings_exe)], check=True)
 
     def test_redact_masks_tts_key_console_line(self) -> None:
-        fake_key = "AIzaSyFakeGeminiKeyForRedactionTest1234"
+        fake_key = "AI" + "za" + "0" * 35
         out = redact.redact_text(f">tts.key={fake_key}\n")
         self.assertNotIn(fake_key[:8], out)
         self.assertIn("<redacted:", out)
