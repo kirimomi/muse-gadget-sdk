@@ -2814,13 +2814,28 @@ static void decode_gemini_tts(void)
     }
     msg_t &m = s_turn.msgs[s_turn.tts_msg];
     s_turn.tts_gemini = false;
-    if (st == MUSE_TTS_DONE_ERROR && s_turn.pcm_out == m.pcm_start) {
-        /* TTS failed before any audio played: fall back cleanly to reading-pace captions. */
+    if (st == MUSE_TTS_DONE_ERROR) {
         size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + s_turn.tts_msg * TEXT_MAX) : m.len;
-        m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
-        s_turn.silent = true;
-        ESP_LOGW(TAG, "Gemini TTS failed for %s; falling back to text captions", m.id);
-        return;
+        if (s_turn.pcm_out == m.pcm_start) {
+            /* TTS failed before any audio played: fall back cleanly to reading-pace captions. */
+            m.pcm_frames = (uint32_t)((uint64_t)shown * MIC_RATE / TEXT_CHARS_PER_S);
+            s_turn.silent = true;
+            ESP_LOGW(TAG, "Gemini TTS failed for %s; falling back to text captions", m.id);
+            return;
+        }
+        size_t spoken = muse_tts_spoken_bytes();
+        if (spoken < shown) {
+            /* A later chunk failed after earlier chunks played: pace the unspoken remainder
+             * silently so the user can finish reading the rest of the reply on screen. */
+            size_t rem = shown - spoken;
+            uint32_t rem_frames = (uint32_t)((uint64_t)rem * MIC_RATE / TEXT_CHARS_PER_S);
+            m.pcm_frames = (s_turn.pcm_out - m.pcm_start) + rem_frames;
+            s_turn.silent = true;
+            ESP_LOGW(TAG, "Gemini TTS failed mid-reply for %s (%u/%u bytes spoken); "
+                          "pacing remaining text silently",
+                     m.id, (unsigned)spoken, (unsigned)shown);
+            return;
+        }
     }
     m.pcm_end = s_turn.pcm_out;
     m.pcm_frames = s_turn.pcm_out - m.pcm_start;

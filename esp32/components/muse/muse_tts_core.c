@@ -106,11 +106,11 @@ static bool append_raw(char *out, size_t cap, size_t *pos, const char *s, size_t
     return true;
 }
 
-static bool append_json_escaped(char *out, size_t cap, size_t *pos, const char *s)
+static bool append_json_escaped_n(char *out, size_t cap, size_t *pos, const char *s, size_t n)
 {
     static const char hex[] = "0123456789abcdef";
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        unsigned char c = *p;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
         if (c == '"' || c == '\\') {
             char esc[2] = { '\\', (char)c };
             if (!append_raw(out, cap, pos, esc, 2)) return false;
@@ -135,9 +135,9 @@ static bool append_json_escaped(char *out, size_t cap, size_t *pos, const char *
     return true;
 }
 
-size_t muse_tts_build_request(const char *text, const char *voice, char *out, size_t cap)
+size_t muse_tts_build_request_n(const char *text, size_t text_len, const char *voice, char *out, size_t cap)
 {
-    if (!text || !text[0] || !out || cap < 64) {
+    if (!text || !text_len || !out || cap < 64) {
         return 0;
     }
     if (voice && voice[0] && !muse_tts_validate_ident(voice, 31)) {
@@ -153,15 +153,372 @@ size_t muse_tts_build_request(const char *text, const char *voice, char *out, si
         "\"}]}],\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]}}";
 
     if (!append_raw(out, cap, &pos, head, sizeof(head) - 1)) return 0;
-    if (!append_json_escaped(out, cap, &pos, text)) return 0;
+    if (!append_json_escaped_n(out, cap, &pos, text, text_len)) return 0;
     if (voice && voice[0]) {
         if (!append_raw(out, cap, &pos, mid_voice, sizeof(mid_voice) - 1)) return 0;
-        if (!append_json_escaped(out, cap, &pos, voice)) return 0;
+        if (!append_json_escaped_n(out, cap, &pos, voice, strlen(voice))) return 0;
         if (!append_raw(out, cap, &pos, tail_voice, sizeof(tail_voice) - 1)) return 0;
     } else {
         if (!append_raw(out, cap, &pos, tail_novoice, sizeof(tail_novoice) - 1)) return 0;
     }
     return pos;
+}
+
+size_t muse_tts_build_request(const char *text, const char *voice, char *out, size_t cap)
+{
+    if (!text || !text[0]) {
+        return 0;
+    }
+    return muse_tts_build_request_n(text, strlen(text), voice, out, cap);
+}
+
+/* ---- Sentence/clause chunker ---- */
+
+static uint32_t utf8_decode(const char *s, size_t rem, size_t *step)
+{
+    unsigned char b0 = (unsigned char)s[0];
+    if (b0 < 0x80) {
+        *step = 1;
+        return b0;
+    }
+    if ((b0 & 0xe0) == 0xc0 && rem >= 2) {
+        unsigned char b1 = (unsigned char)s[1];
+        if ((b1 & 0xc0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b0 & 0x1f) << 6) | (b1 & 0x3f);
+            if (cp >= 0x80) {
+                *step = 2;
+                return cp;
+            }
+        }
+    } else if ((b0 & 0xf0) == 0xe0 && rem >= 3) {
+        unsigned char b1 = (unsigned char)s[1];
+        unsigned char b2 = (unsigned char)s[2];
+        if ((b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b0 & 0x0f) << 12) | ((uint32_t)(b1 & 0x3f) << 6) | (b2 & 0x3f);
+            if (cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff)) {
+                *step = 3;
+                return cp;
+            }
+        }
+    } else if ((b0 & 0xf8) == 0xf0 && rem >= 4) {
+        unsigned char b1 = (unsigned char)s[1];
+        unsigned char b2 = (unsigned char)s[2];
+        unsigned char b3 = (unsigned char)s[3];
+        if ((b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3f) << 12) |
+                          ((uint32_t)(b2 & 0x3f) << 6) | (b3 & 0x3f);
+            if (cp >= 0x10000 && cp <= 0x10ffff) {
+                *step = 4;
+                return cp;
+            }
+        }
+    }
+    *step = 1;
+    return 0xfffd;
+}
+
+static bool is_ws_cp(uint32_t cp)
+{
+    return cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n' || cp == 0x3000;
+}
+
+static bool is_open_bracket_cp(uint32_t cp)
+{
+    return cp == 0x300c || cp == 0x300e || cp == 0xff08 || cp == '(';
+}
+
+static bool is_close_bracket_cp(uint32_t cp)
+{
+    return cp == 0x300d || cp == 0x300f || cp == 0xff09 || cp == ')';
+}
+
+static bool is_trailing_closer_cp(uint32_t cp)
+{
+    return is_close_bracket_cp(cp) || cp == 0x3011 || cp == 0x300b || cp == 0x3009 ||
+           cp == 0x3015 || cp == 0xff5d || cp == 0x201d || cp == 0x2019 ||
+           cp == ']' || cp == '}' || cp == '"' || cp == '\'';
+}
+
+static bool is_digit_cp(uint32_t cp)
+{
+    return (cp >= '0' && cp <= '9') || (cp >= 0xff10 && cp <= 0xff19);
+}
+
+static bool is_list_marker_dot(const char *text, size_t line_start, size_t dot_pos)
+{
+    size_t i = line_start;
+    while (i < dot_pos && (text[i] == ' ' || text[i] == '\t' || text[i] == '-' || text[i] == '*')) {
+        i++;
+    }
+    size_t digits = 0;
+    while (i < dot_pos && text[i] >= '0' && text[i] <= '9') {
+        i++;
+        digits++;
+    }
+    return i == dot_pos && digits >= 1 && digits <= 3;
+}
+
+static bool is_raw_terminator_cp(uint32_t cp)
+{
+    return cp == 0x3002 || cp == 0xff01 || cp == 0xff1f || cp == 0xff0e ||
+           cp == '!' || cp == '?' || cp == '.';
+}
+
+static bool is_sentence_punct(const char *text, size_t len, size_t pos, size_t step,
+                              uint32_t cp, size_t line_start)
+{
+    if (cp == 0x3002 || cp == 0xff01 || cp == 0xff1f || cp == '!' || cp == '?') {
+        return true;
+    }
+    if (cp == 0xff0e) {
+        bool prev_d = pos > line_start && (unsigned char)text[pos - 1] >= '0' && (unsigned char)text[pos - 1] <= '9';
+        if (pos >= 3 && (unsigned char)text[pos - 3] == 0xef && (unsigned char)text[pos - 2] == 0xbc &&
+            (unsigned char)text[pos - 1] >= 0x90 && (unsigned char)text[pos - 1] <= 0x99) {
+            prev_d = true;
+        }
+        if (prev_d && pos + step < len) {
+            size_t ns = 0;
+            if (is_digit_cp(utf8_decode(text + pos + step, len - (pos + step), &ns))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (cp == '.') {
+        if (is_list_marker_dot(text, line_start, pos)) {
+            return false;
+        }
+        size_t after = pos + step;
+        while (after < len && text[after] == '.') {
+            after++;
+        }
+        if (after >= len) {
+            return true;
+        }
+        size_t ns = 0;
+        uint32_t ncp = utf8_decode(text + after, len - after, &ns);
+        return is_ws_cp(ncp) || is_trailing_closer_cp(ncp) || ncp >= 0x80;
+    }
+    return false;
+}
+
+static bool is_clause_punct(const char *text, size_t len, size_t pos, size_t step, uint32_t cp)
+{
+    if (cp == 0x3001 || cp == 0xff0c || cp == 0xff1b || cp == ';' ||
+        cp == 0xff1a || cp == ':' || cp == 0x30fb ||
+        cp == ' ' || cp == '\t' || cp == 0x3000) {
+        return true;
+    }
+    if (cp == ',') {
+        if (pos > 0 && pos + step < len &&
+            text[pos - 1] >= '0' && text[pos - 1] <= '9' &&
+            text[pos + step] >= '0' && text[pos + step] <= '9') {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static size_t skip_ws(const char *text, size_t len, size_t pos)
+{
+    while (pos < len) {
+        size_t step = 0;
+        uint32_t cp = utf8_decode(text + pos, len - pos, &step);
+        if (!is_ws_cp(cp)) {
+            break;
+        }
+        pos += step;
+    }
+    return pos;
+}
+
+static size_t trim_end(const char *text, size_t start, size_t end)
+{
+    while (end > start) {
+        unsigned char c = (unsigned char)text[end - 1];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            end--;
+        } else if (end - start >= 3 &&
+                   (unsigned char)text[end - 3] == 0xe3 &&
+                   (unsigned char)text[end - 2] == 0x80 &&
+                   (unsigned char)text[end - 1] == 0x80) {
+            end -= 3;
+        } else {
+            break;
+        }
+    }
+    return end;
+}
+
+static size_t count_rem_chars(const char *text, size_t from, size_t len, size_t limit)
+{
+    size_t pos = skip_ws(text, len, from);
+    size_t end = trim_end(text, pos, len);
+    size_t count = 0;
+    while (pos < end && count < limit) {
+        size_t step = 0;
+        uint32_t cp = utf8_decode(text + pos, end - pos, &step);
+        pos += step;
+        if (cp != '\r' && cp != '\n') {
+            count++;
+        }
+    }
+    return count;
+}
+
+static size_t consume_sentence_tail(const char *text, size_t len, size_t pos,
+                                    size_t *chars_added, int *depth)
+{
+    while (pos < len) {
+        size_t step = 0;
+        uint32_t cp = utf8_decode(text + pos, len - pos, &step);
+        if (is_raw_terminator_cp(cp)) {
+            pos += step;
+            (*chars_added)++;
+        } else if (is_trailing_closer_cp(cp)) {
+            if (is_close_bracket_cp(cp) && *depth > 0) {
+                (*depth)--;
+            }
+            pos += step;
+            (*chars_added)++;
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
+bool muse_tts_next_chunk(const char *text, size_t len, size_t *cursor, bool first, muse_tts_chunk_t *out)
+{
+    if (!text || !cursor || !out || *cursor >= len) {
+        return false;
+    }
+    size_t start = skip_ws(text, len, *cursor);
+    if (start >= len) {
+        *cursor = len;
+        return false;
+    }
+
+    const size_t min_chars = first ? MUSE_TTS_SPLIT_FIRST_MIN : MUSE_TTS_SPLIT_REST_MIN;
+    const size_t max_chars = first ? MUSE_TTS_SPLIT_FIRST_MAX : MUSE_TTS_SPLIT_REST_MAX;
+    const size_t tail_min = MUSE_TTS_SPLIT_TAIL_MIN;
+
+    size_t pos = start;
+    size_t line_start = start;
+    size_t chars = 0;
+    int depth = 0;
+
+    size_t best_sent_end = 0;
+    size_t best_clause_end = 0;
+    size_t any_clause_end = 0;
+    size_t hard_end = 0;
+    size_t chosen_end = 0;
+
+    while (pos < len) {
+        size_t step = 0;
+        uint32_t cp = utf8_decode(text + pos, len - pos, &step);
+
+        if (cp == '\r' || cp == '\n') {
+            size_t brk_end = trim_end(text, start, pos);
+            /* Advance past consecutive line breaks. */
+            while (pos < len && (text[pos] == '\r' || text[pos] == '\n')) {
+                pos++;
+            }
+            line_start = pos;
+            depth = 0;
+            if (brk_end > start) {
+                if (chars >= MUSE_TTS_SPLIT_FIRST_MIN && chars <= max_chars) {
+                    best_sent_end = brk_end;
+                }
+                if (chars >= min_chars && chars <= max_chars) {
+                    size_t rem = count_rem_chars(text, pos, len, tail_min + 1);
+                    if (rem == 0 || rem >= tail_min || chars + rem > max_chars) {
+                        chosen_end = brk_end;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (chars >= max_chars) {
+            hard_end = pos;
+            /* If this char finishes the sentence right at the limit, keep it attached
+             * rather than splitting earlier at a clause break or leaving orphan punctuation. */
+            if (is_sentence_punct(text, len, pos, step, cp, line_start)) {
+                size_t extra = 0;
+                int tmp_depth = depth;
+                chosen_end = consume_sentence_tail(text, len, pos + step, &extra, &tmp_depth);
+            }
+            break;
+        }
+
+        bool was_nested = depth > 0;
+        if (is_open_bracket_cp(cp)) {
+            depth++;
+        } else if (is_close_bracket_cp(cp) && depth > 0) {
+            depth--;
+        }
+
+        size_t next_pos = pos + step;
+        chars++;
+
+        if (is_sentence_punct(text, len, pos, step, cp, line_start)) {
+            size_t added = 0;
+            next_pos = consume_sentence_tail(text, len, next_pos, &added, &depth);
+            chars += added;
+            if (chars >= MUSE_TTS_SPLIT_FIRST_MIN) {
+                best_sent_end = next_pos;
+            }
+            if (!was_nested && chars >= min_chars) {
+                size_t rem = count_rem_chars(text, next_pos, len, tail_min + 1);
+                if (rem == 0 || rem >= tail_min || chars + rem > max_chars) {
+                    chosen_end = next_pos;
+                    break;
+                }
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        if (!was_nested && is_clause_punct(text, len, pos, step, cp)) {
+            if (chars >= min_chars) {
+                best_clause_end = next_pos;
+            }
+            if (chars >= MUSE_TTS_SPLIT_FIRST_MIN) {
+                any_clause_end = next_pos;
+            }
+        }
+
+        pos = next_pos;
+    }
+
+    if (!chosen_end) {
+        if (pos >= len) {
+            chosen_end = trim_end(text, start, len);
+        } else if (best_sent_end) {
+            chosen_end = best_sent_end;
+        } else if (best_clause_end) {
+            chosen_end = best_clause_end;
+        } else if (any_clause_end) {
+            chosen_end = any_clause_end;
+        } else {
+            chosen_end = hard_end ? hard_end : pos;
+        }
+    }
+
+    size_t trimmed = trim_end(text, start, chosen_end);
+    if (trimmed <= start) {
+        /* Defensive: ensure forward progress on pathological whitespace inputs. */
+        *cursor = len;
+        return false;
+    }
+
+    out->start = start;
+    out->len = trimmed - start;
+    *cursor = skip_ws(text, len, chosen_end);
+    return true;
 }
 
 /* ---- Streaming SSE/JSON/base64/PCM parser ---- */

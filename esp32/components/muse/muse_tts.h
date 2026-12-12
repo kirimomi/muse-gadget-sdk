@@ -57,6 +57,10 @@ size_t muse_tts_read_pcm(int16_t *out, size_t max_samples, int *rate_hz);
  * muse_tts_read_pcm() until it returns 0 to drain buffered audio. */
 muse_tts_status_t muse_tts_status(void);
 
+/* Byte offset in the active job's input text already synthesized into PCM.
+ * Used on mid-reply DONE_ERROR to pace only the unspoken remainder silently. */
+size_t muse_tts_spoken_bytes(void);
+
 /* Immediately cancels any active TTS request. */
 void muse_tts_cancel(void);
 

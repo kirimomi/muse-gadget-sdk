@@ -42,12 +42,17 @@ static const char *TAG = "muse_tts";
 #define TTS_TEXT_MAX 1024                 /* matches CAPTION_TEXT in muse_chat_session.cpp */
 #define TTS_REQ_MAX (TTS_TEXT_MAX * 4 + 512)
 #define TTS_RX_BUF 1024
+#if defined(CONFIG_MUSE_HATCH_COMPACT_BUFFERS) && CONFIG_MUSE_HATCH_COMPACT_BUFFERS
 #define TTS_PCM_BUF_BYTES (64 * 1024)     /* ~1.36 s of 24 kHz mono PCM16 in PSRAM */
+#else
+#define TTS_PCM_BUF_BYTES (256 * 1024)    /* ~5.46 s of 24 kHz mono PCM16 in PSRAM */
+#endif
+#define TTS_PCM_BUF_FALLBACK_BYTES (16 * 1024)
 #define TTS_TASK_STACK (12 * 1024)
 #define TTS_CONNECT_TIMEOUT_MS 15000
-#define TTS_READ_SLICE_MS 1000
+#define TTS_READ_SLICE_MS 250
 #define TTS_STALL_TIMEOUT_US (25LL * 1000000LL)
-#define TTS_TOTAL_TIMEOUT_US (90LL * 1000000LL)
+#define TTS_TOTAL_TIMEOUT_US (120LL * 1000000LL)
 
 static TaskHandle_t s_task;
 static SemaphoreHandle_t s_job_lock;
@@ -62,6 +67,7 @@ static atomic_uint_fast32_t s_stream_gen;   /* job currently owning s_pcm_sb */
 static atomic_uint_fast32_t s_done_gen;     /* job whose worker run finished */
 static atomic_bool s_done_ok;
 static atomic_int s_rate_hz = MUSE_TTS_DEFAULT_RATE;
+static atomic_size_t s_spoken_bytes;
 
 static void *psram_alloc(size_t n)
 {
@@ -111,6 +117,152 @@ static bool on_pcm(const int16_t *pcm, size_t samples, int sample_rate_hz, void 
     return true;
 }
 
+static void close_http_conn(esp_http_client_handle_t client, bool *conn_open)
+{
+    esp_http_client_close(client);
+    esp_http_client_clear_response_buffer(client);
+    *conn_open = false;
+}
+
+static bool run_gemini_tts_chunk(esp_http_client_handle_t client, uint32_t gen,
+                                 const char *body, size_t body_len,
+                                 uint8_t *rx_buf, muse_tts_parser_t *parser,
+                                 pcm_ctx_t *pctx, int64_t job_started_us,
+                                 bool *conn_open)
+{
+    int status = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (job_cancelled(gen)) {
+            return false;
+        }
+        bool reused = *conn_open;
+        if (reused) {
+            esp_http_client_clear_response_buffer(client);
+        }
+        esp_http_client_set_timeout_ms(client, TTS_CONNECT_TIMEOUT_MS);
+        esp_err_t err = esp_http_client_open(client, (int)body_len);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Gemini TTS connect failed: %s%s", esp_err_to_name(err),
+                     reused ? " (retrying fresh)" : "");
+            close_http_conn(client, conn_open);
+            if (reused) {
+                continue;
+            }
+            return false;
+        }
+        *conn_open = true;
+
+        size_t sent = 0;
+        bool write_ok = true;
+        while (sent < body_len) {
+            if (job_cancelled(gen)) {
+                close_http_conn(client, conn_open);
+                return false;
+            }
+            int w = esp_http_client_write(client, body + sent, (int)(body_len - sent));
+            if (w <= 0) {
+                ESP_LOGW(TAG, "Gemini TTS write failed (%d)%s", w,
+                         reused ? " (retrying fresh)" : "");
+                write_ok = false;
+                break;
+            }
+            sent += (size_t)w;
+        }
+        if (!write_ok) {
+            close_http_conn(client, conn_open);
+            if (reused) {
+                continue;
+            }
+            return false;
+        }
+
+        if (job_cancelled(gen)) {
+            close_http_conn(client, conn_open);
+            return false;
+        }
+
+        int64_t hdr = esp_http_client_fetch_headers(client);
+        if (hdr < 0) {
+            ESP_LOGW(TAG, "Gemini TTS response headers failed%s",
+                     reused ? " (retrying fresh)" : "");
+            close_http_conn(client, conn_open);
+            if (reused) {
+                continue;
+            }
+            return false;
+        }
+        status = esp_http_client_get_status_code(client);
+        if (status <= 0 && reused) {
+            ESP_LOGW(TAG, "Gemini TTS closed reused conn before headers (retrying fresh)");
+            close_http_conn(client, conn_open);
+            continue;
+        }
+        break;
+    }
+
+    muse_tts_parser_init(parser, status == 200 ? on_pcm : NULL, pctx);
+
+    if (status != 200) {
+        esp_http_client_set_timeout_ms(client, 2000);
+        int n = esp_http_client_read(client, (char *)rx_buf, TTS_RX_BUF);
+        if (n > 0) {
+            muse_tts_parser_feed(parser, rx_buf, (size_t)n);
+        }
+        ESP_LOGW(TAG, "Gemini TTS HTTP %d (%s)", status,
+                 parser->err_status[0] ? parser->err_status : "error");
+        close_http_conn(client, conn_open);
+        return false;
+    }
+
+    esp_http_client_set_timeout_ms(client, TTS_READ_SLICE_MS);
+    int64_t last_rx_us = esp_timer_get_time();
+    bool eof = false;
+    while (!job_cancelled(gen)) {
+        int64_t now = esp_timer_get_time();
+        if (now - job_started_us > TTS_TOTAL_TIMEOUT_US) {
+            ESP_LOGW(TAG, "Gemini TTS total timeout");
+            break;
+        }
+        if (now - last_rx_us > TTS_STALL_TIMEOUT_US) {
+            ESP_LOGW(TAG, "Gemini TTS stream stalled");
+            break;
+        }
+        int n = esp_http_client_read(client, (char *)rx_buf, TTS_RX_BUF);
+        if (n > 0) {
+            if (!muse_tts_parser_feed(parser, rx_buf, (size_t)n)) {
+                break;
+            }
+            /* Update after feeding so playback backpressure in on_pcm() never
+             * counts toward the network stall timeout. */
+            last_rx_us = esp_timer_get_time();
+        } else if (n == 0) {
+            if (esp_http_client_is_complete_data_received(client)) {
+                eof = true;
+            } else {
+                ESP_LOGW(TAG, "Gemini TTS stream ended early");
+            }
+            break;
+        } else if (n != -ESP_ERR_HTTP_EAGAIN) {
+            ESP_LOGW(TAG, "Gemini TTS read failed (%d)", n);
+            break;
+        }
+    }
+
+    if (!eof || job_cancelled(gen)) {
+        close_http_conn(client, conn_open);
+        return false;
+    }
+    if (!muse_tts_parser_finish(parser)) {
+        close_http_conn(client, conn_open);
+        return false;
+    }
+    if (parser->total_samples == 0) {
+        ESP_LOGW(TAG, "Gemini TTS chunk returned no audio");
+        return false;
+    }
+    return true;
+}
+
 static bool run_gemini_tts(uint32_t gen, const char *text)
 {
     char api_key[MUSE_GEMINI_KEY_MAX + 1];
@@ -139,16 +291,6 @@ static bool run_gemini_tts(uint32_t gen, const char *text)
         return false;
     }
 
-    size_t body_len = muse_tts_build_request(text, voice, body, TTS_REQ_MAX);
-    if (!body_len) {
-        ESP_LOGW(TAG, "Gemini TTS request build failed");
-        mbedtls_platform_zeroize(api_key, sizeof(api_key));
-        free(body);
-        free(rx_buf);
-        free(parser);
-        return false;
-    }
-
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
@@ -157,6 +299,7 @@ static bool run_gemini_tts(uint32_t gen, const char *text)
         .buffer_size_tx = 2048,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .disable_auto_redirect = true,
+        .keep_alive_enable = true,
     };
 
     network_proxy_config_t proxy;
@@ -187,7 +330,7 @@ static bool run_gemini_tts(uint32_t gen, const char *text)
 #endif
 
     bool ok = false;
-    int64_t started_us = esp_timer_get_time();
+    int64_t job_started_us = esp_timer_get_time();
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
         ESP_LOGW(TAG, "Gemini TTS client init failed");
@@ -201,97 +344,53 @@ static bool run_gemini_tts(uint32_t gen, const char *text)
     /* Key is copied into the client's header store; wipe our stack copy now. */
     mbedtls_platform_zeroize(api_key, sizeof(api_key));
 
-    if (job_cancelled(gen)) {
-        goto cleanup;
-    }
-    ESP_LOGI(TAG, "Gemini TTS request (%s, voice %s, %u bytes)", model, voice[0] ? voice : "default",
-             (unsigned)strlen(text));
+    size_t text_len = strlen(text);
+    size_t cursor = 0;
+    int chunk_idx = 0;
+    size_t total_samples = 0;
+    bool conn_open = false;
+    bool all_ok = true;
+    pcm_ctx_t pctx = { .gen = gen, .first_pcm = false, .started_us = job_started_us };
+    muse_tts_chunk_t chunk;
 
-    esp_err_t err = esp_http_client_open(client, (int)body_len);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Gemini TTS connect failed: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
-
-    size_t sent = 0;
-    while (sent < body_len) {
+    while (muse_tts_next_chunk(text, text_len, &cursor, chunk_idx == 0, &chunk)) {
         if (job_cancelled(gen)) {
-            goto cleanup;
-        }
-        int w = esp_http_client_write(client, body + sent, (int)(body_len - sent));
-        if (w <= 0) {
-            ESP_LOGW(TAG, "Gemini TTS write failed (%d)", w);
-            goto cleanup;
-        }
-        sent += (size_t)w;
-    }
-    /* Body is sent; free it before streaming the response. */
-    free(body);
-    body = NULL;
-
-    if (job_cancelled(gen)) {
-        goto cleanup;
-    }
-
-    int64_t hdr = esp_http_client_fetch_headers(client);
-    if (hdr < 0) {
-        ESP_LOGW(TAG, "Gemini TTS response headers failed");
-        goto cleanup;
-    }
-    int status = esp_http_client_get_status_code(client);
-
-    pcm_ctx_t pctx = { .gen = gen, .first_pcm = false, .started_us = started_us };
-    muse_tts_parser_init(parser, status == 200 ? on_pcm : NULL, &pctx);
-
-    if (status != 200) {
-        esp_http_client_set_timeout_ms(client, 2000);
-        int n = esp_http_client_read(client, (char *)rx_buf, TTS_RX_BUF);
-        if (n > 0) {
-            muse_tts_parser_feed(parser, rx_buf, (size_t)n);
-        }
-        ESP_LOGW(TAG, "Gemini TTS HTTP %d (%s)", status, parser->err_status[0] ? parser->err_status : "error");
-        goto cleanup;
-    }
-
-    esp_http_client_set_timeout_ms(client, TTS_READ_SLICE_MS);
-    int64_t last_rx_us = esp_timer_get_time();
-    bool eof = false;
-    while (!job_cancelled(gen)) {
-        int64_t now = esp_timer_get_time();
-        if (now - started_us > TTS_TOTAL_TIMEOUT_US) {
-            ESP_LOGW(TAG, "Gemini TTS total timeout");
+            all_ok = false;
             break;
         }
-        if (now - last_rx_us > TTS_STALL_TIMEOUT_US) {
-            ESP_LOGW(TAG, "Gemini TTS stream stalled");
+        if (esp_timer_get_time() - job_started_us > TTS_TOTAL_TIMEOUT_US) {
+            ESP_LOGW(TAG, "Gemini TTS total timeout before chunk %d", chunk_idx);
+            all_ok = false;
             break;
         }
-        int n = esp_http_client_read(client, (char *)rx_buf, TTS_RX_BUF);
-        if (n > 0) {
-            last_rx_us = esp_timer_get_time();
-            if (!muse_tts_parser_feed(parser, rx_buf, (size_t)n)) {
-                break;
+        size_t body_len = muse_tts_build_request_n(text + chunk.start, chunk.len, voice, body, TTS_REQ_MAX);
+        if (!body_len) {
+            ESP_LOGW(TAG, "Gemini TTS chunk %d request build failed", chunk_idx);
+            all_ok = false;
+            break;
+        }
+        ESP_LOGI(TAG, "Gemini TTS chunk %d (%s, voice %s, %u bytes)", chunk_idx, model,
+                 voice[0] ? voice : "default", (unsigned)chunk.len);
+        if (!run_gemini_tts_chunk(client, gen, body, body_len, rx_buf, parser, &pctx,
+                                  job_started_us, &conn_open)) {
+            if (!job_cancelled(gen)) {
+                ESP_LOGW(TAG, "Gemini TTS stopped at chunk %d (%u/%u bytes spoken)", chunk_idx,
+                         (unsigned)atomic_load(&s_spoken_bytes), (unsigned)text_len);
             }
-        } else if (n == 0) {
-            if (esp_http_client_is_complete_data_received(client)) {
-                eof = true;
-            } else {
-                ESP_LOGW(TAG, "Gemini TTS stream ended early");
-            }
-            break;
-        } else if (n != -ESP_ERR_HTTP_EAGAIN) {
-            ESP_LOGW(TAG, "Gemini TTS read failed (%d)", n);
+            all_ok = false;
             break;
         }
+        total_samples += parser->total_samples;
+        atomic_store(&s_spoken_bytes, cursor);
+        chunk_idx++;
     }
 
-    if (eof && !job_cancelled(gen)) {
-        muse_tts_parser_finish(parser);
-        ok = parser->total_samples > 0;
-        ESP_LOGI(TAG, "Gemini TTS done: %u samples @ %d Hz (%.2fs) in %lld ms",
-                 (unsigned)parser->total_samples, parser->sample_rate,
-                 parser->sample_rate ? (double)parser->total_samples / parser->sample_rate : 0.0,
-                 (long long)((esp_timer_get_time() - started_us) / 1000));
+    if (all_ok && chunk_idx > 0 && total_samples > 0 && !job_cancelled(gen)) {
+        ok = true;
+        ESP_LOGI(TAG, "Gemini TTS done: %d chunk(s), %u samples @ %d Hz (%.2fs) in %lld ms",
+                 chunk_idx, (unsigned)total_samples, parser->sample_rate,
+                 parser->sample_rate ? (double)total_samples / parser->sample_rate : 0.0,
+                 (long long)((esp_timer_get_time() - job_started_us) / 1000));
     }
 
 cleanup:
@@ -348,6 +447,7 @@ static void tts_worker_task(void *arg)
          * resetting here before publishing s_stream_gen has no concurrent reader. */
         xStreamBufferReset(s_pcm_sb);
         atomic_store(&s_rate_hz, MUSE_TTS_DEFAULT_RATE);
+        atomic_store(&s_spoken_bytes, 0);
         atomic_store(&s_stream_gen, gen);
 
         bool ok = run_gemini_tts(gen, s_worker_text);
@@ -370,7 +470,7 @@ bool muse_tts_init(void)
         /* One extra byte so TTS_PCM_BUF_BYTES (even) is usable without splitting a 16-bit sample. */
         s_pcm_sb = xStreamBufferCreateWithCaps(TTS_PCM_BUF_BYTES + 1, 1, MALLOC_CAP_SPIRAM);
         if (!s_pcm_sb) {
-            s_pcm_sb = xStreamBufferCreate(TTS_PCM_BUF_BYTES + 1, 1);
+            s_pcm_sb = xStreamBufferCreate(TTS_PCM_BUF_FALLBACK_BYTES + 1, 1);
         }
     }
     if (!s_pending_text) {
@@ -399,6 +499,11 @@ bool muse_tts_start(const char *text, size_t len)
     }
     size_t copy = len < TTS_TEXT_MAX - 1 ? len : utf8_whole_chars(text, TTS_TEXT_MAX - 1);
     if (!copy) {
+        return false;
+    }
+    size_t probe_cur = 0;
+    muse_tts_chunk_t probe;
+    if (!muse_tts_next_chunk(text, copy, &probe_cur, true, &probe)) {
         return false;
     }
     uint32_t gen = (uint32_t)atomic_fetch_add(&s_job_gen, 1) + 1;
@@ -443,6 +548,15 @@ muse_tts_status_t muse_tts_status(void)
         return atomic_load(&s_done_ok) ? MUSE_TTS_DONE_OK : MUSE_TTS_DONE_ERROR;
     }
     return MUSE_TTS_RUNNING;
+}
+
+size_t muse_tts_spoken_bytes(void)
+{
+    uint32_t gen = (uint32_t)atomic_load(&s_active_gen);
+    if (!gen || (uint32_t)atomic_load(&s_stream_gen) != gen) {
+        return 0;
+    }
+    return atomic_load(&s_spoken_bytes);
 }
 
 void muse_tts_cancel(void)

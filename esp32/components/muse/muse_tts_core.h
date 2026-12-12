@@ -50,6 +50,43 @@ bool muse_tts_build_url(const char *model, char *out, size_t cap);
  * Returns the length written (excluding NUL), or 0 if invalid or it doesn't fit cap. */
 size_t muse_tts_build_request(const char *text, const char *voice, char *out, size_t cap);
 
+/* Length-bounded variant of muse_tts_build_request for chunk slices. */
+size_t muse_tts_build_request_n(const char *text, size_t text_len, const char *voice, char *out, size_t cap);
+
+/*
+ * Sentence/clause chunker for low-latency streaming TTS.
+ *
+ * Splits UTF-8 reply text into natural chunks so chunk 0 can be synthesized
+ * and played immediately while subsequent chunks are synthesized in parallel:
+ *   - First chunk: ends at the first sentence boundary once at least
+ *     MUSE_TTS_SPLIT_FIRST_MIN Unicode code points have been collected.
+ *   - Subsequent chunks: merge sentences until at least MUSE_TTS_SPLIT_REST_MIN
+ *     code points (reducing HTTP round-trips and keeping natural prosody),
+ *     capped at MUSE_TTS_SPLIT_REST_MAX code points.
+ *   - Short trailing remainders (< MUSE_TTS_SPLIT_TAIL_MIN code points) are
+ *     absorbed into the current chunk when within its max limit.
+ *   - Overlong sentences without sentence terminators fall back to clause
+ *     breaks (、 ， , ； ; ： : ・ or space) before breaking on a UTF-8 char.
+ */
+#define MUSE_TTS_SPLIT_FIRST_MIN 8
+#define MUSE_TTS_SPLIT_FIRST_MAX 80
+#define MUSE_TTS_SPLIT_REST_MIN  45
+#define MUSE_TTS_SPLIT_REST_MAX  120
+#define MUSE_TTS_SPLIT_TAIL_MIN  12
+
+typedef struct {
+    size_t start;   /* byte offset into text (leading whitespace trimmed) */
+    size_t len;     /* byte length of chunk (trailing whitespace trimmed) */
+} muse_tts_chunk_t;
+
+/*
+ * Extracts the next non-empty chunk from UTF-8 `text` (`len` bytes), starting
+ * at `*cursor`, and advances `*cursor` past the consumed span and any trailing
+ * whitespace. Pass `first = true` for the opening chunk and `false` thereafter.
+ * Returns true if a chunk was written to `*out`, false when no text remains.
+ */
+bool muse_tts_next_chunk(const char *text, size_t len, size_t *cursor, bool first, muse_tts_chunk_t *out);
+
 /* Callback invoked with decoded mono 16-bit signed PCM samples.
  * Return false to stop parsing early (e.g. on cancellation). */
 typedef bool (*muse_tts_pcm_cb_t)(const int16_t *pcm, size_t samples, int sample_rate_hz, void *ctx);
