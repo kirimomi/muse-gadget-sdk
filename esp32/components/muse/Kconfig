@@ -850,7 +850,7 @@ menu "Muse"
     config MUSE_ELEVENLABS_TTS_VOICE
         string "Default ElevenLabs Japanese voice"
         depends on MUSE_GEMINI_TTS
-        default "Morioki"
+        default "Sarah"
         help
             Default ElevenLabs voice preset name (Morioki, Otani, Ishibashi,
             Sarah, George) or 20-character ElevenLabs voice ID unless
