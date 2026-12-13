@@ -52,6 +52,9 @@
 #include "muse_passcode.h"
 #include "muse_passcode_ui.h"
 #include "muse_settings.h"
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts_core.h"
+#endif
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "muse_avatar.h"
 #endif
@@ -237,6 +240,9 @@ static bool s_proxy_saving;
 static lv_obj_t *s_appearance,*s_appearance_mode,*s_home_appearance,*s_appearance_status;
 #endif
 static lv_obj_t *s_home, *s_wifi, *s_hatch, *s_ble, *s_sound, *s_sleep, *s_battery, *s_power, *s_text;
+#if CONFIG_MUSE_GEMINI_TTS
+static lv_obj_t *s_cartesia_voice_p;
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 static lv_obj_t *s_weather, *s_weatherxm;
 #endif
@@ -315,8 +321,9 @@ static lv_obj_t *s_text_val, *s_text_sl;
 static lv_obj_t *s_wake_sw;
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
-static lv_obj_t *s_tts_key, *s_tts_voice;
-static int64_t s_tts_key_bad_us, s_tts_voice_bad_us;
+static lv_obj_t *s_tts_provider, *s_tts_key, *s_tts_voice, *s_cartesia_key, *s_cartesia_voice;
+static lv_obj_t *s_cartesia_voice_checks[8], *s_cartesia_voice_custom;
+static int64_t s_tts_key_bad_us, s_tts_voice_bad_us, s_cartesia_key_bad_us, s_cartesia_voice_bad_us;
 #endif
 
 /* Sleep page. */
@@ -949,6 +956,9 @@ static void drop(lv_obj_t *p)
     lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
                                  &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
+#if CONFIG_MUSE_GEMINI_TTS
+                                 &s_cartesia_voice_p,
+#endif
 #if CONFIG_MUSE_UI_THEME
                                  &s_appearance,
 #endif
@@ -976,6 +986,9 @@ static void drop_all_but(lv_obj_t *keep)
     lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
                                  &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
+#if CONFIG_MUSE_GEMINI_TTS
+                                 &s_cartesia_voice_p,
+#endif
 #if CONFIG_MUSE_UI_THEME
                                  &s_appearance,
 #endif
@@ -1877,7 +1890,25 @@ static void on_photo_sw(lv_event_t *e)
 }
 #endif
 
+static void build_sound_page(lv_obj_t *tile);
+static const page_t SOUND = { &s_sound, build_sound_page, NULL };
+
 #if CONFIG_MUSE_GEMINI_TTS
+static void tick_sound(void);
+static void tick_cartesia_voice(void);
+static void build_cartesia_voice_page(lv_obj_t *tile);
+static const page_t CARTESIA_VOICE = { &s_cartesia_voice_p, build_cartesia_voice_page, &SOUND };
+
+static void on_tts_provider(lv_event_t *e)
+{
+    (void)e;
+    muse_tts_provider_t next = muse_settings_tts_provider() == MUSE_TTS_PROVIDER_CARTESIA
+                                   ? MUSE_TTS_PROVIDER_GEMINI
+                                   : MUSE_TTS_PROVIDER_CARTESIA;
+    muse_settings_set_tts_provider(next);
+    tick_sound();
+}
+
 static void on_tts_key_done(const char *text)
 {
     s_tts_key_bad_us = muse_settings_set_gemini_key(text) == ESP_OK ? 0 : esp_timer_get_time();
@@ -1899,7 +1930,90 @@ static void on_tts_voice(lv_event_t *e)
     (void)e;
     char voice[MUSE_TTS_VOICE_MAX + 1];
     muse_settings_tts_voice(voice);
-    open_text("TTS voice", voice, false, MUSE_TTS_VOICE_MAX, "Empty for default", on_tts_voice_done, s_sound);
+    open_text("Gemini voice", voice, false, MUSE_TTS_VOICE_MAX, "Empty for default", on_tts_voice_done, s_sound);
+}
+
+static void on_cartesia_key_done(const char *text)
+{
+    s_cartesia_key_bad_us = muse_settings_set_cartesia_key(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_cartesia_key(lv_event_t *e)
+{
+    (void)e;
+    open_text("Cartesia API key", "", true, MUSE_CARTESIA_KEY_MAX, "Empty clears the key", on_cartesia_key_done, s_sound);
+}
+
+static void on_cartesia_voice_preset(lv_event_t *e)
+{
+    size_t idx = (size_t)(intptr_t)lv_event_get_user_data(e);
+    const muse_tts_cartesia_voice_t *v = muse_tts_cartesia_voice_at(idx);
+    if (v) {
+        s_cartesia_voice_bad_us = muse_settings_set_cartesia_voice(v->name) == ESP_OK ? 0 : esp_timer_get_time();
+        tick_cartesia_voice();
+    }
+}
+
+static void on_cartesia_voice_done(const char *text)
+{
+    s_cartesia_voice_bad_us = muse_settings_set_cartesia_voice(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_cartesia_voice_custom(lv_event_t *e)
+{
+    (void)e;
+    char voice[MUSE_CARTESIA_VOICE_MAX + 1];
+    muse_settings_cartesia_voice(voice);
+    open_text("Cartesia voice ID", voice, false, MUSE_CARTESIA_VOICE_MAX, "Preset name or UUID (empty = default)",
+              on_cartesia_voice_done, s_cartesia_voice_p);
+}
+
+static void build_cartesia_voice_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_cartesia_voice_p = page(tile, "Cartesia voice", true, &list);
+    memset(s_cartesia_voice_checks, 0, sizeof(s_cartesia_voice_checks));
+    size_t n = muse_tts_cartesia_voice_count();
+    if (n > sizeof(s_cartesia_voice_checks) / sizeof(s_cartesia_voice_checks[0])) {
+        n = sizeof(s_cartesia_voice_checks) / sizeof(s_cartesia_voice_checks[0]);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const muse_tts_cartesia_voice_t *v = muse_tts_cartesia_voice_at(i);
+        row(list, NULL, v->label, &s_cartesia_voice_checks[i], on_cartesia_voice_preset, (void *)(intptr_t)i);
+        muse_theme_set_style_text_color(s_cartesia_voice_checks[i], lv_color_hex(COLOR_ACCENT), 0);
+    }
+    row(list, NULL, "Custom voice ID", &s_cartesia_voice_custom, on_cartesia_voice_custom, NULL);
+    note(list, "Japanese voices for Cartesia Sonic. You can also enter any Cartesia voice UUID or use >tts.cartesia.voice=...");
+}
+
+static void tick_cartesia_voice(void)
+{
+    char voice[MUSE_CARTESIA_VOICE_MAX + 1];
+    muse_settings_cartesia_voice(voice);
+    const char *resolved = muse_tts_cartesia_resolve_voice(voice);
+    bool matched_preset = false;
+    size_t n = muse_tts_cartesia_voice_count();
+    if (n > sizeof(s_cartesia_voice_checks) / sizeof(s_cartesia_voice_checks[0])) {
+        n = sizeof(s_cartesia_voice_checks) / sizeof(s_cartesia_voice_checks[0]);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const muse_tts_cartesia_voice_t *v = muse_tts_cartesia_voice_at(i);
+        bool sel = v && strcmp(resolved, v->id) == 0;
+        if (sel) {
+            matched_preset = true;
+        }
+        if (s_cartesia_voice_checks[i]) {
+            set_text(s_cartesia_voice_checks[i], sel ? LV_SYMBOL_OK : "");
+        }
+    }
+    if (s_cartesia_voice_custom) {
+        if (s_cartesia_voice_bad_us && esp_timer_get_time() - s_cartesia_voice_bad_us < 5000000) {
+            set_text(s_cartesia_voice_custom, "Invalid");
+        } else {
+            s_cartesia_voice_bad_us = 0;
+            set_text(s_cartesia_voice_custom, matched_preset ? "Preset" : voice);
+        }
+    }
 }
 #endif
 
@@ -2038,9 +2152,12 @@ static void build_sound_page(lv_obj_t *tile)
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
     if (muse_board->audio_init) {
+        row(list, NULL, "TTS provider", &s_tts_provider, on_tts_provider, NULL);
         row(list, NULL, "Gemini TTS key", &s_tts_key, on_tts_key, NULL);
-        row(list, NULL, "TTS voice", &s_tts_voice, on_tts_voice, NULL);
-        note(list, "Set a Gemini API key here or over USB (>tts.key=...) to read replies aloud. Clear it to show text only.");
+        row(list, NULL, "Gemini voice", &s_tts_voice, on_tts_voice, NULL);
+        row(list, NULL, "Cartesia key", &s_cartesia_key, on_cartesia_key, NULL);
+        row(list, NULL, "Cartesia voice", &s_cartesia_voice, on_nav, (void *)&CARTESIA_VOICE);
+        note(list, "Choose Gemini or Cartesia Sonic TTS. Set keys here or over USB (>tts.provider=..., >tts.key=..., >tts.cartesia.key=...). Clear the key to show text only.");
     }
 #endif
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
@@ -2077,6 +2194,10 @@ static void tick_sound(void)
         set_val(s_vol_val, "%d%%", muse_settings_volume());
     }
 #if CONFIG_MUSE_GEMINI_TTS
+    if (s_tts_provider) {
+        set_text(s_tts_provider,
+                 muse_settings_tts_provider() == MUSE_TTS_PROVIDER_CARTESIA ? "Cartesia" : "Gemini");
+    }
     if (s_tts_key) {
         if (s_tts_key_bad_us && esp_timer_get_time() - s_tts_key_bad_us < 5000000) {
             set_text(s_tts_key, "Invalid");
@@ -2094,6 +2215,19 @@ static void tick_sound(void)
             muse_settings_tts_voice(voice);
             set_text(s_tts_voice, voice[0] ? voice : "Default");
         }
+    }
+    if (s_cartesia_key) {
+        if (s_cartesia_key_bad_us && esp_timer_get_time() - s_cartesia_key_bad_us < 5000000) {
+            set_text(s_cartesia_key, "Invalid");
+        } else {
+            s_cartesia_key_bad_us = 0;
+            set_text(s_cartesia_key, muse_settings_cartesia_key_len() ? "Set" : "Not set");
+        }
+    }
+    if (s_cartesia_voice) {
+        char voice[MUSE_CARTESIA_VOICE_MAX + 1];
+        muse_settings_cartesia_voice(voice);
+        set_text(s_cartesia_voice, muse_tts_cartesia_voice_display(voice));
     }
 #endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
@@ -3510,7 +3644,7 @@ static void on_about_fw(lv_event_t *e)
 static const page_t WIFI = { &s_wifi, build_wifi_page, NULL };
 static const page_t HATCH = { &s_hatch, build_hatch_page, NULL };
 static const page_t BLE = { &s_ble, build_ble_page, NULL };
-static const page_t SOUND = { &s_sound, build_sound_page, NULL };
+/* SOUND is defined above build_sound_page so CARTESIA_VOICE can parent to it. */
 static const page_t SLEEP = { &s_sleep, build_sleep_page, NULL };
 static const page_t FACE = { &s_facep, build_face_page, NULL };
 static const page_t BATTERY = { &s_battery, build_battery_page, NULL };
@@ -3869,6 +4003,10 @@ void muse_settings_ui_tick(bool visible)
         tick_ble();
     } else if (s_current == s_sound) {
         tick_sound();
+#if CONFIG_MUSE_GEMINI_TTS
+    } else if (s_current == s_cartesia_voice_p) {
+        tick_cartesia_voice();
+#endif
     } else if (s_current == s_sleep) {
         tick_sleep();
     } else if (s_current == s_facep) {
@@ -4080,6 +4218,9 @@ const char *muse_settings_ui_page_name(void)
         { s_text, "text" }, { s_talk, "talk" }, { s_aboutp, "about" }, { s_dev, "developer" },
         { s_tests, "tests" }, { s_vib, "vibration" }, { s_passp, "passcode" }, { s_pass_lockp, "passcode_lock" },
         { s_facep, "watchface" }, { s_proxy, "proxy" },
+#if CONFIG_MUSE_GEMINI_TTS
+        { s_cartesia_voice_p, "cartesia_voice" },
+#endif
 #if CONFIG_MUSE_UI_THEME
         { s_appearance, "appearance" },
 #endif

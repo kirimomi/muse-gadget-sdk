@@ -973,3 +973,562 @@ bool muse_tts_parser_finish(muse_tts_parser_t *p)
     }
     return flush_pcm(p);
 }
+
+/* ---- Cartesia Sonic WebSocket TTS helpers ---- */
+
+static const muse_tts_cartesia_voice_t CARTESIA_VOICES[] = {
+    { "Yumiko", "Yumiko (Female)", "2b568345-1d48-4047-b25f-7baccf842eb0" },
+    { "Yuki",   "Yuki (Calm F)",   "59d4fd2f-f5eb-4410-8105-58db7661144f" },
+    { "Kenji",  "Kenji (Calm M)",  "6b92f628-be90-497c-8f4c-3b035002df71" },
+    { "Daiki",  "Daiki (Male)",    "e8a863c6-22c7-4671-86ca-91cacffc038d" },
+    { "Story",  "Story (Youth)",   "44863732-e415-4084-8ba1-deabe34ce3d2" },
+};
+
+static bool ascii_ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+size_t muse_tts_cartesia_voice_count(void)
+{
+    return sizeof(CARTESIA_VOICES) / sizeof(CARTESIA_VOICES[0]);
+}
+
+const muse_tts_cartesia_voice_t *muse_tts_cartesia_voice_at(size_t idx)
+{
+    if (idx >= muse_tts_cartesia_voice_count()) {
+        return NULL;
+    }
+    return &CARTESIA_VOICES[idx];
+}
+
+const char *muse_tts_cartesia_resolve_voice(const char *voice)
+{
+    if (!voice || !voice[0]) {
+        return CARTESIA_VOICES[0].id;
+    }
+    for (size_t i = 0; i < muse_tts_cartesia_voice_count(); i++) {
+        if (ascii_ieq(voice, CARTESIA_VOICES[i].name) || ascii_ieq(voice, CARTESIA_VOICES[i].id)) {
+            return CARTESIA_VOICES[i].id;
+        }
+    }
+    return voice;
+}
+
+const char *muse_tts_cartesia_voice_display(const char *voice)
+{
+    if (!voice || !voice[0]) {
+        return CARTESIA_VOICES[0].name;
+    }
+    for (size_t i = 0; i < muse_tts_cartesia_voice_count(); i++) {
+        if (ascii_ieq(voice, CARTESIA_VOICES[i].name) || ascii_ieq(voice, CARTESIA_VOICES[i].id)) {
+            return CARTESIA_VOICES[i].name;
+        }
+    }
+    return voice;
+}
+
+void muse_tts_b64_encode_16(const uint8_t in[16], char out[25])
+{
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < 15; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
+        out[o++] = tbl[(v >> 18) & 0x3f];
+        out[o++] = tbl[(v >> 12) & 0x3f];
+        out[o++] = tbl[(v >> 6) & 0x3f];
+        out[o++] = tbl[v & 0x3f];
+    }
+    uint32_t last = (uint32_t)in[15] << 16;
+    out[o++] = tbl[(last >> 18) & 0x3f];
+    out[o++] = tbl[(last >> 12) & 0x3f];
+    out[o++] = '=';
+    out[o++] = '=';
+    out[o] = '\0';
+}
+
+size_t muse_tts_cartesia_build_ws_upgrade(const char *api_key, const char *ws_key_b64,
+                                          char *out, size_t cap)
+{
+    if (!api_key || !api_key[0] || !ws_key_b64 || !ws_key_b64[0] || !out || cap < 128) {
+        return 0;
+    }
+    if (!muse_tts_validate_key(api_key, 128) || !muse_tts_validate_key(ws_key_b64, 64)) {
+        return 0;
+    }
+    int n = snprintf(out, cap,
+                     "GET " MUSE_CARTESIA_WS_PATH "?cartesia_version=" MUSE_CARTESIA_API_VERSION " HTTP/1.1\r\n"
+                     "Host: " MUSE_CARTESIA_HOST "\r\n"
+                     "Upgrade: websocket\r\n"
+                     "Connection: Upgrade\r\n"
+                     "Sec-WebSocket-Version: 13\r\n"
+                     "Sec-WebSocket-Key: %s\r\n"
+                     "X-API-Key: %s\r\n"
+                     "Cartesia-Version: " MUSE_CARTESIA_API_VERSION "\r\n"
+                     "\r\n",
+                     ws_key_b64, api_key);
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+}
+
+int muse_tts_ws_parse_status(const char *hdr, size_t len)
+{
+    if (!hdr || len < 12 || memcmp(hdr, "HTTP/", 5) != 0) {
+        return 0;
+    }
+    size_t i = 5;
+    while (i < len && hdr[i] != ' ' && hdr[i] != '\r' && hdr[i] != '\n') {
+        i++;
+    }
+    if (i + 4 > len || hdr[i] != ' ') {
+        return 0;
+    }
+    const char *c = hdr + i + 1;
+    if (c[0] < '0' || c[0] > '9' || c[1] < '0' || c[1] > '9' || c[2] < '0' || c[2] > '9') {
+        return 0;
+    }
+    return (c[0] - '0') * 100 + (c[1] - '0') * 10 + (c[2] - '0');
+}
+
+size_t muse_tts_cartesia_build_request_n(const char *text, size_t text_len,
+                                         const char *model, const char *voice,
+                                         const char *language, const char *context_id,
+                                         bool cont, char *out, size_t cap)
+{
+    if (!text || !text_len || !out || cap < 128) {
+        return 0;
+    }
+    const char *m = (model && model[0]) ? model : MUSE_CARTESIA_DEFAULT_MODEL;
+    if (!muse_tts_validate_ident(m, 63)) {
+        return 0;
+    }
+    if (voice && voice[0] && !muse_tts_validate_ident(voice, 63)) {
+        return 0;
+    }
+    const char *voice_id = muse_tts_cartesia_resolve_voice(voice);
+    if (!voice_id || !voice_id[0] || !muse_tts_validate_ident(voice_id, 63)) {
+        return 0;
+    }
+    if (language && language[0] && !muse_tts_validate_ident(language, 15)) {
+        return 0;
+    }
+    if (!context_id || !context_id[0] || !muse_tts_validate_ident(context_id, 63)) {
+        return 0;
+    }
+
+#define APPEND_LIT(lit) do { \
+    if (!append_raw(out, cap, &pos, (lit), sizeof(lit) - 1)) return 0; \
+} while (0)
+
+    size_t pos = 0;
+    APPEND_LIT("{\"model_id\":\"");
+    if (!append_json_escaped_n(out, cap, &pos, m, strlen(m))) return 0;
+    APPEND_LIT("\",\"transcript\":\"");
+    if (!append_json_escaped_n(out, cap, &pos, text, text_len)) return 0;
+    APPEND_LIT("\",\"voice\":{\"mode\":\"id\",\"id\":\"");
+    if (!append_json_escaped_n(out, cap, &pos, voice_id, strlen(voice_id))) return 0;
+    APPEND_LIT("\"},\"output_format\":{\"container\":\"raw\",\"encoding\":\"pcm_s16le\",\"sample_rate\":16000}");
+    if (language && language[0]) {
+        APPEND_LIT(",\"language\":\"");
+        if (!append_json_escaped_n(out, cap, &pos, language, strlen(language))) return 0;
+        APPEND_LIT("\"");
+    }
+    APPEND_LIT(",\"context_id\":\"");
+    if (!append_json_escaped_n(out, cap, &pos, context_id, strlen(context_id))) return 0;
+    if (cont) {
+        APPEND_LIT("\",\"continue\":true}");
+    } else {
+        APPEND_LIT("\",\"continue\":false}");
+    }
+#undef APPEND_LIT
+    return pos;
+}
+
+size_t muse_tts_cartesia_build_cancel(const char *context_id, char *out, size_t cap)
+{
+    if (!context_id || !context_id[0] || !out || cap < 32 || !muse_tts_validate_ident(context_id, 63)) {
+        return 0;
+    }
+    int n = snprintf(out, cap, "{\"context_id\":\"%s\",\"cancel\":true}", context_id);
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+}
+
+/* ---- Streaming Cartesia JSON/base64/PCM16 parser ---- */
+
+enum {
+    CJ_SCAN = 0,
+    CJ_STR_KEY,
+    CJ_STR_TYPE,
+    CJ_STR_DATA,
+    CJ_STR_CTX,
+    CJ_STR_ERR,
+    CJ_STR_SKIP,
+    CJ_PRIM,
+};
+
+enum {
+    CKEY_NONE = 0,
+    CKEY_TYPE,
+    CKEY_DATA,
+    CKEY_DONE,
+    CKEY_STATUS_CODE,
+    CKEY_CTX,
+    CKEY_ERR,
+    CKEY_ERR_LOW,   /* title / error_code: used only if no error/message set yet */
+};
+
+static bool cartesia_flush_pcm(muse_tts_cartesia_parser_t *p)
+{
+    if (!p->pcm_len) {
+        return !p->aborted;
+    }
+    size_t n = p->pcm_len;
+    p->pcm_len = 0;
+    p->total_samples += n;
+    if (p->cb && !p->cb(p->pcm_buf, n, p->sample_rate, p->cb_ctx)) {
+        p->aborted = true;
+        return false;
+    }
+    return true;
+}
+
+static bool cartesia_push_byte(muse_tts_cartesia_parser_t *p, uint8_t b)
+{
+    if (!p->has_odd_byte) {
+        p->odd_byte = b;
+        p->has_odd_byte = true;
+        return true;
+    }
+    int16_t s = (int16_t)((uint16_t)p->odd_byte | ((uint16_t)b << 8));
+    p->has_odd_byte = false;
+    p->pcm_buf[p->pcm_len++] = s;
+    if (p->pcm_len == MUSE_TTS_PCM_BATCH) {
+        return cartesia_flush_pcm(p);
+    }
+    return true;
+}
+
+static bool cartesia_feed_b64_char(muse_tts_cartesia_parser_t *p, uint8_t c)
+{
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        return true;
+    }
+    if (c != '=' && b64_val(c) < 0) {
+        return true;
+    }
+    p->b64_q[p->b64_n++] = c;
+    if (p->b64_n < 4) {
+        return true;
+    }
+    p->b64_n = 0;
+    int v0 = b64_val(p->b64_q[0]);
+    int v1 = b64_val(p->b64_q[1]);
+    if (v0 < 0 || v1 < 0) {
+        return true;
+    }
+    if (!cartesia_push_byte(p, (uint8_t)((v0 << 2) | (v1 >> 4)))) {
+        return false;
+    }
+    if (p->b64_q[2] != '=') {
+        int v2 = b64_val(p->b64_q[2]);
+        if (v2 >= 0) {
+            if (!cartesia_push_byte(p, (uint8_t)(((v1 & 0x0f) << 4) | (v2 >> 2)))) {
+                return false;
+            }
+            if (p->b64_q[3] != '=') {
+                int v3 = b64_val(p->b64_q[3]);
+                if (v3 >= 0) {
+                    if (!cartesia_push_byte(p, (uint8_t)(((v2 & 0x03) << 6) | v3))) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool cartesia_finish_data(muse_tts_cartesia_parser_t *p)
+{
+    if (p->b64_n >= 2) {
+        while (p->b64_n < 4) {
+            p->b64_q[p->b64_n++] = '=';
+        }
+        p->b64_n = 3;
+        if (!cartesia_feed_b64_char(p, '=')) {
+            return false;
+        }
+    }
+    p->b64_n = 0;
+    return cartesia_flush_pcm(p);
+}
+
+static void cartesia_finish_prim(muse_tts_cartesia_parser_t *p)
+{
+    p->val_buf[p->val_len] = '\0';
+    if (p->cur_key == CKEY_DONE) {
+        if (strcmp(p->val_buf, "true") == 0) {
+            p->msg_done = true;
+        } else if (strcmp(p->val_buf, "false") == 0) {
+            p->msg_done = false;
+        }
+    } else if (p->cur_key == CKEY_STATUS_CODE && isdigit((unsigned char)p->val_buf[0])) {
+        p->status_code = (int)strtol(p->val_buf, NULL, 10);
+    }
+    p->val_len = 0;
+    p->expect_val = false;
+    p->cur_key = CKEY_NONE;
+    p->state = CJ_SCAN;
+}
+
+void muse_tts_cartesia_parser_init(muse_tts_cartesia_parser_t *p, muse_tts_pcm_cb_t cb, void *ctx)
+{
+    memset(p, 0, sizeof(*p));
+    p->cb = cb;
+    p->cb_ctx = ctx;
+    p->sample_rate = MUSE_CARTESIA_SAMPLE_RATE;
+}
+
+void muse_tts_cartesia_parser_begin_msg(muse_tts_cartesia_parser_t *p)
+{
+    if (!p) {
+        return;
+    }
+    p->state = CJ_SCAN;
+    p->esc = false;
+    p->expect_val = false;
+    p->cur_key = CKEY_NONE;
+    p->depth = 0;
+    p->key_len = 0;
+    p->key_overflow = false;
+    p->val_len = 0;
+    p->msg_type = MUSE_CARTESIA_MSG_NONE;
+    p->msg_done = false;
+    p->status_code = 0;
+    p->context_id[0] = '\0';
+    p->err_msg[0] = '\0';
+    p->b64_n = 0;
+}
+
+bool muse_tts_cartesia_parser_feed(muse_tts_cartesia_parser_t *p, const uint8_t *data, size_t len)
+{
+    if (!p || p->aborted) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = data[i];
+    rescan:
+        switch (p->state) {
+        case CJ_SCAN:
+            if (c == '"') {
+                p->esc = false;
+                if (p->expect_val) {
+                    if (p->depth == 1 && p->cur_key == CKEY_TYPE) {
+                        p->val_len = 0;
+                        p->state = CJ_STR_TYPE;
+                    } else if (p->depth == 1 && p->cur_key == CKEY_DATA &&
+                               p->msg_type != MUSE_CARTESIA_MSG_ERROR) {
+                        p->b64_n = 0;
+                        p->state = CJ_STR_DATA;
+                    } else if (p->depth == 1 && p->cur_key == CKEY_CTX) {
+                        p->val_len = 0;
+                        p->state = CJ_STR_CTX;
+                    } else if (p->depth == 1 &&
+                               (p->cur_key == CKEY_ERR || (p->cur_key == CKEY_ERR_LOW && !p->err_msg[0]))) {
+                        p->val_len = 0;
+                        p->state = CJ_STR_ERR;
+                    } else {
+                        p->state = CJ_STR_SKIP;
+                    }
+                    p->expect_val = false;
+                    p->cur_key = CKEY_NONE;
+                } else {
+                    p->key_len = 0;
+                    p->key_overflow = false;
+                    p->state = CJ_STR_KEY;
+                }
+            } else if (c == '{') {
+                p->depth++;
+                p->expect_val = false;
+                p->cur_key = CKEY_NONE;
+                p->key_len = 0;
+            } else if (c == '}') {
+                if (p->depth > 0) {
+                    p->depth--;
+                }
+                p->expect_val = false;
+                p->cur_key = CKEY_NONE;
+                p->key_len = 0;
+            } else if (c == '[' || c == ']' || c == ',') {
+                p->expect_val = false;
+                p->cur_key = CKEY_NONE;
+                p->key_len = 0;
+            } else if (c == ':') {
+                p->expect_val = true;
+                p->cur_key = CKEY_NONE;
+                if (p->depth == 1 && !p->key_overflow && p->key_len > 0) {
+                    p->key_buf[p->key_len] = '\0';
+                    if (strcmp(p->key_buf, "type") == 0) {
+                        p->cur_key = CKEY_TYPE;
+                    } else if (strcmp(p->key_buf, "data") == 0) {
+                        p->cur_key = CKEY_DATA;
+                    } else if (strcmp(p->key_buf, "done") == 0) {
+                        p->cur_key = CKEY_DONE;
+                    } else if (strcmp(p->key_buf, "status_code") == 0) {
+                        p->cur_key = CKEY_STATUS_CODE;
+                    } else if (strcmp(p->key_buf, "context_id") == 0) {
+                        p->cur_key = CKEY_CTX;
+                    } else if (strcmp(p->key_buf, "error") == 0 || strcmp(p->key_buf, "message") == 0) {
+                        p->cur_key = CKEY_ERR;
+                    } else if (strcmp(p->key_buf, "error_code") == 0 || strcmp(p->key_buf, "title") == 0) {
+                        p->cur_key = CKEY_ERR_LOW;
+                    }
+                }
+                p->key_len = 0;
+            } else if (p->expect_val && p->depth == 1 &&
+                       (p->cur_key == CKEY_DONE || p->cur_key == CKEY_STATUS_CODE) &&
+                       c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                p->val_len = 0;
+                if ((size_t)p->val_len + 1u < sizeof(p->val_buf)) {
+                    p->val_buf[p->val_len++] = (char)c;
+                }
+                p->state = CJ_PRIM;
+            }
+            break;
+
+        case CJ_PRIM:
+            if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                cartesia_finish_prim(p);
+                goto rescan;
+            }
+            if ((size_t)p->val_len + 1u < sizeof(p->val_buf)) {
+                p->val_buf[p->val_len++] = (char)c;
+            }
+            break;
+
+        case CJ_STR_KEY:
+            if (p->esc) {
+                p->esc = false;
+                if ((size_t)p->key_len + 1u < sizeof(p->key_buf)) {
+                    p->key_buf[p->key_len++] = (char)c;
+                } else {
+                    p->key_overflow = true;
+                }
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->state = CJ_SCAN;
+            } else if ((size_t)p->key_len + 1u < sizeof(p->key_buf)) {
+                p->key_buf[p->key_len++] = (char)c;
+            } else {
+                p->key_overflow = true;
+            }
+            break;
+
+        case CJ_STR_TYPE:
+            if (p->esc) {
+                p->esc = false;
+                if ((size_t)p->val_len + 1u < sizeof(p->val_buf)) {
+                    p->val_buf[p->val_len++] = (char)c;
+                }
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->val_buf[p->val_len] = '\0';
+                if (strcmp(p->val_buf, "chunk") == 0) {
+                    p->msg_type = MUSE_CARTESIA_MSG_CHUNK;
+                } else if (strcmp(p->val_buf, "done") == 0) {
+                    p->msg_type = MUSE_CARTESIA_MSG_DONE;
+                } else if (strcmp(p->val_buf, "error") == 0) {
+                    p->msg_type = MUSE_CARTESIA_MSG_ERROR;
+                } else {
+                    p->msg_type = MUSE_CARTESIA_MSG_OTHER;
+                }
+                p->state = CJ_SCAN;
+            } else if ((size_t)p->val_len + 1u < sizeof(p->val_buf)) {
+                p->val_buf[p->val_len++] = (char)c;
+            }
+            break;
+
+        case CJ_STR_DATA:
+            if (p->esc) {
+                p->esc = false;
+                if (c == '/' && !cartesia_feed_b64_char(p, '/')) {
+                    return false;
+                }
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->state = CJ_SCAN;
+                if (!cartesia_finish_data(p)) {
+                    return false;
+                }
+            } else {
+                if (!cartesia_feed_b64_char(p, c)) {
+                    return false;
+                }
+            }
+            break;
+
+        case CJ_STR_CTX:
+            if (p->esc) {
+                p->esc = false;
+                if ((size_t)p->val_len + 1u < sizeof(p->context_id)) {
+                    p->context_id[p->val_len++] = (char)c;
+                }
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->context_id[p->val_len] = '\0';
+                p->state = CJ_SCAN;
+            } else if ((size_t)p->val_len + 1u < sizeof(p->context_id)) {
+                p->context_id[p->val_len++] = (char)c;
+            }
+            break;
+
+        case CJ_STR_ERR:
+            if (p->esc) {
+                p->esc = false;
+                if ((size_t)p->val_len + 1u < sizeof(p->err_msg)) {
+                    p->err_msg[p->val_len++] = (char)c;
+                }
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->err_msg[p->val_len] = '\0';
+                p->state = CJ_SCAN;
+            } else if ((size_t)p->val_len + 1u < sizeof(p->err_msg)) {
+                p->err_msg[p->val_len++] = (char)c;
+            }
+            break;
+
+        case CJ_STR_SKIP:
+            if (p->esc) {
+                p->esc = false;
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->state = CJ_SCAN;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+bool muse_tts_cartesia_parser_end_msg(muse_tts_cartesia_parser_t *p)
+{
+    if (!p || p->aborted) {
+        return false;
+    }
+    if (p->state == CJ_PRIM) {
+        cartesia_finish_prim(p);
+    }
+    return cartesia_flush_pcm(p);
+}

@@ -2639,7 +2639,7 @@ static void start_tts(void)
 #if CONFIG_MUSE_GEMINI_TTS
         bool can_speak = !s_turn.text && s_turn.texts && m.len > 0 &&
                          muse_settings_speaker_on() && muse_settings_volume() > 0 &&
-                         muse_settings_gemini_key_len() > 0 && muse_wifi_connected();
+                         muse_settings_tts_configured() && muse_wifi_connected();
 #if CONFIG_MUSE_BOARD_WXM_WG1200
         if (s_turn.ui_text) {
             can_speak = false;
@@ -2657,7 +2657,9 @@ static void start_tts(void)
                 s_turn.tts_gemini = true;
                 s_turn.down_rate = 0;
                 mark(M_TTS);
-                ESP_LOGI(TAG, "speaking message %s via Gemini TTS (%u bytes)", m.id, (unsigned)tlen);
+                ESP_LOGI(TAG, "speaking message %s via %s TTS (%u bytes)", m.id,
+                         muse_settings_tts_provider() == MUSE_TTS_PROVIDER_CARTESIA ? "Cartesia" : "Gemini",
+                         (unsigned)tlen);
                 show_reply_start(m);
                 return;
             }
@@ -2820,7 +2822,7 @@ static void decode_gemini_tts(void)
             /* TTS failed before any audio played: fall back cleanly to reading-pace captions. */
             m.pcm_frames = (uint32_t)((uint64_t)shown * MIC_RATE / TEXT_CHARS_PER_S);
             s_turn.silent = true;
-            ESP_LOGW(TAG, "Gemini TTS failed for %s; falling back to text captions", m.id);
+            ESP_LOGW(TAG, "TTS failed for %s; falling back to text captions", m.id);
             return;
         }
         size_t spoken = muse_tts_spoken_bytes();
@@ -2831,7 +2833,7 @@ static void decode_gemini_tts(void)
             uint32_t rem_frames = (uint32_t)((uint64_t)rem * MIC_RATE / TEXT_CHARS_PER_S);
             m.pcm_frames = (s_turn.pcm_out - m.pcm_start) + rem_frames;
             s_turn.silent = true;
-            ESP_LOGW(TAG, "Gemini TTS failed mid-reply for %s (%u/%u bytes spoken); "
+            ESP_LOGW(TAG, "TTS failed mid-reply for %s (%u/%u bytes spoken); "
                           "pacing remaining text silently",
                      m.id, (unsigned)spoken, (unsigned)shown);
             return;

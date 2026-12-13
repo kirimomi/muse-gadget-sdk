@@ -42,7 +42,9 @@
 #define MUSE_VM_MAX 63
 #define MUSE_TOKEN_MAX 1023
 #define MUSE_GEMINI_KEY_MAX 128
+#define MUSE_CARTESIA_KEY_MAX 128
 #define MUSE_TTS_VOICE_MAX 31
+#define MUSE_CARTESIA_VOICE_MAX 63
 #define MUSE_TTS_MODEL_MAX 63
 
 #define MUSE_MIC_GAIN_MAX 36      /* dB; ES7210 PGA, applied in 3 dB steps */
@@ -226,8 +228,18 @@ void muse_settings_set_hatch_vm(const char *vm);
 esp_err_t muse_settings_set_hatch_token(const char *token, bool append);
 
 #if CONFIG_MUSE_GEMINI_TTS
-/* Gemini TTS settings (CONFIG_MUSE_GEMINI_TTS): kept in RAM for PSRAM-stack
+typedef enum {
+    MUSE_TTS_PROVIDER_GEMINI = 0,
+    MUSE_TTS_PROVIDER_CARTESIA = 1,
+} muse_tts_provider_t;
+
+/* TTS settings (CONFIG_MUSE_GEMINI_TTS): kept in RAM for PSRAM-stack
  * callers and persisted in NVS under MUSE_SETTINGS_NS (wiped on owner change). */
+muse_tts_provider_t muse_settings_tts_provider(void);
+esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t provider);
+/* True if the currently selected TTS provider has an API key configured. */
+bool muse_settings_tts_configured(void);
+
 void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1]);
 size_t muse_settings_gemini_key_len(void);
 esp_err_t muse_settings_set_gemini_key(const char *key);
@@ -235,4 +247,13 @@ void muse_settings_tts_voice(char out[MUSE_TTS_VOICE_MAX + 1]);
 esp_err_t muse_settings_set_tts_voice(const char *voice);
 void muse_settings_tts_model(char out[MUSE_TTS_MODEL_MAX + 1]);
 esp_err_t muse_settings_set_tts_model(const char *model);
+
+void muse_settings_cartesia_key(char out[MUSE_CARTESIA_KEY_MAX + 1]);
+size_t muse_settings_cartesia_key_len(void);
+uint32_t muse_settings_cartesia_key_gen(void);
+esp_err_t muse_settings_set_cartesia_key(const char *key);
+void muse_settings_cartesia_voice(char out[MUSE_CARTESIA_VOICE_MAX + 1]);
+esp_err_t muse_settings_set_cartesia_voice(const char *voice);
+void muse_settings_cartesia_model(char out[MUSE_TTS_MODEL_MAX + 1]);
+esp_err_t muse_settings_set_cartesia_model(const char *model);
 #endif

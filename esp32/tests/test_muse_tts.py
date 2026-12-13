@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Host unit tests for Gemini TTS core parser/builder, settings, BLE gate, and redaction."""
+"""Host unit tests for Gemini & Cartesia TTS core parser/builder, settings, BLE gate, and redaction."""
 
 from __future__ import annotations
 
@@ -124,6 +124,61 @@ int main(int argc, char **argv)
         size_t nn = muse_tts_build_request_n("hello world", 5, "Kore", req_n, sizeof(req_n));
         size_t ns = muse_tts_build_request("hello", "Kore", req_s, sizeof(req_s));
         assert(nn > 0 && nn == ns && memcmp(req_n, req_s, nn) == 0);
+
+        /* Cartesia voice presets & resolver */
+        assert(muse_tts_cartesia_voice_count() >= 5);
+        const muse_tts_cartesia_voice_t *v0 = muse_tts_cartesia_voice_at(0);
+        assert(v0 && strcmp(v0->name, "Yumiko") == 0);
+        assert(muse_tts_cartesia_voice_at(99) == NULL);
+        assert(strcmp(muse_tts_cartesia_resolve_voice(""), v0->id) == 0);
+        assert(strcmp(muse_tts_cartesia_resolve_voice(NULL), v0->id) == 0);
+        assert(strcmp(muse_tts_cartesia_resolve_voice("yumiko"), v0->id) == 0);
+        assert(strcmp(muse_tts_cartesia_resolve_voice("YUKI"), "59d4fd2f-f5eb-4410-8105-58db7661144f") == 0);
+        assert(strcmp(muse_tts_cartesia_resolve_voice("11111111-2222-3333-4444-555555555555"),
+                      "11111111-2222-3333-4444-555555555555") == 0);
+        assert(strcmp(muse_tts_cartesia_voice_display(""), "Yumiko") == 0);
+        assert(strcmp(muse_tts_cartesia_voice_display(v0->id), "Yumiko") == 0);
+        assert(strcmp(muse_tts_cartesia_voice_display("kenji"), "Kenji") == 0);
+        assert(strcmp(muse_tts_cartesia_voice_display("11111111-2222-3333-4444-555555555555"),
+                      "11111111-2222-3333-4444-555555555555") == 0);
+
+        /* RFC 6455 Sec-WebSocket-Key base64 encoding */
+        const uint8_t sample_nonce[16] = "the sample nonce";
+        char b64_key[25];
+        muse_tts_b64_encode_16(sample_nonce, b64_key);
+        assert(strcmp(b64_key, "dGhlIHNhbXBsZSBub25jZQ==") == 0);
+
+        /* Cartesia WS upgrade request builder & HTTP status parser */
+        char upg[512];
+        const char *dummy_ckey = "sk" "_car_" "000000000000000000000000";
+        size_t ulen = muse_tts_cartesia_build_ws_upgrade(dummy_ckey, b64_key, upg, sizeof(upg));
+        assert(ulen > 0);
+        assert(strstr(upg, "GET /tts/websocket?cartesia_version=" MUSE_CARTESIA_API_VERSION " HTTP/1.1\r\n") == upg);
+        assert(strstr(upg, "Host: api.cartesia.ai\r\n") != NULL);
+        assert(strstr(upg, "X-API-Key: sk" "_car_" "000000000000000000000000\r\n") != NULL);
+        assert(strstr(upg, "Cartesia-Version: " MUSE_CARTESIA_API_VERSION "\r\n") != NULL);
+        /* API key must never appear in the request line URL */
+        const char *eol = strstr(upg, "\r\n");
+        assert(eol && strstr(upg, dummy_ckey) > eol);
+        assert(muse_tts_cartesia_build_ws_upgrade("", b64_key, upg, sizeof(upg)) == 0);
+        assert(muse_tts_cartesia_build_ws_upgrade("bad\r\nkey", b64_key, upg, sizeof(upg)) == 0);
+        assert(muse_tts_cartesia_build_ws_upgrade(dummy_ckey, b64_key, upg, 64) == 0);
+
+        assert(muse_tts_ws_parse_status("HTTP/1.1 101 Switching Protocols\r\n\r\n", 36) == 101);
+        assert(muse_tts_ws_parse_status("HTTP/1.1 401 Unauthorized\r\n\r\n", 29) == 401);
+        assert(muse_tts_ws_parse_status("BAD", 3) == 0);
+        assert(muse_tts_ws_parse_status("HTTP/1.1 abc\r\n", 14) == 0);
+
+        /* Cartesia request & cancel builders edge checks */
+        char creq[512];
+        assert(muse_tts_cartesia_build_request_n("", 0, "sonic-3.6", "Yumiko", "ja", "ctx-1", false, creq, sizeof(creq)) == 0);
+        assert(muse_tts_cartesia_build_request_n("hi", 2, "../bad", "Yumiko", "ja", "ctx-1", false, creq, sizeof(creq)) == 0);
+        assert(muse_tts_cartesia_build_request_n("hi", 2, "sonic-3.6", "../bad", "ja", "ctx-1", false, creq, sizeof(creq)) == 0);
+        assert(muse_tts_cartesia_build_request_n("hi", 2, "sonic-3.6", "Yumiko", "ja", "", false, creq, sizeof(creq)) == 0);
+        assert(muse_tts_cartesia_build_request_n("hi", 2, "sonic-3.6", "Yumiko", "ja", "ctx-1", false, creq, 64) == 0);
+        size_t clen = muse_tts_cartesia_build_cancel("ctx-1", creq, sizeof(creq));
+        assert(clen > 0 && strcmp(creq, "{\"context_id\":\"ctx-1\",\"cancel\":true}") == 0);
+        assert(muse_tts_cartesia_build_cancel("../bad", creq, sizeof(creq)) == 0);
         return 0;
     }
 
@@ -165,6 +220,67 @@ int main(int argc, char **argv)
         size_t n = muse_tts_build_request(argv[2], argv[3], out, sizeof(out));
         assert(n > 0);
         fwrite(out, 1, n, stdout);
+        return 0;
+    }
+
+    if (argc == 8 && strcmp(argv[1], "cartesia_request") == 0) {
+        char out[4096];
+        bool cont = strcmp(argv[7], "1") == 0;
+        size_t n = muse_tts_cartesia_build_request_n(argv[2], strlen(argv[2]),
+                                                     argv[3], argv[4], argv[5], argv[6],
+                                                     cont, out, sizeof(out));
+        assert(n > 0);
+        fwrite(out, 1, n, stdout);
+        return 0;
+    }
+
+    if (argc >= 3 && strcmp(argv[1], "cartesia_parse") == 0) {
+        size_t step = (size_t)strtoul(argv[2], NULL, 10);
+        size_t abort_after = argc >= 4 ? (size_t)strtoul(argv[3], NULL, 10) : 0;
+        size_t in_len = 0;
+        uint8_t *in = read_stdin_all(&in_len);
+
+        sink_t sink = {
+            .samples = (int16_t *)malloc(16384 * sizeof(int16_t)),
+            .len = 0,
+            .cap = 16384,
+            .last_rate = 0,
+            .abort_after = abort_after,
+        };
+        assert(sink.samples);
+
+        /* Input is newline-separated JSON messages (one WS message per line). */
+        muse_tts_cartesia_parser_t p;
+        muse_tts_cartesia_parser_init(&p, on_pcm, &sink);
+        bool ok = true;
+        size_t pos = 0;
+        while (pos < in_len && ok) {
+            size_t end = pos;
+            while (end < in_len && in[end] != '\n') end++;
+            if (end > pos) {
+                muse_tts_cartesia_parser_begin_msg(&p);
+                for (size_t off = pos; off < end; ) {
+                    size_t chunk = step && off + step < end ? step : end - off;
+                    if (!muse_tts_cartesia_parser_feed(&p, in + off, chunk)) {
+                        ok = false;
+                        break;
+                    }
+                    off += chunk;
+                }
+                if (ok) {
+                    ok = muse_tts_cartesia_parser_end_msg(&p);
+                }
+            }
+            pos = end < in_len ? end + 1 : in_len;
+        }
+        printf("ok=%d rate=%d type=%d done=%d status=%d ctx=%s err=%s\n",
+               ok ? 1 : 0, p.sample_rate, (int)p.msg_type, p.msg_done ? 1 : 0,
+               p.status_code, p.context_id, p.err_msg);
+        for (size_t i = 0; i < sink.len && i < sink.cap; i++) {
+            printf("%d%c", sink.samples[i], (i + 1 == sink.len) ? '\n' : ',');
+        }
+        free(sink.samples);
+        free(in);
         return 0;
     }
 
@@ -360,6 +476,70 @@ int main(void)
     assert(muse_settings_set_tts_voice("") == ESP_OK);
     muse_settings_tts_voice(voice);
     assert(strcmp(voice, "Kore") == 0);
+
+    /* ---- Cartesia TTS & provider selection ---- */
+    char ckey[MUSE_CARTESIA_KEY_MAX + 1], cvoice[MUSE_CARTESIA_VOICE_MAX + 1], cmodel[MUSE_TTS_MODEL_MAX + 1];
+    assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_GEMINI);
+    assert(!muse_settings_tts_configured());
+    assert(muse_settings_cartesia_key_len() == 0);
+    muse_settings_cartesia_voice(cvoice);
+    muse_settings_cartesia_model(cmodel);
+    assert(strcmp(cvoice, "Yumiko") == 0);
+    assert(strcmp(cmodel, "sonic-3.6") == 0);
+
+    /* Active provider determines tts_configured() */
+    assert(muse_settings_set_gemini_key("AI" "za" "0" "00000000000000000000000000000000") == ESP_OK);
+    assert(muse_settings_tts_configured());
+    assert(muse_settings_set_tts_provider((muse_tts_provider_t)99) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_tts_provider(MUSE_TTS_PROVIDER_CARTESIA) == ESP_OK);
+    assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_CARTESIA);
+    assert(!muse_settings_tts_configured());  /* Cartesia selected, but Cartesia key not set */
+
+    /* Reject invalid Cartesia inputs */
+    assert(muse_settings_set_cartesia_key("bad key") == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_cartesia_voice("../evil") == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_cartesia_model("bad/model") == ESP_ERR_INVALID_ARG);
+
+    /* Save Cartesia key, voice (UUID), and model, verify gen bump and NVS reload */
+    uint32_t gen0 = muse_settings_cartesia_key_gen();
+    const char *dummy_ckey = "sk" "_car_" "000000000000000000000000";
+    assert(muse_settings_set_cartesia_key(dummy_ckey) == ESP_OK);
+    assert(muse_settings_cartesia_key_gen() != gen0);
+    assert(muse_settings_tts_configured());
+    assert(muse_settings_set_cartesia_voice("59d4fd2f-f5eb-4410-8105-58db7661144f") == ESP_OK);
+    assert(muse_settings_set_cartesia_model("sonic-3") == ESP_OK);
+
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_CARTESIA);
+    assert(muse_settings_tts_configured());
+    muse_settings_cartesia_key(ckey);
+    muse_settings_cartesia_voice(cvoice);
+    muse_settings_cartesia_model(cmodel);
+    assert(strcmp(ckey, dummy_ckey) == 0);
+    assert(strcmp(cvoice, "59d4fd2f-f5eb-4410-8105-58db7661144f") == 0);
+    assert(strcmp(cmodel, "sonic-3") == 0);
+
+    /* Owner wipe clears Cartesia key & resets provider/voice/model */
+    uint32_t gen1 = muse_settings_cartesia_key_gen();
+    muse_settings_forget_owner();
+    assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_GEMINI);
+    assert(muse_settings_cartesia_key_len() == 0);
+    assert(muse_settings_cartesia_key_gen() != gen1);
+    assert(!muse_settings_tts_configured());
+    muse_settings_cartesia_voice(cvoice);
+    muse_settings_cartesia_model(cmodel);
+    assert(strcmp(cvoice, "Yumiko") == 0);
+    assert(strcmp(cmodel, "sonic-3.6") == 0);
+
+    /* Clear via empty string */
+    assert(muse_settings_set_cartesia_key(dummy_ckey) == ESP_OK);
+    assert(muse_settings_set_cartesia_key("") == ESP_OK);
+    assert(muse_settings_cartesia_key_len() == 0);
+    assert(muse_settings_set_cartesia_voice("Kenji") == ESP_OK);
+    assert(muse_settings_set_cartesia_voice("") == ESP_OK);
+    muse_settings_cartesia_voice(cvoice);
+    assert(strcmp(cvoice, "Yumiko") == 0);
     return 0;
 }
 """
@@ -525,16 +705,285 @@ static void xTaskNotifyGive(TaskHandle_t h) {
     pthread_mutex_unlock(&h->mu);
 }
 static uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t wait) {
-    (void)clear; (void)wait;
+    (void)clear;
     TaskHandle_t h = s_worker_handle;
     pthread_mutex_lock(&h->mu);
-    while (h->notified == 0) {
-        pthread_cond_wait(&h->cv, &h->mu);
+    if (h->notified == 0) {
+        if (wait == portMAX_DELAY) {
+            while (h->notified == 0) {
+                pthread_cond_wait(&h->cv, &h->mu);
+            }
+        } else {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t ns = (uint64_t)ts.tv_nsec + (uint64_t)wait * 1000000ULL;
+            ts.tv_sec += (time_t)(ns / 1000000000ULL);
+            ts.tv_nsec = (long)(ns % 1000000000ULL);
+            pthread_cond_timedwait(&h->cv, &h->mu, &ts);
+        }
     }
     uint32_t n = (uint32_t)h->notified;
     h->notified = 0;
     pthread_mutex_unlock(&h->mu);
     return n;
+}
+
+/* ---- Mock esp_random / lwip / esp_tls for Cartesia WS ---- */
+static uint32_t s_rng = 0x12345678u;
+static uint32_t esp_random(void) {
+    s_rng = s_rng * 1664525u + 1013904223u;
+    return s_rng;
+}
+
+#define F_GETFL 3
+#define F_SETFL 4
+#define O_NONBLOCK 0x800
+static int lwip_fcntl(int fd, int cmd, int val) { (void)fd; (void)cmd; return val; }
+
+#define ESP_TLS_ERR_SSL_WANT_READ -0x6900
+#define ESP_TLS_ERR_SSL_WANT_WRITE -0x6880
+typedef struct {
+    esp_err_t (*crt_bundle_attach)(void *);
+    int timeout_ms;
+} esp_tls_cfg_t;
+
+typedef struct mock_tls {
+    bool connected;
+    bool upgraded;
+    bool closed;
+    uint8_t tx_buf[16384];
+    size_t tx_len;
+    size_t tx_parsed;
+    uint8_t rx_buf[32768];
+    size_t rx_len;
+    size_t rx_off;
+} esp_tls_t;
+
+static pthread_mutex_t s_ws_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_ws_cv = PTHREAD_COND_INITIALIZER;
+static int s_ws_connect_calls;
+static int s_ws_destroy_calls;
+static int s_ws_upgrade_status = 101;
+static int s_ws_req_count;
+static int s_ws_pong_count;
+static int s_ws_cancel_count;
+static char s_ws_last_upgrade[512];
+static char s_ws_req_bodies[8][2048];
+static char s_ws_chunk_b64[8][256];
+static int s_ws_script_n;
+static bool s_ws_stale_close_once;
+static bool s_ws_send_ping_first;
+static bool s_ws_fragment_chunk;
+static bool s_ws_error_mode;
+static bool s_ws_block_on_req;
+static bool s_ws_blocked_entered;
+
+static void ws_mock_append_rx(esp_tls_t *t, const void *data, size_t n) {
+    assert(t->rx_len + n <= sizeof(t->rx_buf));
+    memcpy(t->rx_buf + t->rx_len, data, n);
+    t->rx_len += n;
+}
+
+static void ws_mock_push_frame(esp_tls_t *t, bool fin, uint8_t opcode, const uint8_t *payload, size_t len) {
+    uint8_t hdr[10];
+    size_t hl = 0;
+    hdr[0] = (uint8_t)((fin ? 0x80u : 0x00u) | (opcode & 0x0fu));
+    if (len < 126) {
+        hdr[1] = (uint8_t)len;
+        hl = 2;
+    } else {
+        hdr[1] = 126;
+        hdr[2] = (uint8_t)(len >> 8);
+        hdr[3] = (uint8_t)(len & 0xffu);
+        hl = 4;
+    }
+    ws_mock_append_rx(t, hdr, hl);
+    if (len > 0) {
+        ws_mock_append_rx(t, payload, len);
+    }
+}
+
+static void ws_mock_extract_ctx(const char *json, char out[64]) {
+    out[0] = '\0';
+    const char *p = strstr(json, "\"context_id\":\"");
+    if (!p) return;
+    p += 14;
+    size_t i = 0;
+    while (p[i] && p[i] != '"' && i + 1 < 64) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = '\0';
+}
+
+static void ws_mock_process_tx(esp_tls_t *t) {
+    if (!t->upgraded) {
+        for (size_t i = 0; i + 3 < t->tx_len; i++) {
+            if (memcmp(t->tx_buf + i, "\r\n\r\n", 4) == 0) {
+                size_t hdr_len = i + 4;
+                size_t copy = hdr_len < sizeof(s_ws_last_upgrade) - 1 ? hdr_len : sizeof(s_ws_last_upgrade) - 1;
+                memcpy(s_ws_last_upgrade, t->tx_buf, copy);
+                s_ws_last_upgrade[copy] = '\0';
+                t->tx_parsed = hdr_len;
+                t->upgraded = true;
+                char resp[128];
+                int n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 %d %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                                 s_ws_upgrade_status, s_ws_upgrade_status == 101 ? "Switching Protocols" : "Error");
+                ws_mock_append_rx(t, resp, (size_t)n);
+                break;
+            }
+        }
+        return;
+    }
+
+    while (t->tx_len - t->tx_parsed >= 2) {
+        const uint8_t *f = t->tx_buf + t->tx_parsed;
+        size_t avail = t->tx_len - t->tx_parsed;
+        uint8_t opcode = f[0] & 0x0fu;
+        bool masked = (f[1] & 0x80u) != 0;
+        uint64_t plen = f[1] & 0x7fu;
+        size_t off = 2;
+        if (plen == 126) {
+            if (avail < 4) break;
+            plen = ((uint64_t)f[2] << 8) | f[3];
+            off = 4;
+        } else if (plen == 127) {
+            if (avail < 10) break;
+            plen = 0;
+            for (int i = 0; i < 8; i++) plen = (plen << 8) | f[2 + i];
+            off = 10;
+        }
+        assert(masked); /* RFC 6455: client frames MUST be masked */
+        if (avail < off + 4 + plen) break;
+        const uint8_t *mask = f + off;
+        off += 4;
+        char payload[2048];
+        size_t copy = plen < sizeof(payload) - 1 ? (size_t)plen : sizeof(payload) - 1;
+        for (size_t i = 0; i < copy; i++) {
+            payload[i] = (char)(f[off + i] ^ mask[i & 3u]);
+        }
+        payload[copy] = '\0';
+        t->tx_parsed += off + (size_t)plen;
+
+        if (opcode == 0xAu) {
+            s_ws_pong_count++;
+            continue;
+        }
+        if (opcode != 0x1u) {
+            continue;
+        }
+        if (strstr(payload, "\"cancel\":true") != NULL) {
+            s_ws_cancel_count++;
+            continue;
+        }
+        if (s_ws_stale_close_once) {
+            s_ws_stale_close_once = false;
+            t->closed = true;
+            continue;
+        }
+
+        int idx = s_ws_req_count++;
+        if (idx < 8) {
+            snprintf(s_ws_req_bodies[idx], sizeof(s_ws_req_bodies[idx]), "%s", payload);
+        }
+        char ctx[64];
+        ws_mock_extract_ctx(payload, ctx);
+
+        if (s_ws_block_on_req) {
+            s_ws_blocked_entered = true;
+            pthread_cond_broadcast(&s_ws_cv);
+            continue;
+        }
+        if (s_ws_error_mode) {
+            char err_msg[256];
+            int n = snprintf(err_msg, sizeof(err_msg),
+                             "{\"type\":\"error\",\"done\":true,\"status_code\":401,"
+                             "\"message\":\"Invalid API key\",\"context_id\":\"%s\"}", ctx);
+            ws_mock_push_frame(t, true, 0x1u, (const uint8_t *)err_msg, (size_t)n);
+            continue;
+        }
+
+        const char *b64 = (idx < s_ws_script_n) ? s_ws_chunk_b64[idx] : s_ws_chunk_b64[0];
+        char chunk_msg[512];
+        int cn = snprintf(chunk_msg, sizeof(chunk_msg),
+                          "{\"type\":\"chunk\",\"data\":\"%s\",\"done\":false,"
+                          "\"status_code\":206,\"context_id\":\"%s\"}", b64, ctx);
+        if (s_ws_fragment_chunk) {
+            size_t half = (size_t)cn / 2;
+            ws_mock_push_frame(t, false, 0x1u, (const uint8_t *)chunk_msg, half);
+            if (s_ws_send_ping_first) {
+                s_ws_send_ping_first = false;
+                ws_mock_push_frame(t, true, 0x9u, (const uint8_t *)"ping", 4);
+            }
+            ws_mock_push_frame(t, true, 0x0u, (const uint8_t *)(chunk_msg + half), (size_t)cn - half);
+        } else {
+            if (s_ws_send_ping_first) {
+                s_ws_send_ping_first = false;
+                ws_mock_push_frame(t, true, 0x9u, (const uint8_t *)"ping", 4);
+            }
+            ws_mock_push_frame(t, true, 0x1u, (const uint8_t *)chunk_msg, (size_t)cn);
+        }
+        char done_msg[192];
+        int dn = snprintf(done_msg, sizeof(done_msg),
+                          "{\"type\":\"done\",\"done\":true,\"status_code\":200,\"context_id\":\"%s\"}", ctx);
+        ws_mock_push_frame(t, true, 0x1u, (const uint8_t *)done_msg, (size_t)dn);
+    }
+}
+
+static esp_tls_t *esp_tls_init(void) { return (esp_tls_t *)calloc(1, sizeof(esp_tls_t)); }
+static int esp_tls_conn_destroy(esp_tls_t *tls) {
+    if (!tls) return 0;
+    pthread_mutex_lock(&s_ws_mu);
+    s_ws_destroy_calls++;
+    pthread_mutex_unlock(&s_ws_mu);
+    free(tls);
+    return 0;
+}
+static esp_err_t esp_tls_get_conn_sockfd(esp_tls_t *tls, int *fd) { (void)tls; *fd = 42; return ESP_OK; }
+static int network_proxy_tls_connect(const char *host, int hostlen, int port,
+                                     const esp_tls_cfg_t *cfg, esp_tls_t *tls) {
+    (void)cfg;
+    assert(hostlen == (int)strlen("api.cartesia.ai") && memcmp(host, "api.cartesia.ai", (size_t)hostlen) == 0);
+    assert(port == 443);
+    pthread_mutex_lock(&s_ws_mu);
+    s_ws_connect_calls++;
+    tls->connected = true;
+    pthread_mutex_unlock(&s_ws_mu);
+    return 1;
+}
+static ssize_t esp_tls_conn_write(esp_tls_t *tls, const void *data, size_t datalen) {
+    pthread_mutex_lock(&s_ws_mu);
+    if (tls->closed) {
+        pthread_mutex_unlock(&s_ws_mu);
+        return -1;
+    }
+    assert(tls->tx_len + datalen <= sizeof(tls->tx_buf));
+    memcpy(tls->tx_buf + tls->tx_len, data, datalen);
+    tls->tx_len += datalen;
+    ws_mock_process_tx(tls);
+    pthread_mutex_unlock(&s_ws_mu);
+    return (ssize_t)datalen;
+}
+static ssize_t esp_tls_conn_read(esp_tls_t *tls, void *data, size_t datalen) {
+    pthread_mutex_lock(&s_ws_mu);
+    if (tls->rx_off < tls->rx_len) {
+        size_t rem = tls->rx_len - tls->rx_off;
+        size_t take = datalen < rem ? datalen : rem;
+        memcpy(data, tls->rx_buf + tls->rx_off, take);
+        tls->rx_off += take;
+        if (tls->rx_off == tls->rx_len) {
+            tls->rx_off = tls->rx_len = 0;
+        }
+        pthread_mutex_unlock(&s_ws_mu);
+        return (ssize_t)take;
+    }
+    if (tls->closed) {
+        pthread_mutex_unlock(&s_ws_mu);
+        return 0;
+    }
+    pthread_mutex_unlock(&s_ws_mu);
+    return ESP_TLS_ERR_SSL_WANT_READ;
 }
 
 /* ---- Network proxy & settings stubs ---- */
@@ -547,9 +996,30 @@ static esp_transport_handle_t network_proxy_http_transport(bool tls) { (void)tls
 static void esp_transport_destroy(esp_transport_handle_t t) { (void)t; }
 
 #include "muse_settings.h"
-void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1]) { strcpy(out, "dummy-test-key"); }
+static atomic_int s_stub_provider = MUSE_TTS_PROVIDER_GEMINI;
+static atomic_uint_fast32_t s_stub_ckey_gen = 1;
+static char s_stub_ckey[MUSE_CARTESIA_KEY_MAX + 1];
+static char s_stub_cvoice[MUSE_CARTESIA_VOICE_MAX + 1] = "Yumiko";
+static char s_stub_cmodel[MUSE_TTS_MODEL_MAX + 1] = "sonic-3.6";
+
+muse_tts_provider_t muse_settings_tts_provider(void) { return (muse_tts_provider_t)atomic_load(&s_stub_provider); }
+void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1]) { strcpy(out, "dummy-" "gemini-" "key"); }
 void muse_settings_tts_voice(char out[MUSE_TTS_VOICE_MAX + 1]) { strcpy(out, "Kore"); }
 void muse_settings_tts_model(char out[MUSE_TTS_MODEL_MAX + 1]) { strcpy(out, "gemini-3.8-flash-lite-tts"); }
+void muse_settings_cartesia_key(char out[MUSE_CARTESIA_KEY_MAX + 1]) {
+    pthread_mutex_lock(&s_ws_mu);
+    strcpy(out, s_stub_ckey);
+    pthread_mutex_unlock(&s_ws_mu);
+}
+size_t muse_settings_cartesia_key_len(void) {
+    pthread_mutex_lock(&s_ws_mu);
+    size_t n = strlen(s_stub_ckey);
+    pthread_mutex_unlock(&s_ws_mu);
+    return n;
+}
+uint32_t muse_settings_cartesia_key_gen(void) { return (uint32_t)atomic_load(&s_stub_ckey_gen); }
+void muse_settings_cartesia_voice(char out[MUSE_CARTESIA_VOICE_MAX + 1]) { strcpy(out, s_stub_cvoice); }
+void muse_settings_cartesia_model(char out[MUSE_TTS_MODEL_MAX + 1]) { strcpy(out, s_stub_cmodel); }
 
 /* ---- Programmable mock esp_http_client ---- */
 typedef enum { HTTP_METHOD_GET = 0, HTTP_METHOD_POST = 1 } esp_http_client_method_t;
@@ -741,14 +1211,14 @@ static void set_sse_pcm_resp(int idx, const char *b64_pcm) {
     r->body_len = (size_t)n;
 }
 
-static size_t drain_until_done(int16_t *dst, size_t cap, muse_tts_status_t *out_st) {
+static size_t drain_until_done_rate(int16_t *dst, size_t cap, muse_tts_status_t *out_st, int expected_rate) {
     size_t total = 0;
     for (int iter = 0; iter < 5000; iter++) {
         muse_tts_status_t st = muse_tts_status();
         int rate = 0;
         size_t got = 0;
         while ((got = muse_tts_read_pcm(dst + total, cap - total, &rate)) > 0) {
-            assert(rate == 24000);
+            assert(rate == expected_rate);
             total += got;
             assert(total <= cap);
         }
@@ -760,6 +1230,26 @@ static size_t drain_until_done(int16_t *dst, size_t cap, muse_tts_status_t *out_
     }
     assert(0 && "timeout waiting for TTS job");
     return 0;
+}
+
+static size_t drain_until_done(int16_t *dst, size_t cap, muse_tts_status_t *out_st) {
+    return drain_until_done_rate(dst, cap, out_st, 24000);
+}
+
+static void reset_ws_mock(void) {
+    pthread_mutex_lock(&s_ws_mu);
+    s_ws_upgrade_status = 101;
+    s_ws_req_count = 0;
+    s_ws_pong_count = 0;
+    s_ws_cancel_count = 0;
+    memset(s_ws_req_bodies, 0, sizeof(s_ws_req_bodies));
+    s_ws_stale_close_once = false;
+    s_ws_send_ping_first = false;
+    s_ws_fragment_chunk = false;
+    s_ws_error_mode = false;
+    s_ws_block_on_req = false;
+    s_ws_blocked_entered = false;
+    pthread_mutex_unlock(&s_ws_mu);
 }
 
 int main(int argc, char **argv) {
@@ -912,6 +1402,115 @@ int main(int argc, char **argv) {
     assert(!muse_tts_start(ws, strlen(ws)));
     assert(s_req_count == 0);
 
+    /* ---- Test 7: Cartesia WS multi-chunk streaming, fragmented frame + server Ping/Pong ---- */
+    atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_CARTESIA);
+    pthread_mutex_lock(&s_ws_mu);
+    snprintf(s_stub_ckey, sizeof(s_stub_ckey), "%s%s%s", "sk", "_car_", "000000000000000000000000");
+    atomic_fetch_add(&s_stub_ckey_gen, 1);
+    snprintf(s_ws_chunk_b64[0], sizeof(s_ws_chunk_b64[0]), "%s", b64_0);
+    snprintf(s_ws_chunk_b64[1], sizeof(s_ws_chunk_b64[1]), "%s", b64_1);
+    snprintf(s_ws_chunk_b64[2], sizeof(s_ws_chunk_b64[2]), "%s", b64_2);
+    s_ws_script_n = 3;
+    s_ws_connect_calls = 0;
+    s_ws_destroy_calls = 0;
+    pthread_mutex_unlock(&s_ws_mu);
+    reset_ws_mock();
+    s_ws_fragment_chunk = true;
+    s_ws_send_ping_first = true;
+
+    assert(muse_tts_start(reply, reply_len));
+    size_t got7 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_OK);
+    assert(got7 == chunk_samples * 3);
+    assert(muse_tts_spoken_bytes() == reply_len);
+    assert(s_ws_connect_calls == 1);
+    assert(s_ws_destroy_calls == 0);   /* persistent WS stays open! */
+    assert(s_ws_req_count == 3);
+    assert(s_ws_pong_count == 1);      /* server Ping answered with Pong */
+    assert(strstr(s_ws_last_upgrade, "X-API-Key: sk" "_car_" "000000000000000000000000\r\n") != NULL);
+    assert(strstr(s_ws_req_bodies[0], "\"sample_rate\":16000") != NULL);
+    assert(strstr(s_ws_req_bodies[0], "\"encoding\":\"pcm_s16le\"") != NULL);
+    assert(strstr(s_ws_req_bodies[0], "\"language\":\"ja\"") != NULL);
+    assert(strstr(s_ws_req_bodies[0], "2b568345-1d48-4047-b25f-7baccf842eb0") != NULL);
+
+    /* ---- Test 8: Persistent WS reused on second reply (0 extra connects) ---- */
+    reset_ws_mock();
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got8 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_OK);
+    assert(got8 == chunk_samples);
+    assert(s_ws_connect_calls == 1);   /* STILL 1: zero reconnect latency! */
+    assert(s_ws_destroy_calls == 0);
+
+    /* ---- Test 9: Stale persistent WS closes on write/read -> reconnects fresh once ---- */
+    reset_ws_mock();
+    s_ws_stale_close_once = true;
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got9 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_OK);
+    assert(got9 == chunk_samples);
+    assert(s_ws_connect_calls == 2);   /* 1 fresh reconnect */
+    assert(s_ws_destroy_calls == 1);
+
+    /* ---- Test 10: Cartesia API error -> DONE_ERROR, 0 samples, closes WS ---- */
+    reset_ws_mock();
+    s_ws_error_mode = true;
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got10 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(got10 == 0);
+    assert(muse_tts_spoken_bytes() == 0);
+    assert(s_ws_destroy_calls == 2);
+
+    /* ---- Test 11: Empty Cartesia API key -> DONE_ERROR without connecting ---- */
+    reset_ws_mock();
+    pthread_mutex_lock(&s_ws_mu);
+    s_stub_ckey[0] = '\0';
+    atomic_fetch_add(&s_stub_ckey_gen, 1);
+    pthread_mutex_unlock(&s_ws_mu);
+    int connects_before = s_ws_connect_calls;
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got11 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(got11 == 0);
+    assert(s_ws_connect_calls == connects_before);
+
+    /* ---- Test 12: Cartesia barge-in cancel sends cancel frame & recovers cleanly ---- */
+    reset_ws_mock();
+    pthread_mutex_lock(&s_ws_mu);
+    snprintf(s_stub_ckey, sizeof(s_stub_ckey), "%s%s%s", "sk", "_car_", "000000000000000000000000");
+    atomic_fetch_add(&s_stub_ckey_gen, 1);
+    s_ws_block_on_req = true;
+    pthread_mutex_unlock(&s_ws_mu);
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    pthread_mutex_lock(&s_ws_mu);
+    while (!s_ws_blocked_entered) {
+        pthread_cond_wait(&s_ws_cv, &s_ws_mu);
+    }
+    pthread_mutex_unlock(&s_ws_mu);
+    muse_tts_cancel();
+    assert(muse_tts_status() == MUSE_TTS_IDLE);
+    vTaskDelay(30);
+    assert(s_ws_cancel_count == 1);
+
+    /* Fresh Cartesia job after cancel works and leaves WS open */
+    reset_ws_mock();
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got12 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_OK);
+    assert(got12 == chunk_samples);
+    int destroys_before_switch = s_ws_destroy_calls;
+
+    /* ---- Test 13: Switching back to Gemini closes Cartesia WS and runs Gemini ---- */
+    atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_GEMINI);
+    reset_mock(1);
+    set_sse_pcm_resp(0, b64_0);
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got13 = drain_until_done(buf, 1024, &st);
+    assert(st == MUSE_TTS_DONE_OK);
+    assert(got13 == chunk_samples);
+    assert(s_ws_destroy_calls == destroys_before_switch + 1);
+
     return 0;
 }
 """
@@ -962,18 +1561,25 @@ class MuseTtsCoreTest(unittest.TestCase):
             check=True,
         )
 
-        # Build BLE gate helper for tts.key gating check
+        # Build BLE gate helper for tts.key / tts.cartesia.key gating check
         cls.gate_exe = d / "gate_harness"
         (d / "gate_harness.c").write_text(r"""
 #include <assert.h>
 #include "muse_ble_gate.h"
 int main(void) {
     assert(muse_ble_gate_is_provisioning("tts.key"));
+    assert(muse_ble_gate_is_provisioning("tts.cartesia.key"));
+    assert(!muse_ble_gate_is_provisioning("tts.provider"));
     assert(!muse_ble_gate_is_provisioning("tts.voice"));
     assert(!muse_ble_gate_is_provisioning("tts.model"));
+    assert(!muse_ble_gate_is_provisioning("tts.cartesia.voice"));
+    assert(!muse_ble_gate_is_provisioning("tts.cartesia.model"));
     assert(!muse_ble_gate_allows("tts.key", true, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.key", false, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.key", true, false, 5000000, 10000000));
+    assert(!muse_ble_gate_allows("tts.cartesia.key", true, false, 5000000, 0));
+    assert(muse_ble_gate_allows("tts.cartesia.key", false, false, 5000000, 0));
+    assert(muse_ble_gate_allows("tts.cartesia.key", true, false, 5000000, 10000000));
     return 0;
 }
 """)
@@ -984,16 +1590,18 @@ int main(void) {
             check=True,
         )
 
-        # Build host harness compiling real muse_tts.c + muse_tts_core.c with mock HTTP/FreeRTOS
+        # Build host harness compiling real muse_tts.c + muse_tts_core.c with mock HTTP/TLS/FreeRTOS
         winc = d / "winc"
         (winc / "freertos").mkdir(parents=True)
+        (winc / "lwip").mkdir(parents=True)
         (winc / "mbedtls").mkdir(parents=True)
         for hdr in (
             "esp_crt_bundle.h", "esp_err.h", "esp_heap_caps.h", "esp_http_client.h",
-            "esp_log.h", "esp_timer.h", "network_proxy_tls.h", "sdkconfig.h",
+            "esp_log.h", "esp_random.h", "esp_timer.h", "esp_tls.h",
+            "network_proxy_tls.h", "sdkconfig.h",
             "freertos/FreeRTOS.h", "freertos/idf_additions.h",
             "freertos/semphr.h", "freertos/stream_buffer.h", "freertos/task.h",
-            "mbedtls/platform_util.h",
+            "lwip/sockets.h", "mbedtls/platform_util.h",
         ):
             (winc / hdr).write_text("/* host stub */\n")
         (d / "worker_harness.c").write_text(WORKER_HARNESS)
@@ -1138,10 +1746,107 @@ int main(void) {
         subprocess.run([str(self.settings_exe)], check=True)
 
     def test_redact_masks_tts_key_console_line(self) -> None:
-        fake_key = "AI" + "za" + "0" * 35
-        out = redact.redact_text(f">tts.key={fake_key}\n")
-        self.assertNotIn(fake_key[:8], out)
+        fake_gemini = "AI" + "za" + "0" * 35
+        out = redact.redact_text(f">tts.key={fake_gemini}\n")
+        self.assertNotIn(fake_gemini[:8], out)
         self.assertIn("<redacted:", out)
+
+        fake_cartesia = "sk" + "_car_" + "9" * 24
+        out_c = redact.redact_text(f">tts.cartesia.key={fake_cartesia}\n")
+        self.assertNotIn(fake_cartesia[:8], out_c)
+        self.assertIn("<redacted:", out_c)
+
+    def run_cartesia_parse(self, messages: list[dict | str], step: int = 0, abort_after: int = 0):
+        raw = "\n".join(m if isinstance(m, str) else json.dumps(m) for m in messages).encode("utf-8") + b"\n"
+        args = [str(self.core_exe), "cartesia_parse", str(step)]
+        if abort_after:
+            args.append(str(abort_after))
+        proc = subprocess.run(args, input=raw, capture_output=True, check=True)
+        lines = proc.stdout.decode().splitlines()
+        hdr = {}
+        for item in lines[0].split(" ", 6):
+            k, v = item.split("=", 1)
+            hdr[k] = v
+        samples = [int(x) for x in lines[1].split(",") if x] if len(lines) > 1 and lines[1] else []
+        return hdr, samples
+
+    def test_cartesia_request_json_japanese_presets_and_custom_uuid(self) -> None:
+        text = 'こんにちは、"Cartesia"！\n改行と\\バックスラッシュ\tタブ'
+        proc = subprocess.run(
+            [str(self.core_exe), "cartesia_request", text, "sonic-3.6", "Yuki", "ja", "ctx-123", "0"],
+            capture_output=True,
+            check=True,
+        )
+        body = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(body["model_id"], "sonic-3.6")
+        self.assertEqual(body["transcript"], text)
+        self.assertEqual(body["voice"], {"mode": "id", "id": "59d4fd2f-f5eb-4410-8105-58db7661144f"})
+        self.assertEqual(body["output_format"], {"container": "raw", "encoding": "pcm_s16le", "sample_rate": 16000})
+        self.assertEqual(body["language"], "ja")
+        self.assertEqual(body["context_id"], "ctx-123")
+        self.assertIs(body["continue"], False)
+
+        # Custom UUID, omitted language, continue=true
+        custom_uuid = "11111111-2222-3333-4444-555555555555"
+        proc2 = subprocess.run(
+            [str(self.core_exe), "cartesia_request", "テスト", "", custom_uuid, "", "ctx-456", "1"],
+            capture_output=True,
+            check=True,
+        )
+        body2 = json.loads(proc2.stdout.decode("utf-8"))
+        self.assertEqual(body2["model_id"], "sonic-3.6")
+        self.assertEqual(body2["voice"], {"mode": "id", "id": custom_uuid})
+        self.assertNotIn("language", body2)
+        self.assertIs(body2["continue"], True)
+
+    def test_cartesia_parser_streaming_pcm_odd_split_and_done(self) -> None:
+        samples = [((i * 251) % 65536) - 32768 for i in range(500)]
+        raw = struct.pack(f"<{len(samples)}h", *samples)
+        split = 277  # odd byte split across two WebSocket chunk messages
+        c1 = base64.b64encode(raw[:split]).decode("ascii").replace("/", r"\/")
+        c2 = base64.b64encode(raw[split:]).decode("ascii")
+        msgs = [
+            '{"type":"chunk","data":"' + c1 + '","done":false,"status_code":206,"context_id":"ctx-a"}',
+            {"type": "timestamps", "word_timestamps": {"words": ["hi"]}, "context_id": "ctx-a"},
+            {"type": "chunk", "data": c2, "done": False, "status_code": 206, "context_id": "ctx-a"},
+            {"type": "done", "done": True, "status_code": 200, "context_id": "ctx-a"},
+        ]
+        for step in (0, 17, 1):
+            hdr, got = self.run_cartesia_parse(msgs, step=step)
+            self.assertEqual(hdr["ok"], "1", f"step={step}")
+            self.assertEqual(hdr["rate"], "16000")
+            self.assertEqual(hdr["type"], "2")   # MUSE_CARTESIA_MSG_DONE
+            self.assertEqual(hdr["done"], "1")
+            self.assertEqual(hdr["status"], "200")
+            self.assertEqual(hdr["ctx"], "ctx-a")
+            self.assertEqual(got, samples)
+
+    def test_cartesia_parser_error_and_abort(self) -> None:
+        err_msg = {
+            "type": "error",
+            "done": True,
+            "status_code": 400,
+            "error_code": "model_not_found",
+            "message": "Invalid model ID",
+            "context_id": "ctx-err",
+        }
+        hdr, got = self.run_cartesia_parse([err_msg], step=1)
+        self.assertEqual(hdr["ok"], "1")
+        self.assertEqual(hdr["type"], "3")   # MUSE_CARTESIA_MSG_ERROR
+        self.assertEqual(hdr["status"], "400")
+        self.assertEqual(hdr["ctx"], "ctx-err")
+        self.assertEqual(hdr["err"], "Invalid model ID")
+        self.assertEqual(got, [])
+
+        samples = list(range(600))
+        b64 = base64.b64encode(struct.pack(f"<{len(samples)}h", *samples)).decode("ascii")
+        hdr2, got2 = self.run_cartesia_parse(
+            [{"type": "chunk", "data": b64, "done": False, "status_code": 206, "context_id": "ctx-ab"}],
+            step=23,
+            abort_after=200,
+        )
+        self.assertEqual(hdr2["ok"], "0")
+        self.assertEqual(got2, samples[:200])
 
     def test_ble_gate_protects_tts_key(self) -> None:
         subprocess.run([str(self.gate_exe)], check=True)

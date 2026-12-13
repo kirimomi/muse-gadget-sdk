@@ -25,15 +25,24 @@ extern "C" {
 #endif
 
 /*
- * Pure-C Gemini TTS protocol helpers: request builder, URL builder, input
- * validators, and a zero-allocation streaming SSE/JSON/base64/PCM(or WAV)
- * parser. Free of ESP-IDF so the full suite runs on the host under sanitizers.
+ * Pure-C TTS protocol helpers (Gemini HTTPS SSE & Cartesia Sonic WebSocket):
+ * request builders, URL/upgrade builders, input validators, sentence chunker,
+ * and zero-allocation streaming JSON/base64/PCM parsers. Free of ESP-IDF so
+ * the full suite runs on the host under sanitizers.
  */
 
 #define MUSE_TTS_DEFAULT_RATE 24000
 #define MUSE_TTS_RATE_MIN 8000
 #define MUSE_TTS_RATE_MAX 48000
 #define MUSE_TTS_PCM_BATCH 256
+
+#define MUSE_CARTESIA_HOST "api.cartesia.ai"
+#define MUSE_CARTESIA_PORT 443
+#define MUSE_CARTESIA_WS_PATH "/tts/websocket"
+#define MUSE_CARTESIA_API_VERSION "2026-08-14"
+#define MUSE_CARTESIA_SAMPLE_RATE 16000
+#define MUSE_CARTESIA_DEFAULT_MODEL "sonic-3.6"
+#define MUSE_CARTESIA_DEFAULT_VOICE "Yumiko"
 
 /* Validates an API key: empty (clears) or 1..max_len printable non-space ASCII. */
 bool muse_tts_validate_key(const char *s, size_t max_len);
@@ -146,6 +155,102 @@ typedef struct {
 void muse_tts_parser_init(muse_tts_parser_t *p, muse_tts_pcm_cb_t cb, void *ctx);
 bool muse_tts_parser_feed(muse_tts_parser_t *p, const uint8_t *data, size_t len);
 bool muse_tts_parser_finish(muse_tts_parser_t *p);
+
+/* ---- Cartesia Sonic WebSocket TTS helpers ---- */
+
+typedef struct {
+    const char *name;     /* short identifier saved in NVS / serial (e.g. "Yumiko") */
+    const char *label;    /* UI label (e.g. "Yumiko (Female)") */
+    const char *id;       /* Cartesia voice UUID */
+} muse_tts_cartesia_voice_t;
+
+size_t muse_tts_cartesia_voice_count(void);
+const muse_tts_cartesia_voice_t *muse_tts_cartesia_voice_at(size_t idx);
+
+/* Resolves a preset name (case-insensitive) or custom UUID to a Cartesia voice UUID.
+ * NULL or empty resolves to the default Japanese voice UUID. */
+const char *muse_tts_cartesia_resolve_voice(const char *voice);
+
+/* Returns the preset short name if `voice` matches a preset name or UUID;
+ * otherwise returns `voice` (or the default preset name if NULL/empty). */
+const char *muse_tts_cartesia_voice_display(const char *voice);
+
+/* Base64-encodes a 16-byte nonce into a 24-char RFC 6455 Sec-WebSocket-Key (+ NUL). */
+void muse_tts_b64_encode_16(const uint8_t in[16], char out[25]);
+
+/* Builds the HTTP/1.1 WebSocket upgrade request for wss://api.cartesia.ai/tts/websocket.
+ * Authenticates via X-API-Key header and pins Cartesia-Version (API key never in URL).
+ * Returns length written (excluding NUL), or 0 on invalid input or buffer overflow. */
+size_t muse_tts_cartesia_build_ws_upgrade(const char *api_key, const char *ws_key_b64,
+                                          char *out, size_t cap);
+
+/* Parses the 3-digit HTTP status code from a WebSocket upgrade response header, or 0. */
+int muse_tts_ws_parse_status(const char *hdr, size_t len);
+
+/* Builds a Cartesia WebSocket TTS JSON request for raw 16000 Hz pcm_s16le output.
+ * `voice` may be a preset name, custom UUID, or NULL/empty (resolved to default).
+ * `language` is optional (e.g. "ja"); NULL or empty omits the field.
+ * Returns length written (excluding NUL), or 0 on invalid input or buffer overflow. */
+size_t muse_tts_cartesia_build_request_n(const char *text, size_t text_len,
+                                         const char *model, const char *voice,
+                                         const char *language, const char *context_id,
+                                         bool cont, char *out, size_t cap);
+
+/* Builds a Cartesia context cancel JSON frame: {"context_id":"...","cancel":true}. */
+size_t muse_tts_cartesia_build_cancel(const char *context_id, char *out, size_t cap);
+
+typedef enum {
+    MUSE_CARTESIA_MSG_NONE = 0,
+    MUSE_CARTESIA_MSG_CHUNK,
+    MUSE_CARTESIA_MSG_DONE,
+    MUSE_CARTESIA_MSG_ERROR,
+    MUSE_CARTESIA_MSG_OTHER,
+} muse_cartesia_msg_type_t;
+
+typedef struct {
+    muse_tts_pcm_cb_t cb;
+    void *cb_ctx;
+    int sample_rate;
+
+    /* Per-message JSON scanner state (reset by muse_tts_cartesia_parser_begin_msg) */
+    uint8_t state;
+    bool esc;
+    bool expect_val;
+    uint8_t cur_key;
+    uint16_t depth;
+
+    char key_buf[24];
+    uint8_t key_len;
+    bool key_overflow;
+
+    char val_buf[64];
+    uint8_t val_len;
+
+    muse_cartesia_msg_type_t msg_type;
+    bool msg_done;
+    int status_code;
+    char context_id[64];
+    char err_msg[96];
+
+    /* Streaming base64 state (per data field) */
+    uint8_t b64_q[4];
+    uint8_t b64_n;
+
+    /* Raw PCM16 little-endian assembly (persists across chunks in the same context) */
+    bool has_odd_byte;
+    uint8_t odd_byte;
+    int16_t pcm_buf[MUSE_TTS_PCM_BATCH];
+    size_t pcm_len;
+
+    /* Stats across the context */
+    size_t total_samples;
+    bool aborted;
+} muse_tts_cartesia_parser_t;
+
+void muse_tts_cartesia_parser_init(muse_tts_cartesia_parser_t *p, muse_tts_pcm_cb_t cb, void *ctx);
+void muse_tts_cartesia_parser_begin_msg(muse_tts_cartesia_parser_t *p);
+bool muse_tts_cartesia_parser_feed(muse_tts_cartesia_parser_t *p, const uint8_t *data, size_t len);
+bool muse_tts_cartesia_parser_end_msg(muse_tts_cartesia_parser_t *p);
 
 #ifdef __cplusplus
 }

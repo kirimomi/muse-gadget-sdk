@@ -111,7 +111,7 @@ static int build_status(char *out, size_t len)
                     "\"hatch\":{\"host\":\"%s\",\"vm\":\"%s\",\"token\":%s,\"state\":\"%s\"},"
                     "\"link\":{\"paired\":%s,\"state\":\"%s\"},"
 #if CONFIG_MUSE_GEMINI_TTS
-                    "\"tts\":%s,"
+                    "\"tts\":%s,\"tts_provider\":\"%s\","
 #endif
                     "\"volume\":%d,\"speaker\":%s,\"mic_gain\":%d,\"brightness\":%d,\"sleep\":%d,\"last\":\"%s\"}",
                     s_name, esp_app_get_description()->version, p.battery_pct,
@@ -119,7 +119,8 @@ static int build_status(char *out, size_t len)
                     host_e, vm_e, muse_settings_hatch_token_len() ? "true" : "false", muse_hatch_state_name(h.state),
                     muse_link_hatch_linked() ? "true" : "false", muse_link_state_name(muse_link_state()),
 #if CONFIG_MUSE_GEMINI_TTS
-                    muse_settings_gemini_key_len() ? "true" : "false",
+                    muse_settings_tts_configured() ? "true" : "false",
+                    muse_settings_tts_provider() == MUSE_TTS_PROVIDER_CARTESIA ? "cartesia" : "gemini",
 #endif
                     muse_settings_volume(), muse_settings_speaker_on() ? "true" : "false",
                     muse_settings_mic_gain(), muse_settings_brightness(),
@@ -223,7 +224,8 @@ static void forget_link_secrets(void)
 static void report(const char *cmd, const char *v, const char *res)
 {
     bool secret = !strcmp(cmd, "wifi.pass") || !strncmp(cmd, "hatch.token", 11) ||
-                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy") || !strcmp(cmd, "tts.key");
+                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy") ||
+                  !strcmp(cmd, "tts.key") || !strcmp(cmd, "tts.cartesia.key");
     snprintf(s_last, sizeof(s_last), "%s: %s", cmd, res);
     ESP_LOGI(TAG, "cmd %s%s%s -> %s", cmd, secret ? "" : "=", secret ? "" : v, res);
     muse_state_poke();
@@ -345,6 +347,22 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         muse_settings_set_face_down_quiet(n);
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
+    } else if (!strcmp(cmd, "tts.provider")) {
+        muse_tts_provider_t prov;
+        if (!strcmp(v, "gemini") || !strcmp(v, "Gemini") || !strcmp(v, "GEMINI")) {
+            prov = MUSE_TTS_PROVIDER_GEMINI;
+        } else if (!strcmp(v, "cartesia") || !strcmp(v, "Cartesia") || !strcmp(v, "CARTESIA")) {
+            prov = MUSE_TTS_PROVIDER_CARTESIA;
+        } else {
+            res = "error: use gemini or cartesia";
+            prov = MUSE_TTS_PROVIDER_GEMINI;
+        }
+        if (res[0] == 'o') {
+            esp_err_t err = muse_settings_set_tts_provider(prov);
+            if (err != ESP_OK) {
+                res = "error: provider not saved";
+            }
+        }
     } else if (!strcmp(cmd, "tts.key")) {
         esp_err_t err = muse_settings_set_gemini_key(v);
         if (err != ESP_OK) {
@@ -359,6 +377,23 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         }
     } else if (!strcmp(cmd, "tts.model")) {
         esp_err_t err = muse_settings_set_tts_model(v);
+        if (err != ESP_OK) {
+            res = err == ESP_ERR_INVALID_ARG ? "error: invalid model" : "error: model not saved";
+        }
+    } else if (!strcmp(cmd, "tts.cartesia.key")) {
+        esp_err_t err = muse_settings_set_cartesia_key(v);
+        if (err != ESP_OK) {
+            res = err == ESP_ERR_INVALID_ARG ? "error: invalid key" : "error: key not saved";
+        } else {
+            res = v[0] ? "ok: saved" : "ok: cleared";
+        }
+    } else if (!strcmp(cmd, "tts.cartesia.voice")) {
+        esp_err_t err = muse_settings_set_cartesia_voice(v);
+        if (err != ESP_OK) {
+            res = err == ESP_ERR_INVALID_ARG ? "error: invalid voice" : "error: voice not saved";
+        }
+    } else if (!strcmp(cmd, "tts.cartesia.model")) {
+        esp_err_t err = muse_settings_set_cartesia_model(v);
         if (err != ESP_OK) {
             res = err == ESP_ERR_INVALID_ARG ? "error: invalid model" : "error: model not saved";
         }

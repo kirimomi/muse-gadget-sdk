@@ -37,6 +37,10 @@
 #define MUSE_SETTINGS_KEY_GEMINI_KEY "gemini_key"
 #define MUSE_SETTINGS_KEY_TTS_VOICE "tts_voice"
 #define MUSE_SETTINGS_KEY_TTS_MODEL "tts_model"
+#define MUSE_SETTINGS_KEY_TTS_PROVIDER "tts_provider"
+#define MUSE_SETTINGS_KEY_CARTESIA_KEY "cartesia_key"
+#define MUSE_SETTINGS_KEY_CARTESIA_VOICE "cartesia_voice"
+#define MUSE_SETTINGS_KEY_CARTESIA_MODEL "cartesia_model"
 /* muse_settings.c's own Wi-Fi network, kept only when Link's isn't there. */
 #define MUSE_SETTINGS_KEY_SSID "ssid"
 #define MUSE_SETTINGS_KEY_PASS "pass"

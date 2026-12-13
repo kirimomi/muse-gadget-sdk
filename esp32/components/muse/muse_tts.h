@@ -25,12 +25,15 @@ extern "C" {
 #endif
 
 /*
- * Asynchronous Gemini TTS streaming worker (CONFIG_MUSE_GEMINI_TTS).
+ * Asynchronous TTS streaming worker (CONFIG_MUSE_GEMINI_TTS).
  *
- * Runs HTTPS POST :streamGenerateContent?alt=sse on a PSRAM-backed worker task
- * so muse_chat_session's task stays responsive to WebSocket keepalives and
- * barge-in cancellations. Decoded mono PCM16 streams out via a PSRAM stream
- * buffer for resampling and playback at the existing speaker volume.
+ * Supports two selectable providers (muse_settings_tts_provider()):
+ *   - Gemini TTS: HTTPS POST :streamGenerateContent?alt=sse (24 kHz PCM)
+ *   - Cartesia Sonic: persistent WebSocket /tts/websocket (16 kHz raw pcm_s16le)
+ *
+ * Runs on a PSRAM-backed worker task so muse_chat_session's task stays
+ * responsive to WebSocket keepalives and barge-in cancellations. Decoded mono
+ * PCM16 streams out via a PSRAM stream buffer for playback at speaker volume.
  *
  * All functions except muse_tts_init() are called from muse_chat_session's task.
  */

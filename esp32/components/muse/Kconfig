@@ -788,16 +788,18 @@ menu "Muse"
             session to its paired VM and replies are shown as text.
 
     config MUSE_GEMINI_TTS
-        bool "Speak replies with Gemini TTS when an API key is configured"
+        bool "Speak replies with Gemini or Cartesia Sonic TTS when an API key is configured"
         depends on MUSE_ENABLED && MUSE_HATCH
         default n
         help
-            Reads Muse's reply text aloud via the Gemini TTS streaming API
-            (generativelanguage.googleapis.com) using the existing speaker and
-            volume settings. The API key is never compiled into the firmware;
-            it is stored in NVS on the device via Settings > Sound or the
-            serial/BLE command tts.key=<KEY>. When no key is set, or when the
-            speaker is off or muted, replies stay text-only at reading pace.
+            Reads Muse's reply text aloud via Gemini TTS
+            (generativelanguage.googleapis.com) or Cartesia Sonic WebSocket TTS
+            (api.cartesia.ai) using the existing speaker and volume settings.
+            API keys are never compiled into the firmware; they are stored in
+            NVS on the device via Settings > Sound or serial/BLE commands
+            (tts.provider=gemini|cartesia, tts.key=<KEY>, tts.cartesia.key=<KEY>).
+            When no key is set for the active provider, or when the speaker is
+            off or muted, replies stay text-only at reading pace.
 
     config MUSE_GEMINI_TTS_MODEL
         string "Default Gemini TTS model"
@@ -815,6 +817,23 @@ menu "Muse"
             Prebuilt Gemini TTS voice name (e.g. Kore, Aoede, Puck, Charon,
             Fenrir, Leda) used unless overridden in Settings > Sound or via
             tts.voice=<VOICE>.
+
+    config MUSE_CARTESIA_TTS_MODEL
+        string "Default Cartesia Sonic TTS model"
+        depends on MUSE_GEMINI_TTS
+        default "sonic-3.6"
+        help
+            Cartesia Sonic model ID used for WebSocket speech synthesis unless
+            overridden in NVS via tts.cartesia.model=<MODEL>.
+
+    config MUSE_CARTESIA_TTS_VOICE
+        string "Default Cartesia Sonic Japanese voice"
+        depends on MUSE_GEMINI_TTS
+        default "Yumiko"
+        help
+            Default Cartesia Japanese voice preset name (Yumiko, Yuki, Kenji,
+            Daiki, Story) or Cartesia voice UUID unless overridden in Settings >
+            Sound or via tts.cartesia.voice=<VOICE>.
 
     config MUSE_REPLY_NOTIFY
         bool "Flash the screen and ping when a reply arrives"

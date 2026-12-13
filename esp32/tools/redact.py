@@ -59,8 +59,8 @@ _BEARER = re.compile(r"\b(Bearer\s+(?:hatch_refresh:)?|hatch_refresh:)([A-Za-z0-
 _JSON_FIELD = re.compile(
     r"""(["'](?:%s)["']\s*:\s*)(?:"((?:[^"\\\r\n]|\\.)*)("?)|'((?:[^'\\\r\n]|\\.)*)('?))"""
     % SECRET_KEY_PATTERN, re.I)
-# Console commands that carry one: >sdk_token=..., hatch.token=..., hatch.token+=..., tts.key=...
-_CONSOLE_SET = re.compile(r"((?:^|[>\s])(?:sdk_token|hatch\.token\+?|tts\.key|token)=)(\S+)", re.I)
+# Console commands that carry one: >sdk_token=..., hatch.token=..., hatch.token+=..., tts.key=..., tts.cartesia.key=...
+_CONSOLE_SET = re.compile(r"((?:^|[>\s])(?:sdk_token|hatch\.token\+?|tts\.(?:cartesia\.)?key|token)=)(\S+)", re.I)
 # ...and a Wi-Fi password, which may hold spaces: the rest of the line after
 # wifi.pass= or wifi=ssid, is masked.
 _CONSOLE_PASS = re.compile(r"((?:^|[>\s])(?:wifi\.pass=|wifi=[^,\r\n]*,))([^\r\n]+)", re.I)
