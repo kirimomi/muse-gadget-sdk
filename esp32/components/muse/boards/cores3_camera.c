@@ -1,0 +1,394 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/*
+ * The M5Stack CoreS3 built-in GC0308 camera on 8-bit DVP through esp_video,
+ * software-encoded to JPEG with esp_new_jpeg (ESP32-S3 has no hardware JPEG
+ * encoder and GC0308 outputs raw YUV422/RGB565). Pinout, AW9523B enable
+ * (BSP_CAMERA_EN = IO_EXPANDER_PIN_NUM_8) and AXP2101 rails (ALDO3/BLDO1/BLDO2)
+ * come from Espressif's m5stack_core_s3 BSP. The sensor is powered and
+ * esp_video holds its frame buffers only while a capture runs.
+ */
+#include "cores3_camera.h"
+#include "camera.h"
+
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "bsp/m5stack_core_s3.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_jpeg_enc.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_video_device.h"
+#include "esp_video_init.h"
+#include "esp_video_ioctl.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "linux/videodev2.h"
+#include "mbedtls/base64.h"
+#include "muse_state.h"
+
+#define BUFFERS        2
+#define WAKE_MS        100      /* AXP2101 rails + AW9523B enable + GC0308 settle (matches bsp_camera.c) */
+#define SETTLE_US      1500000  /* auto exposure and white balance catch up */
+#define FRAME_WAIT_S   2        /* a stream that stops sending frames */
+#define GRAB_LIMIT_US  (SETTLE_US + 3000000)   /* one that sends only broken ones */
+/* The JPEG has to fit in this: a 380 KB one, about 510 KB as base64, made
+ * Muse time out. */
+#define JPEG_MAX_BYTES (150 * 1024)
+#define JPEG_MIN_BUF   JPEG_MAX_BYTES
+#define MAX_WIDTH      640
+#define MAX_HEIGHT     480
+static const uint8_t QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20 };
+
+static const char *TAG = "cores3.camera";
+static i2c_master_bus_handle_t s_bus;
+static int s_fd = -1;
+static uint8_t *s_buf[BUFFERS];
+static int s_w, s_h;
+static size_t s_frame_bytes;
+static jpeg_pixel_format_t s_src_type;
+static jpeg_subsampling_t s_subsampling;
+/* esp_video could not be torn down (a stream that would not stop, a deinit
+ * that kept failing): its buffers stay and the camera stays off. */
+static bool s_stuck;
+
+static bool map_pixel_format(uint32_t v4l2_fmt, jpeg_pixel_format_t *src_type,
+                             jpeg_subsampling_t *subsampling, size_t *bpp)
+{
+    switch (v4l2_fmt) {
+    case V4L2_PIX_FMT_YUYV:
+        *src_type = JPEG_PIXEL_FORMAT_YCbYCr;
+        *subsampling = JPEG_SUBSAMPLE_420;
+        *bpp = 2;
+        return true;
+    case V4L2_PIX_FMT_UYVY:
+        *src_type = JPEG_PIXEL_FORMAT_CbYCrY;
+        *subsampling = JPEG_SUBSAMPLE_420;
+        *bpp = 2;
+        return true;
+    case V4L2_PIX_FMT_RGB565X:
+        *src_type = JPEG_PIXEL_FORMAT_RGB565_BE;
+        *subsampling = JPEG_SUBSAMPLE_420;
+        *bpp = 2;
+        return true;
+    case V4L2_PIX_FMT_RGB565:
+        *src_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+        *subsampling = JPEG_SUBSAMPLE_420;
+        *bpp = 2;
+        return true;
+    case V4L2_PIX_FMT_GREY:
+        *src_type = JPEG_PIXEL_FORMAT_GRAY;
+        *subsampling = JPEG_SUBSAMPLE_GRAY;
+        *bpp = 1;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Only esp_video_deinit frees the frame buffers. */
+static void close_camera(void)
+{
+    if (s_fd >= 0) {
+        close(s_fd);
+        s_fd = -1;
+    }
+    /* Removing the SCCB device can fail while another I2C transaction (PMU,
+     * touch, expander) holds the shared internal bus. */
+    esp_err_t err = esp_video_deinit();
+    for (int i = 0; err == ESP_ERR_INVALID_STATE && i < 20; i++) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        err = esp_video_deinit();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_video deinit: %s", esp_err_to_name(err));
+        s_stuck = true;
+    }
+    (void)bsp_feature_enable(BSP_FEATURE_CAMERA, false);
+}
+
+static esp_err_t open_camera(void)
+{
+    ESP_RETURN_ON_FALSE(s_bus, ESP_ERR_NOT_FOUND, TAG, "no I2C bus");
+    ESP_RETURN_ON_ERROR(bsp_feature_enable(BSP_FEATURE_CAMERA, true), TAG, "camera power on");
+    vTaskDelay(pdMS_TO_TICKS(WAKE_MS));
+
+    const esp_video_init_dvp_config_t dvp = {
+        .sccb_config = { .init_sccb = false, .i2c_handle = s_bus, .freq = 100000 },
+        .reset_pin = BSP_CAMERA_RST,
+        .pwdn_pin = GPIO_NUM_NC,
+        .dvp_pin = {
+            .data_width = CAM_CTLR_DATA_WIDTH_8,
+            .data_io = {
+                BSP_CAMERA_D0, BSP_CAMERA_D1, BSP_CAMERA_D2, BSP_CAMERA_D3,
+                BSP_CAMERA_D4, BSP_CAMERA_D5, BSP_CAMERA_D6, BSP_CAMERA_D7,
+            },
+            .vsync_io = BSP_CAMERA_VSYNC,
+            .de_io = BSP_CAMERA_HSYNC,
+            .pclk_io = BSP_CAMERA_PCLK,
+            .xclk_io = BSP_CAMERA_GPIO_XCLK,   /* CoreS3 has a 20 MHz oscillator on the module */
+        },
+        .xclk_freq = BSP_CAMERA_XCLK_CLOCK_MHZ * 1000000,
+    };
+    const esp_video_init_config_t cfg = { .dvp = &dvp };
+    esp_err_t ret = esp_video_init(&cfg);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_video init: %s", esp_err_to_name(ret));
+        (void)bsp_feature_enable(BSP_FEATURE_CAMERA, false);
+        return ret;
+    }
+
+    ret = ESP_FAIL;
+    /* Without a sensor (e.g. CoreS3 Lite or loose flex), esp_video_init
+     * succeeds but registers no DVP video device. */
+    s_fd = open(ESP_VIDEO_DVP_DEVICE_NAME, O_RDONLY);
+    ESP_GOTO_ON_FALSE(s_fd >= 0, ESP_ERR_NOT_FOUND, fail, TAG, "no camera sensor");
+
+    struct timeval wait = { .tv_sec = FRAME_WAIT_S };
+    struct v4l2_format fmt = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
+    ESP_GOTO_ON_FALSE(ioctl(s_fd, VIDIOC_S_DQBUF_TIMEOUT, &wait) == 0, ESP_FAIL, fail, TAG, "DQBUF timeout");
+    ESP_GOTO_ON_FALSE(ioctl(s_fd, VIDIOC_G_FMT, &fmt) == 0, ESP_FAIL, fail, TAG, "G_FMT");
+
+    size_t bpp = 0;
+    ESP_GOTO_ON_FALSE(map_pixel_format(fmt.fmt.pix.pixelformat, &s_src_type, &s_subsampling, &bpp),
+                      ESP_ERR_NOT_SUPPORTED, fail, TAG, "unsupported pixel format 0x%08x",
+                      (unsigned)fmt.fmt.pix.pixelformat);
+    ESP_GOTO_ON_FALSE(fmt.fmt.pix.width > 0 && fmt.fmt.pix.width <= MAX_WIDTH
+                      && fmt.fmt.pix.height > 0 && fmt.fmt.pix.height <= MAX_HEIGHT
+                      && (s_src_type == JPEG_PIXEL_FORMAT_GRAY || (fmt.fmt.pix.width % 2) == 0),
+                      ESP_ERR_NOT_SUPPORTED, fail, TAG, "unsupported frame size %ux%u",
+                      (unsigned)fmt.fmt.pix.width, (unsigned)fmt.fmt.pix.height);
+
+    s_w = (int)fmt.fmt.pix.width;
+    s_h = (int)fmt.fmt.pix.height;
+    s_frame_bytes = (size_t)s_w * (size_t)s_h * bpp;
+
+    struct v4l2_requestbuffers req = {
+        .count = BUFFERS, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP,
+    };
+    ESP_GOTO_ON_FALSE(ioctl(s_fd, VIDIOC_REQBUFS, &req) == 0, ESP_FAIL, fail, TAG, "REQBUFS");
+    for (int i = 0; i < BUFFERS; i++) {
+        struct v4l2_buffer b = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = i };
+        ESP_GOTO_ON_FALSE(ioctl(s_fd, VIDIOC_QUERYBUF, &b) == 0 && b.length >= s_frame_bytes,
+                          ESP_FAIL, fail, TAG, "QUERYBUF");
+        /* esp_video's MAP_FAILED is NULL */
+        s_buf[i] = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, s_fd, b.m.offset);
+        ESP_GOTO_ON_FALSE(s_buf[i], ESP_ERR_NO_MEM, fail, TAG, "mmap");
+    }
+    ESP_LOGI(TAG, "%dx%d (fmt 0x%08x)", s_w, s_h, (unsigned)fmt.fmt.pix.pixelformat);
+    return ESP_OK;
+
+fail:
+    close_camera();
+    return ret;
+}
+
+/* The first whole frame after SETTLE_US so GC0308 AEC/AWB settle. */
+static esp_err_t grab(struct v4l2_buffer *b)
+{
+    int64_t start = esp_timer_get_time(), until = start + SETTLE_US;
+    for (int frames = 0;; frames++) {
+        if (ioctl(s_fd, VIDIOC_DQBUF, b) != 0 || esp_timer_get_time() - start > GRAB_LIMIT_US) {
+            return ESP_ERR_TIMEOUT;
+        }
+        if (b->index >= BUFFERS) {
+            return ESP_FAIL;
+        }
+        bool whole = !(b->flags & V4L2_BUF_FLAG_ERROR) && b->bytesused >= s_frame_bytes;
+        if (whole && esp_timer_get_time() >= until) {
+            ESP_LOGI(TAG, "kept frame %d (%u bytes)", frames, (unsigned)b->bytesused);
+            return ESP_OK;
+        }
+        if (ioctl(s_fd, VIDIOC_QBUF, b) != 0) {
+            return ESP_FAIL;
+        }
+    }
+}
+
+/* Software JPEG encode with esp_new_jpeg at the first quality that fits JPEG_MAX_BYTES. */
+static esp_err_t encode(const uint8_t *raw, size_t raw_len, uint8_t **jpeg, size_t *len)
+{
+    const uint8_t *src = raw;
+    uint8_t *aligned = NULL;
+    if (((uintptr_t)raw & 15u) != 0) {
+        aligned = jpeg_calloc_align(raw_len, 16);
+        if (!aligned) {
+            return ESP_ERR_NO_MEM;
+        }
+        memcpy(aligned, raw, raw_len);
+        src = aligned;
+    }
+
+    size_t cap = (size_t)s_w * (size_t)s_h;
+    if (cap < JPEG_MIN_BUF) {
+        cap = JPEG_MIN_BUF;
+    }
+    *jpeg = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!*jpeg) {
+        jpeg_free_align(aligned);
+        return ESP_ERR_NO_MEM;
+    }
+
+    jpeg_enc_config_t cfg = DEFAULT_JPEG_ENC_CONFIG();
+    cfg.width = s_w;
+    cfg.height = s_h;
+    cfg.src_type = s_src_type;
+    cfg.subsampling = s_subsampling;
+    cfg.quality = QUALITIES[0];
+    cfg.rotate = JPEG_ROTATE_0D;
+    cfg.task_enable = false;
+
+    jpeg_enc_handle_t enc = NULL;
+    jpeg_error_t je = jpeg_enc_open(&cfg, &enc);
+    if (je != JPEG_ERR_OK || !enc) {
+        jpeg_free_align(aligned);
+        return je == JPEG_ERR_NO_MEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+    }
+
+    esp_err_t err = ESP_ERR_INVALID_SIZE;
+    for (size_t i = 0; i < sizeof(QUALITIES) / sizeof(QUALITIES[0]); i++) {
+        if (i > 0) {
+            je = jpeg_enc_set_quality(enc, QUALITIES[i]);
+            if (je != JPEG_ERR_OK) {
+                err = ESP_FAIL;
+                break;
+            }
+        }
+        int out_size = 0;
+        je = jpeg_enc_process(enc, src, (int)raw_len, *jpeg, (int)cap, &out_size);
+        if (je != JPEG_ERR_OK || out_size <= 0) {
+            err = je == JPEG_ERR_NO_MEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+            break;
+        }
+        ESP_LOGI(TAG, "JPEG quality %u: %d bytes", (unsigned)QUALITIES[i], out_size);
+        if ((size_t)out_size <= JPEG_MAX_BYTES) {
+            *len = (size_t)out_size;
+            err = ESP_OK;
+            break;
+        }
+    }
+
+    jpeg_enc_close(enc);
+    jpeg_free_align(aligned);
+    return err;
+}
+
+static esp_err_t capture(camera_frame_t *out)
+{
+    if (s_stuck) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    ESP_RETURN_ON_ERROR(open_camera(), TAG, "open");
+    /* Muse can ask for a photo at any time: wake the screen and say so. */
+    muse_state_set_asleep(false);
+    muse_state_set_hint("TAKING A PHOTO");
+
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    esp_err_t err = ESP_OK;
+    for (int i = 0; i < BUFFERS && err == ESP_OK; i++) {
+        struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP, .index = i };
+        err = ioctl(s_fd, VIDIOC_QBUF, &b) == 0 ? ESP_OK : ESP_FAIL;
+    }
+    bool streaming = err == ESP_OK && ioctl(s_fd, VIDIOC_STREAMON, &type) == 0;
+    uint8_t *jpeg = NULL;
+    size_t len = 0;
+    if (!streaming) {
+        err = ESP_FAIL;
+    } else {
+        struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP };
+        err = grab(&b);
+        if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0 && ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {
+            s_stuck = true;
+            err = ESP_ERR_INVALID_RESPONSE;
+        }
+        /* DVP DMA is stopped; encode directly from the mmap'd buffer before teardown. */
+        if (err == ESP_OK) {
+            err = encode(s_buf[b.index], s_frame_bytes, &jpeg, &len);
+        }
+    }
+
+    if (s_stuck) {
+        (void)bsp_feature_enable(BSP_FEATURE_CAMERA, false);
+    } else {
+        close_camera();
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "capture failed: %s", esp_err_to_name(err));
+        free(jpeg);
+        return err;
+    }
+    *out = (camera_frame_t){ .jpeg = jpeg, .len = len, .width = s_w, .height = s_h, .priv = jpeg };
+    return ESP_OK;
+}
+
+static void release(camera_frame_t *frame)
+{
+    free(frame->priv);
+}
+
+static const camera_driver_t s_driver = {
+    .name = "GC0308 (M5Stack CoreS3 DVP)",
+    .max_width = MAX_WIDTH,
+    .max_height = MAX_HEIGHT,
+    .capture = capture,
+    .release = release,
+};
+
+void cores3_camera_register(i2c_master_bus_handle_t bus)
+{
+    s_bus = bus;
+    s_stuck = false;
+    camera_register(&s_driver);
+}
+
+bool cores3_camera_capture(char **jpeg_base64, const char **error)
+{
+    if (!jpeg_base64 || !error) {
+        return false;
+    }
+    *jpeg_base64 = NULL;
+    camera_frame_t frame;
+    esp_err_t err = camera_capture(&frame);
+    if (err != ESP_OK) {
+        *error = err == ESP_ERR_NO_MEM ? "camera memory allocation failed"
+               : err == ESP_ERR_INVALID_STATE ? "camera busy"
+               : err == ESP_ERR_NOT_FOUND ? "no camera"
+               : err == ESP_ERR_NOT_SUPPORTED ? "unsupported camera format"
+               : err == ESP_ERR_TIMEOUT ? "camera sent no frame"
+               : err == ESP_ERR_INVALID_SIZE ? "frame over 150 KB even at low quality"
+               : err == ESP_ERR_INVALID_RESPONSE ? "camera stuck: restart the device"
+                                                 : "camera capture failed";
+        return false;
+    }
+    size_t cap = (frame.len + 2) / 3 * 4 + 1, len = 0;
+    *jpeg_base64 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (*jpeg_base64 && mbedtls_base64_encode((unsigned char *)*jpeg_base64, cap, &len,
+                                              frame.jpeg, frame.len) != 0) {
+        free(*jpeg_base64);
+        *jpeg_base64 = NULL;
+    }
+    camera_release(&frame);
+    *error = *jpeg_base64 ? NULL : "camera memory allocation failed";
+    return *jpeg_base64 != NULL;
+}

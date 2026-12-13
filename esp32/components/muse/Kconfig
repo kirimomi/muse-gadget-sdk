@@ -487,7 +487,7 @@ menu "Muse"
 
     config MUSE_PHOTO_NOTES
         bool "Photo with voice notes"
-        depends on MUSE_WATCHER_CAMERA && MUSE_HATCH
+        depends on (MUSE_WATCHER_CAMERA || MUSE_CORES3_CAMERA) && MUSE_HATCH
         default y
         help
             Adds "Photo with voice notes" to Settings, off until the person
@@ -533,6 +533,17 @@ menu "Muse"
             module's flash fires when the sensor's auto exposure value is
             high. devices/sdkconfig.muse-esp-mosaico-camera turns it on with
             the sensors' settings.
+
+    config MUSE_CORES3_CAMERA
+        bool "M5Stack CoreS3 built-in GC0308 camera capture"
+        depends on MUSE_BOARD_M5STACK_CORES3 && SPIRAM
+        default n
+        help
+            Enable the camera.capture Home Link command on the M5Stack CoreS3
+            built-in GC0308 camera over 8-bit DVP: esp_video drives the sensor
+            on the board's shared I2C bus and esp_new_jpeg encodes one frame
+            per capture in software. Power rails (AXP2101) and AW9523B enable
+            stay off except during capture. Not available on CoreS3 Lite.
 
     config MUSE_CJK_FONT
         bool "Show Chinese, Japanese and Korean in captions"

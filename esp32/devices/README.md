@@ -569,8 +569,12 @@ click PWR to turn it back on. While Muse is running, holding PWR is a talk and
 never powers the board off: Muse turns off the AXP2101's power-off hold for as
 long as PWR is down. If the firmware has stopped, holding PWR for 10 s still
 cuts the power, unless it stopped during a PWR talk; RST always restarts it.
-Its 1 W speaker is quiet, so the volume starts at 100%. The camera, proximity
-sensor, IMU, RTC, SD card and Grove ports aren't used yet. It enumerates as the
+Its 1 W speaker is quiet, so the volume starts at 100%. The built-in GC0308
+camera (`CONFIG_MUSE_CORES3_CAMERA`) supports the `camera.capture` Home Link
+command (640×480 JPEG over 8-bit DVP via `esp_video` and `esp_new_jpeg`) and
+Photo with voice notes (`CONFIG_MUSE_PHOTO_NOTES`, off in Settings until turned
+on); camera power stays off except during capture. The proximity sensor, IMU,
+RTC, SD card and Grove ports aren't used yet. It enumerates as the
 chip's own USB serial port: `tools/muse/board.sh flash cores3`. If esptool
 can't connect, hold RST for 3 s, until the green LED lights, to enter the
 bootloader.

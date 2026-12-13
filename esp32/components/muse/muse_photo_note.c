@@ -39,6 +39,10 @@
 #include "boards/watcher_camera.h"
 #define capture_base64 watcher_camera_capture
 #define capture_done watcher_camera_preview_close
+#elif CONFIG_MUSE_CORES3_CAMERA
+#include "boards/cores3_camera.h"
+#define capture_base64 cores3_camera_capture
+#define capture_done() ((void)0)
 #endif
 
 static const char *TAG = "muse_photo";

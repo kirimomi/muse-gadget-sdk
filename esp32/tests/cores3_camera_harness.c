@@ -1,0 +1,406 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* boards/cores3_camera.c for test_cores3_camera.py, against a scripted
+ * m5stack_core_s3 BSP, esp_video DVP device and esp_new_jpeg encoder. */
+#include <assert.h>
+#include <stdalign.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "cores3_camera_fakes.h"
+#include "cores3_camera.h"
+
+#define MAX_W 640
+#define MAX_H 480
+#define FD    9
+
+static struct fake_i2c_bus { int unused; } s_shared_bus;
+static i2c_master_bus_handle_t expected_bus = &s_shared_bus;
+
+static bool power_on, video_live, streaming, sensor = true, frames = true;
+static bool video_init_fail, streamoff_fail, unaligned_mmap;
+static int deinit_busy_retries;
+static int power_ons, power_offs, video_inits, video_deinits, opens, closes;
+static int encoders_live, aligned_live, aligned_allocs;
+static uint32_t fmt_w = MAX_W, fmt_h = MAX_H, fmt_pix = V4L2_PIX_FMT_YUYV;
+static int broken_frames_before_good;
+static int64_t now_us, power_on_at = -1;
+static uint32_t jpeg_len_at_quality_ten = 1000, jpeg_len_fixed;
+static uint8_t current_quality, last_quality;
+static jpeg_pixel_format_t last_src_type;
+static jpeg_subsampling_t last_subsampling;
+static bool screen_asleep;
+static int cues;
+
+/* 16-byte aligned frame storage (+16 bytes for unaligned offset testing). */
+static alignas(16) uint8_t buffers[2][MAX_W * MAX_H * 2 + 16];
+
+const char *esp_err_to_name(esp_err_t err)
+{
+    (void)err;
+    return "err";
+}
+
+int64_t esp_timer_get_time(void)
+{
+    return now_us;
+}
+
+void vTaskDelay(uint32_t ticks)
+{
+    now_us += (int64_t)ticks * 1000;
+}
+
+esp_err_t bsp_feature_enable(bsp_feature_t feature, bool enable)
+{
+    assert(feature == BSP_FEATURE_CAMERA);
+    if (enable) {
+        assert(!power_on && !video_live);
+        power_on = true;
+        power_ons++;
+        power_on_at = now_us;
+    } else {
+        power_on = false;
+        power_offs++;
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_video_init(const esp_video_init_config_t *config)
+{
+    static const gpio_num_t expected_data[8] = { 39, 40, 41, 42, 15, 16, 48, 47 };
+    const esp_video_init_dvp_config_t *d = config ? config->dvp : NULL;
+    assert(d && !video_live);
+    /* Power rails and AW9523B enable must be up and settled before SCCB probe. */
+    assert(power_on && now_us - power_on_at >= 100000);
+    assert(!d->sccb_config.init_sccb && d->sccb_config.i2c_handle == expected_bus);
+    assert(d->sccb_config.freq == 100000);
+    assert(d->reset_pin == GPIO_NUM_NC && d->pwdn_pin == GPIO_NUM_NC);
+    assert(d->dvp_pin.data_width == 8);
+    assert(memcmp(d->dvp_pin.data_io, expected_data, sizeof(expected_data)) == 0);
+    assert(d->dvp_pin.vsync_io == 46 && d->dvp_pin.de_io == 38 && d->dvp_pin.pclk_io == 45);
+    assert(d->dvp_pin.xclk_io == GPIO_NUM_NC && d->xclk_freq == 20000000);
+    video_inits++;
+    if (video_init_fail) {
+        return ESP_FAIL;
+    }
+    video_live = true;
+    return ESP_OK;
+}
+
+esp_err_t esp_video_deinit(void)
+{
+    assert(video_live && !streaming);
+    if (deinit_busy_retries > 0) {
+        deinit_busy_retries--;
+        return ESP_ERR_INVALID_STATE;
+    }
+    video_live = false;
+    video_deinits++;
+    return ESP_OK;
+}
+
+int fake_open(const char *path, int flags)
+{
+    assert(video_live && strcmp(path, "/dev/video2") == 0 && flags == O_RDONLY);
+    if (!sensor) {
+        return -1;
+    }
+    opens++;
+    return FD;
+}
+
+int fake_close(int fd)
+{
+    assert(fd == FD);
+    closes++;
+    return 0;
+}
+
+static size_t active_frame_bytes(void)
+{
+    size_t bpp = (fmt_pix == V4L2_PIX_FMT_GREY) ? 1 : 2;
+    return (size_t)fmt_w * (size_t)fmt_h * bpp;
+}
+
+int fake_ioctl(int fd, unsigned long request, void *arg)
+{
+    assert(fd == FD && video_live);
+    struct v4l2_buffer *b = arg;
+    struct v4l2_format *f = arg;
+    switch (request) {
+    case VIDIOC_G_FMT:
+        f->fmt.pix.width = fmt_w;
+        f->fmt.pix.height = fmt_h;
+        f->fmt.pix.pixelformat = fmt_pix;
+        return 0;
+    case VIDIOC_QUERYBUF:
+        assert(b->index < 2);
+        b->length = (uint32_t)active_frame_bytes();
+        b->m.offset = b->index;
+        return 0;
+    case VIDIOC_STREAMON:
+        streaming = true;
+        return 0;
+    case VIDIOC_STREAMOFF:
+        if (streamoff_fail) {
+            return -1;
+        }
+        streaming = false;
+        return 0;
+    case VIDIOC_DQBUF:
+        assert(streaming);
+        if (!frames) {
+            return -1;
+        }
+        now_us += 62500;   /* 16 fps */
+        b->index = (uint32_t)(now_us / 62500) % 2;
+        if (broken_frames_before_good > 0) {
+            broken_frames_before_good--;
+            b->flags = (broken_frames_before_good % 2 == 0) ? V4L2_BUF_FLAG_ERROR : 0;
+            b->bytesused = (uint32_t)(active_frame_bytes() / 2);
+        } else {
+            b->flags = 0;
+            b->bytesused = (uint32_t)active_frame_bytes();
+        }
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+void *fake_mmap(void *addr, size_t len, int prot, int flags, int fd, long offset)
+{
+    (void)addr;
+    (void)prot;
+    (void)flags;
+    assert(fd == FD && len == active_frame_bytes() && offset >= 0 && offset < 2);
+    return buffers[offset] + (unaligned_mmap ? 4 : 0);
+}
+
+jpeg_error_t jpeg_enc_open(jpeg_enc_config_t *info, jpeg_enc_handle_t *jpeg_enc)
+{
+    /* Stream must already be stopped before encoding runs. */
+    assert(info && jpeg_enc && !streaming && !info->task_enable);
+    assert(info->width == (int)fmt_w && info->height == (int)fmt_h);
+    assert(info->rotate == JPEG_ROTATE_0D);
+    current_quality = info->quality;
+    last_src_type = info->src_type;
+    last_subsampling = info->subsampling;
+    encoders_live++;
+    *jpeg_enc = &encoders_live;
+    return JPEG_ERR_OK;
+}
+
+jpeg_error_t jpeg_enc_set_quality(const jpeg_enc_handle_t jpeg_enc, uint8_t q)
+{
+    assert(jpeg_enc && q >= 1 && q <= 100);
+    current_quality = q;
+    return JPEG_ERR_OK;
+}
+
+jpeg_error_t jpeg_enc_process(const jpeg_enc_handle_t jpeg_enc, const uint8_t *in_buf, int inbuf_size,
+                              uint8_t *out_buf, int outbuf_size, int *out_size)
+{
+    assert(jpeg_enc && in_buf && out_buf && out_size);
+    /* ESP32-S3 esp_new_jpeg requires 16-byte aligned input buffer. */
+    assert(((uintptr_t)in_buf & 15u) == 0);
+    assert((size_t)inbuf_size == active_frame_bytes());
+    last_quality = current_quality;
+    uint32_t len = jpeg_len_fixed ? jpeg_len_fixed : jpeg_len_at_quality_ten * current_quality / 10;
+    if ((int)len > outbuf_size) {
+        return JPEG_ERR_FAIL;
+    }
+    *out_size = (int)len;
+    out_buf[0] = 0xFF;
+    out_buf[1] = 0xD8;
+    return JPEG_ERR_OK;
+}
+
+jpeg_error_t jpeg_enc_close(jpeg_enc_handle_t jpeg_enc)
+{
+    assert(jpeg_enc);
+    encoders_live--;
+    return JPEG_ERR_OK;
+}
+
+void *jpeg_calloc_align(size_t size, int aligned)
+{
+    assert(aligned == 16);
+    void *p = NULL;
+    if (posix_memalign(&p, 16, size) != 0) {
+        return NULL;
+    }
+    memset(p, 0, size);
+    aligned_live++;
+    aligned_allocs++;
+    return p;
+}
+
+void jpeg_free_align(void *data)
+{
+    if (!data) {
+        return;
+    }
+    aligned_live--;
+    free(data);
+}
+
+int mbedtls_base64_encode(unsigned char *dst, size_t dlen, size_t *olen,
+                          const unsigned char *src, size_t slen)
+{
+    static const char abc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t need = (slen + 2) / 3 * 4;
+    *olen = need;
+    if (dlen < need + 1) {
+        return -1;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < slen; i += 3) {
+        uint32_t v = (uint32_t)src[i] << 16 | (i + 1 < slen ? (uint32_t)src[i + 1] << 8 : 0)
+                     | (i + 2 < slen ? (uint32_t)src[i + 2] : 0);
+        dst[o++] = (unsigned char)abc[(v >> 18) & 63];
+        dst[o++] = (unsigned char)abc[(v >> 12) & 63];
+        dst[o++] = i + 1 < slen ? (unsigned char)abc[(v >> 6) & 63] : '=';
+        dst[o++] = i + 2 < slen ? (unsigned char)abc[v & 63] : '=';
+    }
+    dst[o] = 0;
+    return 0;
+}
+
+void muse_state_set_asleep(bool asleep)
+{
+    screen_asleep = asleep;
+}
+
+void muse_state_set_hint(const char *text)
+{
+    assert(video_live && power_on && !screen_asleep);
+    assert(strcmp(text, "TAKING A PHOTO") == 0);
+    cues++;
+}
+
+static bool capture(char **b64, const char **error)
+{
+    *error = NULL;
+    screen_asleep = true;
+    bool ok = cores3_camera_capture(b64, error);
+    assert(!power_on && !video_live && !streaming);
+    assert(opens == closes && encoders_live == 0 && aligned_live == 0);
+    assert(ok == (*b64 != NULL) && ok == (*error == NULL));
+    return ok;
+}
+
+int main(void)
+{
+    char *b64 = NULL;
+    const char *error = NULL;
+
+    /* Invalid output args are rejected without touching hardware. */
+    assert(!cores3_camera_capture(NULL, &error));
+    assert(!cores3_camera_capture(&b64, NULL));
+
+    /* NULL I2C bus: fails cleanly without powering the camera. */
+    cores3_camera_register(NULL);
+    assert(power_ons == 0 && power_offs == 0);
+    assert(!capture(&b64, &error) && strcmp(error, "no camera") == 0);
+    assert(power_ons == 0 && video_inits == 0 && cues == 0);
+
+    /* Register with shared I2C bus: stays powered off until capture. */
+    cores3_camera_register(&s_shared_bus);
+    assert(power_ons == 0 && power_offs == 0);
+
+    /* esp_video_init failure: power turns off and esp_video_deinit is NOT called. */
+    video_init_fail = true;
+    assert(!capture(&b64, &error) && strcmp(error, "camera capture failed") == 0);
+    assert(power_ons == 1 && power_offs == 1 && video_inits == 1 && video_deinits == 0);
+    video_init_fail = false;
+
+    /* Missing sensor (e.g. CoreS3 Lite): esp_video tears down cleanly and power goes off. */
+    sensor = false;
+    assert(!capture(&b64, &error) && strcmp(error, "no camera") == 0);
+    assert(power_ons == 2 && power_offs == 2 && video_inits == 2 && video_deinits == 1 && cues == 0);
+    sensor = true;
+
+    /* Unsupported V4L2 format: fails cleanly with teardown. */
+    fmt_pix = 0xDEADBEEF;
+    assert(!capture(&b64, &error) && strcmp(error, "unsupported camera format") == 0);
+    fmt_pix = V4L2_PIX_FMT_YUYV;
+
+    /* Normal 640x480 YUYV capture: settles >= 1.5s, drops broken frames, steps quality 90->80->70. */
+    broken_frames_before_good = 4;
+    jpeg_len_at_quality_ten = 20000;
+    deinit_busy_retries = 3;   /* simulate shared I2C bus contention during deinit */
+    int64_t start = now_us;
+    assert(capture(&b64, &error));
+    assert(now_us - start >= 1600000);   /* 100ms wake + >=1500ms settle */
+    assert(last_quality == 70 && last_src_type == JPEG_PIXEL_FORMAT_YCbYCr && last_subsampling == JPEG_SUBSAMPLE_420);
+    assert(deinit_busy_retries == 0 && !screen_asleep && cues == 1);
+    assert(aligned_allocs == 0);
+    assert(strncmp(b64, "/9", 2) == 0 && strlen(b64) == (140000 + 2) / 3 * 4);
+    free(b64);
+
+    /* Unaligned MMAP buffer falls back to 16-byte aligned copy and frees it. */
+    unaligned_mmap = true;
+    jpeg_len_at_quality_ten = 10000;
+    assert(capture(&b64, &error));
+    assert(aligned_allocs == 1 && aligned_live == 0 && last_quality == 90);
+    free(b64);
+    unaligned_mmap = false;
+
+    /* Alternate formats: UYVY, RGB565X (BE), and GRAY (320x240). */
+    fmt_pix = V4L2_PIX_FMT_UYVY;
+    assert(capture(&b64, &error));
+    assert(last_src_type == JPEG_PIXEL_FORMAT_CbYCrY && last_subsampling == JPEG_SUBSAMPLE_420);
+    free(b64);
+
+    fmt_pix = V4L2_PIX_FMT_RGB565X;
+    assert(capture(&b64, &error));
+    assert(last_src_type == JPEG_PIXEL_FORMAT_RGB565_BE && last_subsampling == JPEG_SUBSAMPLE_420);
+    free(b64);
+
+    fmt_w = 320;
+    fmt_h = 240;
+    fmt_pix = V4L2_PIX_FMT_GREY;
+    assert(capture(&b64, &error));
+    assert(last_src_type == JPEG_PIXEL_FORMAT_GRAY && last_subsampling == JPEG_SUBSAMPLE_GRAY);
+    free(b64);
+
+    fmt_w = MAX_W;
+    fmt_h = MAX_H;
+    fmt_pix = V4L2_PIX_FMT_YUYV;
+
+    /* Over 150 KB even at quality 20. */
+    jpeg_len_fixed = 200000;
+    assert(!capture(&b64, &error) && strcmp(error, "frame over 150 KB even at low quality") == 0);
+    assert(last_quality == 20);
+    jpeg_len_fixed = 0;
+
+    /* Sensor sends no frames (DQBUF timeout). */
+    frames = false;
+    assert(!capture(&b64, &error) && strcmp(error, "camera sent no frame") == 0);
+    frames = true;
+
+    /* Stuck stream (VIDIOC_STREAMOFF fails twice): powers off sensor, keeps buffers, refuses further captures. */
+    streamoff_fail = true;
+    assert(!cores3_camera_capture(&b64, &error) && strcmp(error, "camera stuck: restart the device") == 0);
+    assert(!power_on && video_live && streaming);
+    assert(!cores3_camera_capture(&b64, &error) && strcmp(error, "camera stuck: restart the device") == 0);
+
+    printf("ok\n");
+    return 0;
+}
