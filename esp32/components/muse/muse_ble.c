@@ -111,7 +111,7 @@ static int build_status(char *out, size_t len)
                     "\"hatch\":{\"host\":\"%s\",\"vm\":\"%s\",\"token\":%s,\"state\":\"%s\"},"
                     "\"link\":{\"paired\":%s,\"state\":\"%s\"},"
 #if CONFIG_MUSE_GEMINI_TTS
-                    "\"tts\":%s,\"tts_provider\":\"%s\","
+                    "\"tts\":%s,\"tts_provider\":\"%s\",\"tts_gain\":%d,"
 #endif
                     "\"volume\":%d,\"speaker\":%s,\"mic_gain\":%d,\"brightness\":%d,\"sleep\":%d,\"last\":\"%s\"}",
                     s_name, esp_app_get_description()->version, p.battery_pct,
@@ -121,6 +121,7 @@ static int build_status(char *out, size_t len)
 #if CONFIG_MUSE_GEMINI_TTS
                     muse_settings_tts_configured() ? "true" : "false",
                     muse_settings_tts_provider_name(muse_settings_tts_provider()),
+                    muse_settings_tts_gain_db(),
 #endif
                     muse_settings_volume(), muse_settings_speaker_on() ? "true" : "false",
                     muse_settings_mic_gain(), muse_settings_brightness(),
@@ -365,6 +366,12 @@ static void run_command(char *cmd, muse_line_origin_t origin)
             if (err != ESP_OK) {
                 res = "error: provider not saved";
             }
+        }
+    } else if (!strcmp(cmd, "tts.gain")) {
+        if (!parse_int(v, MUSE_TTS_GAIN_MIN, MUSE_TTS_GAIN_MAX, &n)) {
+            res = "error: use 0..12";
+        } else if (muse_settings_set_tts_gain_db(n) != ESP_OK) {
+            res = "error: gain not saved";
         }
     } else if (!strcmp(cmd, "tts.key")) {
         esp_err_t err = muse_settings_set_gemini_key(v);

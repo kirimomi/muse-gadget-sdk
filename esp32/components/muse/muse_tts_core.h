@@ -37,6 +37,17 @@ extern "C" {
 #define MUSE_TTS_RATE_MAX 48000
 #define MUSE_TTS_PCM_BATCH 256
 
+#ifndef MUSE_TTS_GAIN_MIN
+#define MUSE_TTS_GAIN_MIN 0
+#define MUSE_TTS_GAIN_MAX 12
+#define MUSE_TTS_GAIN_DEFAULT 6
+#endif
+
+/* Applies digital gain in dB (clamped to MUSE_TTS_GAIN_MIN..MUSE_TTS_GAIN_MAX)
+ * with smooth soft clipping above the knee to mono 16-bit signed PCM in place.
+ * 0 dB is a bit-exact no-op. */
+void muse_tts_apply_gain_pcm(int16_t *pcm, size_t samples, int gain_db);
+
 #define MUSE_CARTESIA_HOST "api.cartesia.ai"
 #define MUSE_CARTESIA_PORT 443
 #define MUSE_CARTESIA_WS_PATH "/tts/websocket"

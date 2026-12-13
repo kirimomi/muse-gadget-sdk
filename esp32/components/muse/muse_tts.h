@@ -53,7 +53,8 @@ bool muse_tts_init(void);
  * Returns false if the worker isn't initialized or `text` is empty. */
 bool muse_tts_start(const char *text, size_t len);
 
-/* Non-blocking read of decoded mono PCM16 samples for the active job.
+/* Non-blocking read of decoded mono PCM16 samples for the active job, with the
+ * configured playback gain and soft clipping applied.
  * Sets *rate_hz to the audio sample rate (e.g. 24000). Returns samples read. */
 size_t muse_tts_read_pcm(int16_t *out, size_t max_samples, int *rate_hz);
 

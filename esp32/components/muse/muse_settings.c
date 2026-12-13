@@ -73,6 +73,11 @@ static const char *TAG = "muse_settings";
 #else
 #define DEFAULT_ELEVENLABS_VOICE MUSE_ELEVENLABS_DEFAULT_VOICE
 #endif
+#ifdef CONFIG_MUSE_TTS_GAIN_DB
+#define DEFAULT_TTS_GAIN_DB CONFIG_MUSE_TTS_GAIN_DB
+#else
+#define DEFAULT_TTS_GAIN_DB MUSE_TTS_GAIN_DEFAULT
+#endif
 #endif
 
 static struct {
@@ -95,6 +100,7 @@ static struct {
     char token[MUSE_TOKEN_MAX + 1];
 #if CONFIG_MUSE_GEMINI_TTS
     uint8_t tts_provider;
+    uint8_t tts_gain_db;
     char gemini_key[MUSE_GEMINI_KEY_MAX + 1];
     char tts_voice[MUSE_TTS_VOICE_MAX + 1];
     char tts_model[MUSE_TTS_MODEL_MAX + 1];
@@ -120,6 +126,7 @@ static struct {
     .host = DEFAULT_HOST,
 #if CONFIG_MUSE_GEMINI_TTS
     .tts_provider = MUSE_TTS_PROVIDER_GEMINI,
+    .tts_gain_db = DEFAULT_TTS_GAIN_DB,
     .tts_voice = DEFAULT_TTS_VOICE,
     .tts_model = DEFAULT_TTS_MODEL,
     .cartesia_voice = DEFAULT_CARTESIA_VOICE,
@@ -319,6 +326,11 @@ esp_err_t muse_settings_init(void)
     } else {
         s.tts_provider = MUSE_TTS_PROVIDER_GEMINI;
     }
+    if (nvs_get_u8(s_nvs, MUSE_SETTINGS_KEY_TTS_GAIN, &b) == ESP_OK && b <= MUSE_TTS_GAIN_MAX) {
+        s.tts_gain_db = b;
+    } else {
+        s.tts_gain_db = DEFAULT_TTS_GAIN_DB;
+    }
     size_t gkey_n = sizeof(s.gemini_key);
     if (nvs_get_str(s_nvs, MUSE_SETTINGS_KEY_GEMINI_KEY, s.gemini_key, &gkey_n) != ESP_OK ||
         !muse_tts_validate_key(s.gemini_key, MUSE_GEMINI_KEY_MAX)) {
@@ -371,8 +383,8 @@ esp_err_t muse_settings_init(void)
              s.volume, s.speaker_on ? "" : " (speaker off)", s.mic_gain, s.brightness, s.sleep_s, s.wifi_on ? "on" : "off",
              "network saved by Link", s.ble_on ? "on" : "off", s.token[0] ? "token set" : "no token");
 #if CONFIG_MUSE_GEMINI_TTS
-    ESP_LOGI(TAG, "tts provider %s; gemini: %s (%s, %s); cartesia: %s (%s, %s); elevenlabs: %s (%s, %s)",
-             muse_settings_tts_provider_name((muse_tts_provider_t)s.tts_provider),
+    ESP_LOGI(TAG, "tts provider %s (+%u dB); gemini: %s (%s, %s); cartesia: %s (%s, %s); elevenlabs: %s (%s, %s)",
+             muse_settings_tts_provider_name((muse_tts_provider_t)s.tts_provider), (unsigned)s.tts_gain_db,
              s.gemini_key[0] ? "key set" : "no key", s.tts_voice, s.tts_model,
              s.cartesia_key[0] ? "key set" : "no key", s.cartesia_voice, s.cartesia_model,
              s.elevenlabs_key[0] ? "key set" : "no key", s.elevenlabs_voice, s.elevenlabs_model);
@@ -955,6 +967,48 @@ esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t provider)
     return err;
 }
 
+int muse_settings_tts_gain_db(void)
+{
+    uint8_t g;
+    LOCKED(g = s.tts_gain_db);
+    return g <= MUSE_TTS_GAIN_MAX ? (int)g : DEFAULT_TTS_GAIN_DB;
+}
+
+esp_err_t muse_settings_set_tts_gain_db(int db)
+{
+    if (db < MUSE_TTS_GAIN_MIN || db > MUSE_TTS_GAIN_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        if (db == DEFAULT_TTS_GAIN_DB) {
+            err = nvs_erase_key(s_nvs, MUSE_SETTINGS_KEY_TTS_GAIN);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                err = ESP_OK;
+            } else if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+        } else {
+            err = nvs_set_u8(s_nvs, MUSE_SETTINGS_KEY_TTS_GAIN, (uint8_t)db);
+            if (err == ESP_ERR_NVS_REMOVE_FAILED) {
+                err = ESP_OK;
+            }
+            if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+        }
+        if (err == ESP_OK) {
+            s.tts_gain_db = (uint8_t)db;
+        }
+    });
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tts gain not saved: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "tts gain -> +%d dB", db);
+    }
+    return err;
+}
+
 bool muse_settings_tts_configured(void)
 {
     bool ok;
@@ -1382,6 +1436,7 @@ void muse_settings_forget_owner(void)
             memset(s.token, 0, sizeof(s.token));
 #if CONFIG_MUSE_GEMINI_TTS
             s.tts_provider = MUSE_TTS_PROVIDER_GEMINI;
+            s.tts_gain_db = DEFAULT_TTS_GAIN_DB;
             memset(s.gemini_key, 0, sizeof(s.gemini_key));
             strlcpy(s.tts_voice, DEFAULT_TTS_VOICE, sizeof(s.tts_voice));
             strlcpy(s.tts_model, DEFAULT_TTS_MODEL, sizeof(s.tts_model));

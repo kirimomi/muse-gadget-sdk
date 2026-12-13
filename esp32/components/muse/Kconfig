@@ -798,8 +798,8 @@ menu "Muse"
             (api.elevenlabs.io) using the existing speaker and volume settings.
             API keys are never compiled into the firmware; they are stored in
             NVS on the device via Settings > Sound or serial/BLE commands
-            (tts.provider=gemini|cartesia|elevenlabs, tts.key=<KEY>,
-            tts.cartesia.key=<KEY>, tts.elevenlabs.key=<KEY>).
+            (tts.provider=gemini|cartesia|elevenlabs, tts.gain=0..12,
+            tts.key=<KEY>, tts.cartesia.key=<KEY>, tts.elevenlabs.key=<KEY>).
             When no key is set for the active provider, or when the speaker is
             off or muted, replies stay text-only at reading pace.
 
@@ -858,6 +858,16 @@ menu "Muse"
             Voice Library voices (Morioki, Otani, Ishibashi) require a paid
             ElevenLabs plan via API; Sarah and George are built-in multilingual
             presets usable on the Free tier.
+
+    config MUSE_TTS_GAIN_DB
+        int "Default TTS playback gain (dB)"
+        depends on MUSE_GEMINI_TTS
+        range 0 12
+        default 6
+        help
+            Digital gain in dB (0..12) applied with soft clipping to decoded
+            TTS playback PCM across all providers unless overridden in Settings
+            > Sound or via tts.gain=<0..12>.
 
     config MUSE_REPLY_NOTIFY
         bool "Flash the screen and ping when a reply arrives"

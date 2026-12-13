@@ -1474,6 +1474,9 @@ size_t muse_tts_read_pcm(int16_t *out, size_t max_samples, int *rate_hz)
         return 0;
     }
     size_t got = xStreamBufferReceive(s_pcm_sb, out, max_samples * sizeof(int16_t), 0) / sizeof(int16_t);
+    if (got > 0) {
+        muse_tts_apply_gain_pcm(out, got, muse_settings_tts_gain_db());
+    }
     if (rate_hz) {
         *rate_hz = atomic_load(&s_rate_hz);
     }

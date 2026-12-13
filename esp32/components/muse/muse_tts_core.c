@@ -2038,3 +2038,57 @@ bool muse_tts_elevenlabs_parser_end_msg(muse_tts_elevenlabs_parser_t *p)
     }
     return elevenlabs_flush_pcm(p);
 }
+
+/* ---- PCM playback gain & soft clipping ---- */
+
+/* Q12 linear gain factors: round(10^(db/20) * 4096) for db = 0..12. */
+static const uint16_t TTS_GAIN_Q12[MUSE_TTS_GAIN_MAX + 1] = {
+    4096,  /*  0 dB: 1.0000x */
+    4596,  /*  1 dB: 1.1220x */
+    5157,  /*  2 dB: 1.2589x */
+    5786,  /*  3 dB: 1.4125x */
+    6492,  /*  4 dB: 1.5849x */
+    7284,  /*  5 dB: 1.7783x */
+    8173,  /*  6 dB: 1.9953x */
+    9170,  /*  7 dB: 2.2387x */
+    10289, /*  8 dB: 2.5119x */
+    11544, /*  9 dB: 2.8184x */
+    12953, /* 10 dB: 3.1623x */
+    14533, /* 11 dB: 3.5481x */
+    16306, /* 12 dB: 3.9811x */
+};
+
+/* C1-continuous soft-knee limiter above -2.5 dBFS (24576 / 32768 = 0.75):
+ *   |y| <= K: out = y (pure linear gain, zero harmonic distortion)
+ *   |y| >  K: out = sign(y) * (K + H * (|y| - K) / (H + (|y| - K)))
+ * where H = 32767 - K = 8191. Slope is 1.0 at the knee and asymptotically
+ * approaches +/-32767 without flat-top hard clipping or int16 overflow. */
+#define TTS_SOFTCLIP_KNEE     24576u
+#define TTS_SOFTCLIP_HEADROOM (32767u - TTS_SOFTCLIP_KNEE)
+
+void muse_tts_apply_gain_pcm(int16_t *pcm, size_t samples, int gain_db)
+{
+    if (!pcm || !samples || gain_db <= MUSE_TTS_GAIN_MIN) {
+        return;
+    }
+    if (gain_db > MUSE_TTS_GAIN_MAX) {
+        gain_db = MUSE_TTS_GAIN_MAX;
+    }
+    uint32_t gain_q12 = TTS_GAIN_Q12[gain_db];
+    for (size_t i = 0; i < samples; i++) {
+        int32_t x = pcm[i];
+        bool neg = x < 0;
+        uint32_t ax = neg ? (uint32_t)(-x) : (uint32_t)x;
+        uint32_t ay = (ax * gain_q12 + 2048u) >> 12;
+        if (ay > TTS_SOFTCLIP_KNEE) {
+            uint32_t d = ay - TTS_SOFTCLIP_KNEE;
+            uint32_t den = TTS_SOFTCLIP_HEADROOM + d;
+            ay = TTS_SOFTCLIP_KNEE +
+                 (uint32_t)(((uint64_t)TTS_SOFTCLIP_HEADROOM * d + den / 2u) / den);
+            if (ay > 32767u) {
+                ay = 32767u;
+            }
+        }
+        pcm[i] = neg ? (int16_t)(-(int32_t)ay) : (int16_t)ay;
+    }
+}

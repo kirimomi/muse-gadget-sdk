@@ -321,7 +321,7 @@ static lv_obj_t *s_text_val, *s_text_sl;
 static lv_obj_t *s_wake_sw;
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
-static lv_obj_t *s_tts_provider, *s_tts_key, *s_tts_voice;
+static lv_obj_t *s_tts_provider, *s_tts_gain_sl, *s_tts_gain_val, *s_tts_key, *s_tts_voice;
 static lv_obj_t *s_cartesia_key, *s_cartesia_voice, *s_elevenlabs_key, *s_elevenlabs_voice;
 static lv_obj_t *s_cartesia_voice_checks[8], *s_cartesia_voice_custom;
 static lv_obj_t *s_elevenlabs_voice_checks[8], *s_elevenlabs_voice_custom;
@@ -1935,6 +1935,15 @@ static void on_tts_provider(lv_event_t *e)
     tick_sound();
 }
 
+static void on_tts_gain(lv_event_t *e)
+{
+    int db = lv_slider_get_value(s_tts_gain_sl);
+    set_val(s_tts_gain_val, "+%d dB", db);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_tts_gain_db(db);
+    }
+}
+
 static void on_tts_key_done(const char *text)
 {
     s_tts_key_bad_us = muse_settings_set_gemini_key(text) == ESP_OK ? 0 : esp_timer_get_time();
@@ -2263,17 +2272,22 @@ static void build_sound_page(lv_obj_t *tile)
 #if CONFIG_MUSE_GEMINI_TTS
     if (muse_board->audio_init) {
         row(list, NULL, "TTS provider", &s_tts_provider, on_tts_provider, NULL);
+        s_tts_gain_sl = slider(list, "TTS gain", MUSE_TTS_GAIN_MIN, MUSE_TTS_GAIN_MAX,
+                               muse_settings_tts_gain_db(), &s_tts_gain_val, on_tts_gain);
         row(list, NULL, "Gemini TTS key", &s_tts_key, on_tts_key, NULL);
         row(list, NULL, "Gemini voice", &s_tts_voice, on_tts_voice, NULL);
         row(list, NULL, "Cartesia key", &s_cartesia_key, on_cartesia_key, NULL);
         row(list, NULL, "Cartesia voice", &s_cartesia_voice, on_nav, (void *)&CARTESIA_VOICE);
         row(list, NULL, "ElevenLabs key", &s_elevenlabs_key, on_elevenlabs_key, NULL);
         row(list, NULL, "ElevenLabs voice", &s_elevenlabs_voice, on_nav, (void *)&ELEVENLABS_VOICE);
-        note(list, "Choose Gemini, Cartesia Sonic, or ElevenLabs Flash TTS. Set keys here or over USB (>tts.provider=..., >tts.key=..., >tts.cartesia.key=..., >tts.elevenlabs.key=...). Clear the key to show text only.");
+        note(list, "Choose Gemini, Cartesia Sonic, or ElevenLabs Flash TTS. Set keys here or over USB (>tts.provider=..., >tts.gain=0..12, >tts.key=..., >tts.cartesia.key=..., >tts.elevenlabs.key=...). Clear the key to show text only.");
     }
 #endif
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
     set_val(s_gain_val, "%d dB", muse_settings_mic_gain() / 3 * 3);
+#if CONFIG_MUSE_GEMINI_TTS
+    if (s_tts_gain_val) set_val(s_tts_gain_val, "+%d dB", muse_settings_tts_gain_db());
+#endif
 }
 
 static void tick_sound(void)
@@ -2308,6 +2322,12 @@ static void tick_sound(void)
 #if CONFIG_MUSE_GEMINI_TTS
     if (s_tts_provider) {
         set_text(s_tts_provider, tts_provider_label(muse_settings_tts_provider()));
+    }
+    if (s_tts_gain_sl && !lv_obj_has_state(s_tts_gain_sl, LV_STATE_PRESSED) &&
+        lv_slider_get_value(s_tts_gain_sl) != muse_settings_tts_gain_db()) {
+        int db = muse_settings_tts_gain_db();
+        lv_slider_set_value(s_tts_gain_sl, db, LV_ANIM_OFF);
+        set_val(s_tts_gain_val, "+%d dB", db);
     }
     if (s_tts_key) {
         if (s_tts_key_bad_us && esp_timer_get_time() - s_tts_key_bad_us < 5000000) {

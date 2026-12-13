@@ -230,6 +230,12 @@ void muse_settings_set_hatch_vm(const char *vm);
 esp_err_t muse_settings_set_hatch_token(const char *token, bool append);
 
 #if CONFIG_MUSE_GEMINI_TTS
+#ifndef MUSE_TTS_GAIN_MIN
+#define MUSE_TTS_GAIN_MIN 0
+#define MUSE_TTS_GAIN_MAX 12
+#define MUSE_TTS_GAIN_DEFAULT 6
+#endif
+
 typedef enum {
     MUSE_TTS_PROVIDER_GEMINI = 0,
     MUSE_TTS_PROVIDER_CARTESIA = 1,
@@ -241,6 +247,8 @@ typedef enum {
 muse_tts_provider_t muse_settings_tts_provider(void);
 const char *muse_settings_tts_provider_name(muse_tts_provider_t provider);
 esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t provider);
+int muse_settings_tts_gain_db(void);     /* dB, MUSE_TTS_GAIN_MIN..MUSE_TTS_GAIN_MAX */
+esp_err_t muse_settings_set_tts_gain_db(int db);
 /* True if the currently selected TTS provider has an API key configured. */
 bool muse_settings_tts_configured(void);
 

@@ -231,6 +231,71 @@ int main(int argc, char **argv)
         assert(muse_tts_elevenlabs_build_eos(ereq, 8) == 0);
         assert(muse_tts_elevenlabs_build_chunk_n("", 0, true, false, ereq, sizeof(ereq)) == 0);
         assert(muse_tts_elevenlabs_build_chunk_n("hi", 2, true, false, ereq, 16) == 0);
+
+        /* PCM gain & soft clipping exhaustive invariants */
+        muse_tts_apply_gain_pcm(NULL, 10, 6);
+        int16_t edge[5] = { 0, 1000, -1000, 32767, -32768 };
+        int16_t edge_copy[5];
+        memcpy(edge_copy, edge, sizeof(edge));
+        muse_tts_apply_gain_pcm(edge_copy, 0, 6);
+        assert(memcmp(edge_copy, edge, sizeof(edge)) == 0);
+        muse_tts_apply_gain_pcm(edge_copy, 5, 0);
+        assert(memcmp(edge_copy, edge, sizeof(edge)) == 0);
+        muse_tts_apply_gain_pcm(edge_copy, 5, -5);
+        assert(memcmp(edge_copy, edge, sizeof(edge)) == 0);
+
+        /* Out-of-range >12 dB clamps identically to 12 dB */
+        int16_t clamp_a[5], clamp_b[5];
+        memcpy(clamp_a, edge, sizeof(edge));
+        memcpy(clamp_b, edge, sizeof(edge));
+        muse_tts_apply_gain_pcm(clamp_a, 5, 12);
+        muse_tts_apply_gain_pcm(clamp_b, 5, 99);
+        assert(memcmp(clamp_a, clamp_b, sizeof(edge)) == 0);
+
+        /* Exhaustive monotonicity, odd symmetry, zero preservation, and bounds for 0..12 dB */
+        for (int db = MUSE_TTS_GAIN_MIN; db <= MUSE_TTS_GAIN_MAX; db++) {
+            int16_t prev = 0;
+            for (int32_t v = 0; v <= 32767; v++) {
+                int16_t pair[2] = { (int16_t)v, (int16_t)(-v) };
+                muse_tts_apply_gain_pcm(pair, 2, db);
+                if (v == 0) {
+                    assert(pair[0] == 0 && pair[1] == 0);
+                } else {
+                    assert(pair[0] >= prev);
+                    assert(pair[0] >= 0 && pair[0] <= 32767);
+                    assert(pair[1] == -pair[0]);
+                }
+                prev = pair[0];
+            }
+            int16_t min_s = -32768;
+            muse_tts_apply_gain_pcm(&min_s, 1, db);
+            if (db == 0) {
+                assert(min_s == -32768);
+            } else {
+                assert(min_s < 0 && min_s >= -32767);
+                assert(-min_s >= prev);
+            }
+        }
+        return 0;
+    }
+
+    if (argc == 3 && strcmp(argv[1], "gain") == 0) {
+        int db = atoi(argv[2]);
+        size_t in_len = 0;
+        uint8_t *in = read_stdin_all(&in_len);
+        assert((in_len % sizeof(int16_t)) == 0);
+        size_t n = in_len / sizeof(int16_t);
+        int16_t *samples = (int16_t *)malloc(in_len ? in_len : 2);
+        assert(samples);
+        if (in_len) {
+            memcpy(samples, in, in_len);
+        }
+        muse_tts_apply_gain_pcm(samples, n, db);
+        for (size_t i = 0; i < n; i++) {
+            printf("%d%c", samples[i], (i + 1 == n) ? '\n' : ',');
+        }
+        free(samples);
+        free(in);
         return 0;
     }
 
@@ -710,6 +775,49 @@ int main(void)
     assert(muse_settings_set_elevenlabs_voice("") == ESP_OK);
     muse_settings_elevenlabs_voice(evoice);
     assert(strcmp(evoice, "Morioki") == 0);
+
+    /* ---- TTS playback gain (0..12 dB, default +6 dB, NVS persistence & owner wipe) ---- */
+    assert(muse_settings_tts_gain_db() == MUSE_TTS_GAIN_DEFAULT);
+    assert(muse_settings_tts_gain_db() == 6);
+    assert(muse_settings_set_tts_gain_db(-1) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_tts_gain_db(13) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_tts_gain_db(99) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_tts_gain_db() == 6);
+
+    /* Explicit 0 dB persists across NVS reload (must not fall back to default 6 dB) */
+    assert(muse_settings_set_tts_gain_db(0) == ESP_OK);
+    assert(muse_settings_tts_gain_db() == 0);
+    assert(find_kv(MUSE_SETTINGS_KEY_TTS_GAIN) != NULL);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_tts_gain_db() == 0);
+
+    /* +12 dB persists across NVS reload */
+    assert(muse_settings_set_tts_gain_db(12) == ESP_OK);
+    assert(muse_settings_tts_gain_db() == 12);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_tts_gain_db() == 12);
+
+    /* Setting back to default (6 dB) erases NVS key and reloads cleanly as 6 dB */
+    assert(muse_settings_set_tts_gain_db(6) == ESP_OK);
+    assert(muse_settings_tts_gain_db() == 6);
+    assert(find_kv(MUSE_SETTINGS_KEY_TTS_GAIN) == NULL);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_tts_gain_db() == 6);
+
+    /* Out-of-range NVS entry falls back safely to default 6 dB */
+    assert(nvs_set_u8(1, MUSE_SETTINGS_KEY_TTS_GAIN, 99) == ESP_OK);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_tts_gain_db() == 6);
+
+    /* Owner wipe resets gain back to default 6 dB */
+    assert(muse_settings_set_tts_gain_db(11) == ESP_OK);
+    assert(muse_settings_tts_gain_db() == 11);
+    muse_settings_forget_owner();
+    assert(muse_settings_tts_gain_db() == 6);
     return 0;
 }
 """
@@ -1230,6 +1338,7 @@ static void esp_transport_destroy(esp_transport_handle_t t) { (void)t; }
 
 #include "muse_settings.h"
 static atomic_int s_stub_provider = MUSE_TTS_PROVIDER_GEMINI;
+static atomic_int s_stub_gain_db = MUSE_TTS_GAIN_DEFAULT;
 static atomic_uint_fast32_t s_stub_ckey_gen = 1;
 static char s_stub_ckey[MUSE_CARTESIA_KEY_MAX + 1];
 static char s_stub_cvoice[MUSE_CARTESIA_VOICE_MAX + 1] = "Aiko";
@@ -1239,6 +1348,7 @@ static char s_stub_evoice[MUSE_ELEVENLABS_VOICE_MAX + 1] = "Morioki";
 static char s_stub_emodel[MUSE_TTS_MODEL_MAX + 1] = "eleven_flash_v2_5";
 
 muse_tts_provider_t muse_settings_tts_provider(void) { return (muse_tts_provider_t)atomic_load(&s_stub_provider); }
+int muse_settings_tts_gain_db(void) { return atomic_load(&s_stub_gain_db); }
 void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1]) { strcpy(out, "dummy-" "gemini-" "key"); }
 void muse_settings_tts_voice(char out[MUSE_TTS_VOICE_MAX + 1]) { strcpy(out, "Kore"); }
 void muse_settings_tts_model(char out[MUSE_TTS_MODEL_MAX + 1]) { strcpy(out, "gemini-3.8-flash-lite-tts"); }
@@ -1503,11 +1613,12 @@ static void reset_ws_mock(void) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 5);
+    assert(argc == 6);
     const char *b64_0 = argv[1];
     const char *b64_1 = argv[2];
     const char *b64_2 = argv[3];
     size_t chunk_samples = (size_t)strtoul(argv[4], NULL, 10);
+    const char *b64_gain = argv[5];
 
     assert(muse_tts_init());
 
@@ -1876,6 +1987,58 @@ int main(int argc, char **argv) {
     /* +1 for closing persistent Cartesia WS, +1 for closing ElevenLabs WS after done */
     assert(s_ws_destroy_calls == destroys_before_el + 2);
 
+    /* ---- Test 21: Playback gain & soft clipping applied identically across all 3 providers ---- */
+    static const int16_t raw_gain_samples[8] = {
+        0, 1000, -1000, 10000, -10000, 20000, 32767, -32768
+    };
+    const int gain_levels[3] = { 0, 6, 12 };
+    const muse_tts_provider_t providers[3] = {
+        MUSE_TTS_PROVIDER_GEMINI,
+        MUSE_TTS_PROVIDER_CARTESIA,
+        MUSE_TTS_PROVIDER_ELEVENLABS,
+    };
+    const int expected_rates[3] = { 24000, 16000, 16000 };
+
+    for (int gi = 0; gi < 3; gi++) {
+        int db = gain_levels[gi];
+        atomic_store(&s_stub_gain_db, db);
+        int16_t expected[8];
+        memcpy(expected, raw_gain_samples, sizeof(expected));
+        muse_tts_apply_gain_pcm(expected, 8, db);
+
+        for (int pi = 0; pi < 3; pi++) {
+            atomic_store(&s_stub_provider, providers[pi]);
+            if (providers[pi] == MUSE_TTS_PROVIDER_GEMINI) {
+                reset_mock(1);
+                set_sse_pcm_resp(0, b64_gain);
+            } else {
+                pthread_mutex_lock(&s_ws_mu);
+                snprintf(s_ws_chunk_b64[0], sizeof(s_ws_chunk_b64[0]), "%s", b64_gain);
+                s_ws_script_n = 1;
+                pthread_mutex_unlock(&s_ws_mu);
+                reset_ws_mock();
+            }
+            assert(muse_tts_start(short_reply, strlen(short_reply)));
+            int16_t got_buf[32];
+            size_t got_n = drain_until_done_rate(got_buf, 32, &st, expected_rates[pi]);
+            assert(st == MUSE_TTS_DONE_OK);
+            assert(got_n == 8);
+            assert(memcmp(got_buf, expected, sizeof(expected)) == 0);
+            if (db == 0) {
+                assert(memcmp(got_buf, raw_gain_samples, sizeof(raw_gain_samples)) == 0);
+            } else if (db == 6) {
+                assert(got_buf[1] == 1995 && got_buf[2] == -1995);
+                assert(got_buf[5] > 24576 && got_buf[5] < 32767);
+                assert(got_buf[6] > got_buf[5] && got_buf[6] < 32767);
+                assert(got_buf[7] == -got_buf[6]);
+            } else if (db == 12) {
+                assert(got_buf[1] == 3981 && got_buf[2] == -3981);
+                assert(got_buf[6] > 31500 && got_buf[6] < 32767);
+                assert(got_buf[7] == -got_buf[6]);
+            }
+        }
+    }
+
     return 0;
 }
 """
@@ -1936,12 +2099,14 @@ int main(void) {
     assert(muse_ble_gate_is_provisioning("tts.cartesia.key"));
     assert(muse_ble_gate_is_provisioning("tts.elevenlabs.key"));
     assert(!muse_ble_gate_is_provisioning("tts.provider"));
+    assert(!muse_ble_gate_is_provisioning("tts.gain"));
     assert(!muse_ble_gate_is_provisioning("tts.voice"));
     assert(!muse_ble_gate_is_provisioning("tts.model"));
     assert(!muse_ble_gate_is_provisioning("tts.cartesia.voice"));
     assert(!muse_ble_gate_is_provisioning("tts.cartesia.model"));
     assert(!muse_ble_gate_is_provisioning("tts.elevenlabs.voice"));
     assert(!muse_ble_gate_is_provisioning("tts.elevenlabs.model"));
+    assert(muse_ble_gate_allows("tts.gain", true, false, 5000000, 0));
     assert(!muse_ble_gate_allows("tts.key", true, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.key", false, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.key", true, false, 5000000, 10000000));
@@ -2436,13 +2601,235 @@ int main(void) {
         res = self.run_chunks(bad)
         self.assertEqual(len(res), 1)
 
+    def test_pcm_gain_and_soft_clipping(self) -> None:
+        def apply_gain(samples: list[int], db: int) -> list[int]:
+            raw = struct.pack(f"<{len(samples)}h", *samples)
+            proc = subprocess.run([str(self.core_exe), "gain", str(db)], input=raw, capture_output=True, check=True)
+            text = proc.stdout.decode().strip()
+            return [int(x) for x in text.split(",") if x] if text else []
+
+        # 0 dB is a bit-exact pass-through
+        probe = [0, 1, -1, 1000, -1000, 12345, -12345, 24576, -24576, 32767, -32768]
+        self.assertEqual(apply_gain(probe, 0), probe)
+
+        # Verify linear gain accuracy across every dB 0..12 for small signal (below knee)
+        for db in range(0, 13):
+            expected = round(1000 * (10.0 ** (db / 20.0)))
+            out = apply_gain([1000, -1000], db)
+            self.assertLessEqual(abs(out[0] - expected), 1, f"db={db}: got={out[0]} expected={expected}")
+            self.assertEqual(out[1], -out[0])
+
+        # Soft clipping above knee: smooth compression, strictly increasing, no flat-top hard clip
+        loud = [12000, 15000, 20000, 25000, 30000, 32767]
+        out6 = apply_gain(loud, 6)
+        # 12000 * 1.995 = 23943 <= knee (24576) -> still linear
+        self.assertLessEqual(abs(out6[0] - round(12000 * 10.0 ** (6 / 20.0))), 2)
+        # Above knee: smoothly compressed below 32767 and strictly monotonic (not hard-clipped to 32767)
+        for a, b in zip(out6, out6[1:]):
+            self.assertLess(a, b)
+        self.assertLess(out6[-1], 32767)
+        self.assertGreater(out6[-1], 30000)
+
+        # +12 dB full-scale positive & negative stay within int16 without overflow or wraparound
+        out12 = apply_gain([20000, 32767, -32768], 12)
+        self.assertLess(out12[0], out12[1])
+        self.assertLess(out12[1], 32767)
+        self.assertGreater(out12[1], 31500)
+        self.assertEqual(out12[2], -out12[1])
+
+    def test_ble_and_serial_tts_gain_command_and_status(self) -> None:
+        ble_src = (MUSE / "muse_ble.c").read_text()
+
+        def block(text: str, start: str, end: str) -> str:
+            i = text.index(start)
+            return text[i:text.index(end, i)]
+
+        status_block = block(ble_src, "static void json_str(", "\n/* The user's setup window")
+        cmd_block = block(ble_src, "static bool s_token_parts;", "\n/* Lines run one at a time")
+
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "muse_ble_gate.h"
+#include "muse_line_origin.h"
+
+#define CONFIG_MUSE_GEMINI_TTS 1
+#define CONFIG_MUSE_BOARD_WXM_WG1200 0
+#define CONFIG_MUSE_MOTION_GESTURES 0
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_ARG 0x102
+#define ESP_ERR_INVALID_SIZE 0x104
+#define MUSE_SSID_MAX 32
+#define MUSE_PASS_MAX 64
+#define MUSE_HOST_MAX 63
+#define MUSE_VM_MAX 63
+#define MUSE_TOKEN_MAX 1023
+#define MUSE_MIC_GAIN_MAX 36
+#define MUSE_TTS_GAIN_MIN 0
+#define MUSE_TTS_GAIN_MAX 12
+#define MUSE_TTS_GAIN_DEFAULT 6
+#define MUSE_VOL_BY_PHONE 1
+#define MUSE_BIG_CAPS 0
+#define ESP_LOGI(tag, fmt, ...) ((void)(tag), (void)snprintf(NULL, 0, fmt, __VA_ARGS__))
+static const char *TAG = "muse_ble";
+static const char *s_name = "MuseGadget-TEST";
+static void *heap_caps_calloc(size_t n, size_t size, int caps) { (void)caps; return calloc(n, size); }
+static void heap_caps_free(void *p) { free(p); }
+static void mbedtls_platform_zeroize(void *p, size_t n) { memset(p, 0, n); }
+static void muse_state_poke(void) {}
+#define BLE_HS_CONN_HANDLE_NONE 0xffff
+struct os_mbuf;
+static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE, s_status_handle;
+static struct os_mbuf *ble_hs_mbuf_from_flat(const void *d, uint16_t n) { (void)d; (void)n; return NULL; }
+static int ble_gatts_notify_custom(uint16_t c, uint16_t h, struct os_mbuf *om) { (void)c; (void)h; (void)om; return 0; }
+static char s_last[64];
+static bool set_up(void) { return true; } /* already set up: proves tts.gain works over BLE outside setup window */
+static volatile int64_t s_window_until_us;
+static int64_t esp_timer_get_time(void) { return 5000000; }
+static bool muse_ble_setup_window_open(void) { return false; }
+
+typedef struct { int state; char ssid[MUSE_SSID_MAX + 1]; char ip[16]; int rssi; } muse_wifi_status_t;
+typedef struct { int state; } muse_hatch_status_t;
+typedef struct { int battery_pct; } muse_power_t;
+typedef struct { const char *version; } esp_app_desc_t;
+static const esp_app_desc_t s_app_desc = { "1.0.0-test" };
+static const esp_app_desc_t *esp_app_get_description(void) { return &s_app_desc; }
+static void muse_wifi_status(muse_wifi_status_t *w) { memset(w, 0, sizeof(*w)); strcpy(w->ip, "127.0.0.1"); }
+static void muse_hatch_status(muse_hatch_status_t *h) { h->state = 0; }
+static muse_power_t muse_state_power(void) { muse_power_t p = { 90 }; return p; }
+static const char *wifi_state_name(int s) { (void)s; return "connected"; }
+static const char *muse_hatch_state_name(int s) { (void)s; return "ready"; }
+static bool muse_link_hatch_linked(void) { return true; }
+static int muse_link_state(void) { return 0; }
+static const char *muse_link_state_name(int s) { (void)s; return "ok"; }
+static bool muse_settings_wifi_on(void) { return true; }
+static void muse_settings_hatch_host(char out[MUSE_HOST_MAX + 1]) { strcpy(out, "hatch.metaaivm.com"); }
+static void muse_settings_hatch_vm(char out[MUSE_VM_MAX + 1]) { out[0] = '\0'; }
+static size_t muse_settings_hatch_token_len(void) { return 1; }
+static int muse_settings_volume(void) { return 80; }
+static bool muse_settings_speaker_on(void) { return true; }
+static int muse_settings_mic_gain(void) { return 30; }
+static int muse_settings_brightness(void) { return 100; }
+static int muse_settings_sleep_s(void) { return 120; }
+static void muse_settings_set_wifi_on(bool on) { (void)on; }
+static void muse_settings_set_wifi(const char *s, const char *p) { (void)s; (void)p; }
+static void muse_wifi_forget(const char *s) { (void)s; }
+static bool muse_settings_set_hatch_host(const char *h) { (void)h; return true; }
+static void muse_settings_set_hatch_vm(const char *v) { (void)v; }
+static esp_err_t muse_settings_set_hatch_token(const char *t, bool a) { (void)t; (void)a; return ESP_OK; }
+static void muse_hatch_test(void) {}
+static void muse_voice_request_loopback(void) {}
+static void muse_settings_set_volume_by(int v, int by) { (void)v; (void)by; }
+static void muse_settings_set_speaker_on_by(int v, int by) { (void)v; (void)by; }
+static void muse_settings_set_mic_gain(int v) { (void)v; }
+static void muse_settings_set_brightness(int v) { (void)v; }
+static void muse_settings_set_sleep_s(int v) { (void)v; }
+
+typedef enum {
+    MUSE_TTS_PROVIDER_GEMINI = 0,
+    MUSE_TTS_PROVIDER_CARTESIA = 1,
+    MUSE_TTS_PROVIDER_ELEVENLABS = 2,
+} muse_tts_provider_t;
+static muse_tts_provider_t s_prov = MUSE_TTS_PROVIDER_CARTESIA;
+static int s_gain_db = MUSE_TTS_GAIN_DEFAULT;
+static esp_err_t s_gain_save_err = ESP_OK;
+static bool muse_settings_tts_configured(void) { return true; }
+static muse_tts_provider_t muse_settings_tts_provider(void) { return s_prov; }
+static const char *muse_settings_tts_provider_name(muse_tts_provider_t p) {
+    return p == MUSE_TTS_PROVIDER_CARTESIA ? "cartesia" :
+           p == MUSE_TTS_PROVIDER_ELEVENLABS ? "elevenlabs" : "gemini";
+}
+static esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t p) { s_prov = p; return ESP_OK; }
+static int muse_settings_tts_gain_db(void) { return s_gain_db; }
+static esp_err_t muse_settings_set_tts_gain_db(int db) {
+    if (s_gain_save_err != ESP_OK) return s_gain_save_err;
+    s_gain_db = db;
+    return ESP_OK;
+}
+static esp_err_t muse_settings_set_gemini_key(const char *v) { (void)v; return ESP_OK; }
+static esp_err_t muse_settings_set_tts_voice(const char *v) { (void)v; return ESP_OK; }
+static esp_err_t muse_settings_set_tts_model(const char *v) { (void)v; return ESP_OK; }
+static esp_err_t muse_settings_set_cartesia_key(const char *v) { (void)v; return ESP_OK; }
+static esp_err_t muse_settings_set_cartesia_voice(const char *v) { (void)v; return ESP_OK; }
+static esp_err_t muse_settings_set_cartesia_model(const char *v) { (void)v; return ESP_OK; }
+static esp_err_t muse_settings_set_elevenlabs_key(const char *v) { (void)v; return ESP_OK; }
+static esp_err_t muse_settings_set_elevenlabs_voice(const char *v) { (void)v; return ESP_OK; }
+static esp_err_t muse_settings_set_elevenlabs_model(const char *v) { (void)v; return ESP_OK; }
+""" + status_block + "\n" + cmd_block + r"""
+static void send(const char *line, muse_line_origin_t origin) {
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", line);
+    run_command(buf, origin);
+}
+
+int main(void) {
+    char status[512];
+    build_status(status, sizeof(status));
+    assert(strstr(status, "\"tts_gain\":6") != NULL);
+
+    /* Wired USB serial: valid values 0, +9, 12 */
+    send("tts.gain=0", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "tts.gain: ok") == 0 && s_gain_db == 0);
+    build_status(status, sizeof(status));
+    assert(strstr(status, "\"tts_gain\":0") != NULL);
+
+    send("tts.gain=+9", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "tts.gain: ok") == 0 && s_gain_db == 9);
+
+    /* Wireless BLE (already set up, outside setup window): allowed */
+    send("tts.gain=12", MUSE_LINE_WIRELESS);
+    assert(strcmp(s_last, "tts.gain: ok") == 0 && s_gain_db == 12);
+    build_status(status, sizeof(status));
+    assert(strstr(status, "\"tts_gain\":12") != NULL);
+
+    /* Invalid values rejected without mutating saved gain */
+    const char *bad[] = { "tts.gain=-1", "tts.gain=13", "tts.gain=99", "tts.gain=abc", "tts.gain=", "tts.gain" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        send(bad[i], MUSE_LINE_WIRED);
+        assert(strcmp(s_last, "tts.gain: error: use 0..12") == 0);
+        assert(s_gain_db == 12);
+        send(bad[i], MUSE_LINE_WIRELESS);
+        assert(strcmp(s_last, "tts.gain: error: use 0..12") == 0);
+        assert(s_gain_db == 12);
+    }
+
+    /* NVS save failure reported cleanly */
+    s_gain_save_err = ESP_FAIL;
+    send("tts.gain=6", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "tts.gain: error: gain not saved") == 0);
+    assert(s_gain_db == 12);
+    return 0;
+}
+"""
+        d = Path(self.tmp.name)
+        src = d / "ble_gain_harness.c"
+        exe = d / "ble_gain_harness"
+        src.write_text(harness)
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        san = sanitizer_flags("-fno-sanitize-recover=all")
+        subprocess.run(
+            cc + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", *san,
+                  "-include", str(ROOT / "tests" / "host_compat.h"),
+                  "-I", str(MUSE), str(src), str(MUSE / "muse_ble_gate.c"), "-o", str(exe)],
+            check=True,
+        )
+        subprocess.run([str(exe)], check=True)
+
     def test_worker_chunked_streaming_retry_errors_and_cancel(self) -> None:
         # 64 samples per chunk (3 distinct chunks)
         n = 64
         b64_0 = base64.b64encode(struct.pack(f"<{n}h", *[100 + i for i in range(n)])).decode("ascii")
         b64_1 = base64.b64encode(struct.pack(f"<{n}h", *[200 + i for i in range(n)])).decode("ascii")
         b64_2 = base64.b64encode(struct.pack(f"<{n}h", *[300 + i for i in range(n)])).decode("ascii")
-        subprocess.run([str(self.worker_exe), b64_0, b64_1, b64_2, str(n)], check=True)
+        gain_samples = [0, 1000, -1000, 10000, -10000, 20000, 32767, -32768]
+        b64_gain = base64.b64encode(struct.pack(f"<{len(gain_samples)}h", *gain_samples)).decode("ascii")
+        subprocess.run([str(self.worker_exe), b64_0, b64_1, b64_2, str(n), b64_gain], check=True)
 
 
 if __name__ == "__main__":
