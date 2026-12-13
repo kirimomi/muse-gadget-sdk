@@ -322,6 +322,7 @@ static lv_obj_t *s_wake_sw;
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
 static lv_obj_t *s_tts_provider, *s_tts_gain_sl, *s_tts_gain_val, *s_tts_key, *s_tts_voice;
+static lv_obj_t *s_cam_cd_sl, *s_cam_cd_val;
 static lv_obj_t *s_cartesia_key, *s_cartesia_voice, *s_elevenlabs_key, *s_elevenlabs_voice;
 static lv_obj_t *s_cartesia_voice_checks[8], *s_cartesia_voice_custom;
 static lv_obj_t *s_elevenlabs_voice_checks[8], *s_elevenlabs_voice_custom;
@@ -1944,6 +1945,15 @@ static void on_tts_gain(lv_event_t *e)
     }
 }
 
+static void on_cam_cd(lv_event_t *e)
+{
+    int ms = lv_slider_get_value(s_cam_cd_sl) * 100;
+    set_val(s_cam_cd_val, "%d ms", ms);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_camera_countdown_ms(ms);
+    }
+}
+
 static void on_tts_key_done(const char *text)
 {
     s_tts_key_bad_us = muse_settings_set_gemini_key(text) == ESP_OK ? 0 : esp_timer_get_time();
@@ -2264,6 +2274,11 @@ static void build_sound_page(lv_obj_t *tile)
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     s_wake_sw = switch_row(list, "Wake word", muse_wakeword_enabled(), on_wake_sw);
     note(list, "Listens for \"Hey Muse\" so you can start a voice note without holding the talk button.");
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    s_cam_cd_sl = slider(list, "Camera countdown", 1, 10,
+                         muse_settings_camera_countdown_ms() / 100, &s_cam_cd_val, on_cam_cd);
+    if (s_cam_cd_val) set_val(s_cam_cd_val, "%d ms", muse_settings_camera_countdown_ms());
 #endif
 #if CONFIG_MUSE_PHOTO_NOTES
     switch_row(list, "Photo with voice notes", muse_settings_photo_notes(), on_photo_sw);

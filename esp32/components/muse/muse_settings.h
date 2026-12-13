@@ -161,7 +161,7 @@ void muse_settings_set_photo_notes(bool on);
 #ifndef MUSE_CAMERA_COUNTDOWN_MIN_MS
 #define MUSE_CAMERA_COUNTDOWN_MIN_MS 100
 #define MUSE_CAMERA_COUNTDOWN_MAX_MS 3000
-#define MUSE_CAMERA_COUNTDOWN_DEFAULT_MS 500
+#define MUSE_CAMERA_COUNTDOWN_DEFAULT_MS 300
 #endif
 /* Camera countdown interval per step (ms, MUSE_CAMERA_COUNTDOWN_MIN_MS..MUSE_CAMERA_COUNTDOWN_MAX_MS). */
 int muse_settings_camera_countdown_ms(void);

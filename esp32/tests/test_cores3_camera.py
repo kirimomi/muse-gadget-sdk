@@ -288,7 +288,7 @@ int main(void) {
         self.assertIn("depends on MUSE_BOARD_M5STACK_CORES3 && SPIRAM", kconfig)
         self.assertIn("config MUSE_CAMERA_COUNTDOWN_MS", kconfig)
         self.assertIn("range 100 3000", kconfig)
-        self.assertIn("default 500", kconfig)
+        self.assertIn("default 300", kconfig)
 
         cmake = (MUSE / "CMakeLists.txt").read_text()
         self.assertIn("boards/cores3_camera.c", cmake)
@@ -632,7 +632,7 @@ int main(void)
 {
     assert(muse_settings_init() == ESP_OK);
     assert(muse_settings_camera_countdown_ms() == MUSE_CAMERA_COUNTDOWN_DEFAULT_MS);
-    assert(muse_settings_camera_countdown_ms() == 500);
+    assert(muse_settings_camera_countdown_ms() == 300);
     assert(find_kv(MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS) == NULL);
 
     /* Invalid values rejected without mutating state or NVS */
@@ -641,7 +641,7 @@ int main(void)
     assert(muse_settings_set_camera_countdown_ms(99) == ESP_ERR_INVALID_ARG);
     assert(muse_settings_set_camera_countdown_ms(3001) == ESP_ERR_INVALID_ARG);
     assert(muse_settings_set_camera_countdown_ms(9999) == ESP_ERR_INVALID_ARG);
-    assert(muse_settings_camera_countdown_ms() == 500);
+    assert(muse_settings_camera_countdown_ms() == 300);
     assert(find_kv(MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS) == NULL);
 
     /* Minimum 100 ms persists in NVS and survives reload */
@@ -677,30 +677,30 @@ int main(void)
     assert(muse_settings_camera_countdown_ms() == 1250);
     s_nvs_commit_err = ESP_OK;
 
-    /* Setting back to default 500 ms erases NVS entry and reloads as 500 */
-    assert(muse_settings_set_camera_countdown_ms(500) == ESP_OK);
-    assert(muse_settings_camera_countdown_ms() == 500);
+    /* Setting back to default 300 ms erases NVS entry and reloads as 300 */
+    assert(muse_settings_set_camera_countdown_ms(300) == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 300);
     assert(find_kv(MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS) == NULL);
     memset(&s, 0, sizeof(s));
     assert(muse_settings_init() == ESP_OK);
-    assert(muse_settings_camera_countdown_ms() == 500);
+    assert(muse_settings_camera_countdown_ms() == 300);
 
-    /* Out-of-range value stored in NVS falls back to default 500 ms on boot */
+    /* Out-of-range value stored in NVS falls back to default 300 ms on boot */
     assert(nvs_set_u16(1, MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS, 50) == ESP_OK);
     memset(&s, 0, sizeof(s));
     assert(muse_settings_init() == ESP_OK);
-    assert(muse_settings_camera_countdown_ms() == 500);
+    assert(muse_settings_camera_countdown_ms() == 300);
 
     assert(nvs_set_u16(1, MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS, 5000) == ESP_OK);
     memset(&s, 0, sizeof(s));
     assert(muse_settings_init() == ESP_OK);
-    assert(muse_settings_camera_countdown_ms() == 500);
+    assert(muse_settings_camera_countdown_ms() == 300);
 
-    /* Owner wipe resets RAM value back to default 500 ms */
+    /* Owner wipe resets RAM value back to default 300 ms */
     assert(muse_settings_set_camera_countdown_ms(2000) == ESP_OK);
     assert(muse_settings_camera_countdown_ms() == 2000);
     muse_settings_forget_owner();
-    assert(muse_settings_camera_countdown_ms() == 500);
+    assert(muse_settings_camera_countdown_ms() == 300);
 
     printf("ok\n");
     return 0;
@@ -783,7 +783,7 @@ typedef int esp_err_t;
 #define MUSE_MIC_GAIN_MAX 36
 #define MUSE_CAMERA_COUNTDOWN_MIN_MS 100
 #define MUSE_CAMERA_COUNTDOWN_MAX_MS 3000
-#define MUSE_CAMERA_COUNTDOWN_DEFAULT_MS 500
+#define MUSE_CAMERA_COUNTDOWN_DEFAULT_MS 300
 #define MUSE_VOL_BY_PHONE 1
 #define MUSE_BIG_CAPS 0
 #define ESP_LOGI(tag, fmt, ...) ((void)(tag), (void)snprintf(NULL, 0, fmt, __VA_ARGS__))
@@ -801,7 +801,7 @@ static int ble_gatts_notify_custom(uint16_t c, uint16_t h, struct os_mbuf *om) {
 static char s_last[64];
 static bool set_up(void) { return true; } /* already set up: proves camera.countdown_ms works over BLE outside setup window */
 static volatile int64_t s_window_until_us;
-static int64_t esp_timer_get_time(void) { return 5000000; }
+static int64_t esp_timer_get_time(void) { return 3000000; }
 static bool muse_ble_setup_window_open(void) { return false; }
 
 typedef struct { int state; char ssid[MUSE_SSID_MAX + 1]; char ip[16]; int rssi; } muse_wifi_status_t;
@@ -861,10 +861,10 @@ int main(void) {
 
     /* Gate check: non-provisioning preference, allowed over BLE even when set up */
     assert(!muse_ble_gate_is_provisioning("camera.countdown_ms"));
-    assert(muse_ble_gate_allows("camera.countdown_ms", true, false, 5000000, 0));
+    assert(muse_ble_gate_allows("camera.countdown_ms", true, false, 3000000, 0));
 
     build_status(status, sizeof(status));
-    assert(strstr(status, "\"camera_countdown_ms\":500") != NULL);
+    assert(strstr(status, "\"camera_countdown_ms\":300") != NULL);
 
     /* Wired USB serial: boundary and typical values */
     send("camera.countdown_ms=100", MUSE_LINE_WIRED);
@@ -872,8 +872,8 @@ int main(void) {
     build_status(status, sizeof(status));
     assert(strstr(status, "\"camera_countdown_ms\":100") != NULL);
 
-    send("camera.countdown_ms=1500", MUSE_LINE_WIRED);
-    assert(strcmp(s_last, "camera.countdown_ms: ok") == 0 && s_countdown_ms == 1500);
+    send("camera.countdown_ms=1300", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "camera.countdown_ms: ok") == 0 && s_countdown_ms == 1300);
 
     /* Wireless BLE (already set up, outside setup window): allowed */
     send("camera.countdown_ms=3000", MUSE_LINE_WIRELESS);
@@ -886,9 +886,9 @@ int main(void) {
         "camera.countdown_ms=99",
         "camera.countdown_ms=3001",
         "camera.countdown_ms=0",
-        "camera.countdown_ms=-500",
+        "camera.countdown_ms=-300",
         "camera.countdown_ms=abc",
-        "camera.countdown_ms=500ms",
+        "camera.countdown_ms=300ms",
         "camera.countdown_ms=",
         "camera.countdown_ms",
     };
@@ -903,7 +903,7 @@ int main(void) {
 
     /* NVS save failure reported cleanly */
     s_save_err = ESP_FAIL;
-    send("camera.countdown_ms=500", MUSE_LINE_WIRED);
+    send("camera.countdown_ms=300", MUSE_LINE_WIRED);
     assert(strcmp(s_last, "camera.countdown_ms: error: countdown not saved") == 0);
     assert(s_countdown_ms == 3000);
 

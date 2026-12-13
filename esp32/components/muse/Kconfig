@@ -549,7 +549,7 @@ menu "Muse"
         int "Default camera countdown interval (ms)"
         depends on MUSE_CORES3_CAMERA
         range 100 3000
-        default 500
+        default 300
         help
             Default interval in milliseconds (100..3000) between each step of
             the 3-2-1 photo countdown before shutter on CoreS3, unless
