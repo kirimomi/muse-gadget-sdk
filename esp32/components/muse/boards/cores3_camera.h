@@ -27,6 +27,8 @@ extern "C" {
 void cores3_camera_register(i2c_master_bus_handle_t bus);
 /* camera.capture: one JPEG, base64-encoded; *error says why on false. */
 bool cores3_camera_capture(char **jpeg_base64, const char **error);
+/* Active countdown number (3, 2, 1) while preparing a capture, or 0 otherwise. */
+int cores3_camera_countdown(void);
 
 #ifdef __cplusplus
 }

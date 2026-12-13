@@ -223,3 +223,5 @@ int mbedtls_base64_encode(unsigned char *dst, size_t dlen, size_t *olen,
 
 void muse_state_set_asleep(bool asleep);
 void muse_state_set_hint(const char *text);
+void muse_audio_camera_beep(void);
+void muse_audio_camera_shutter(void);

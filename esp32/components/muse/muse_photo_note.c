@@ -47,7 +47,11 @@
 
 static const char *TAG = "muse_photo";
 
+#if CONFIG_MUSE_CORES3_CAMERA
+#define WAIT_MS 6000      /* after the release: 3 s countdown plus capture and JPEG encode */
+#else
 #define WAIT_MS 3000      /* after the release: a capture takes under a second, start-up included */
+#endif
 #define HANDOFF_MS 1500   /* a photo being queued: muse_chat_attach_jpeg waits up to a second */
 
 enum { PHOTO_NONE, PHOTO_TAKING, PHOTO_TAKEN, PHOTO_FAILED };
@@ -130,7 +134,17 @@ void muse_photo_note_wait(void)
 const char *muse_photo_note_label(void)
 {
     switch (atomic_load(&s_state)) {
-    case PHOTO_TAKING: return "TAKING A PHOTO";
+    case PHOTO_TAKING:
+#if CONFIG_MUSE_CORES3_CAMERA
+        switch (cores3_camera_countdown()) {
+        case 3: return "TAKING A PHOTO 3";
+        case 2: return "TAKING A PHOTO 2";
+        case 1: return "TAKING A PHOTO 1";
+        default: return "TAKING A PHOTO";
+        }
+#else
+        return "TAKING A PHOTO";
+#endif
     case PHOTO_TAKEN: return "PHOTO TAKEN";
     case PHOTO_FAILED: return "NO PHOTO";
     default: return NULL;

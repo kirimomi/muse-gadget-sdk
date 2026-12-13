@@ -40,13 +40,22 @@ static int power_ons, power_offs, video_inits, video_deinits, opens, closes;
 static int encoders_live, aligned_live, aligned_allocs;
 static uint32_t fmt_w = MAX_W, fmt_h = MAX_H, fmt_pix = V4L2_PIX_FMT_YUYV;
 static int broken_frames_before_good;
+static int dqbuf_fail_after;
+static int dqbuf_calls;
 static int64_t now_us, power_on_at = -1;
 static uint32_t jpeg_len_at_quality_ten = 1000, jpeg_len_fixed;
 static uint8_t current_quality, last_quality;
 static jpeg_pixel_format_t last_src_type;
 static jpeg_subsampling_t last_subsampling;
 static bool screen_asleep;
-static int cues;
+static int cues, beeps, shutters;
+static char hint_log[8][32];
+static int hint_countdown[8];
+static int64_t hint_times[8];
+static int beep_countdown[8];
+static int64_t beep_times[8];
+static int64_t shutter_time;
+static bool shutter_before_encode;
 
 /* 16-byte aligned frame storage (+16 bytes for unaligned offset testing). */
 static alignas(16) uint8_t buffers[2][MAX_W * MAX_H * 2 + 16];
@@ -188,9 +197,10 @@ int fake_ioctl(int fd, unsigned long request, void *arg)
         return 0;
     case VIDIOC_DQBUF:
         assert(streaming);
-        if (!frames) {
+        if (!frames || (dqbuf_fail_after > 0 && dqbuf_calls >= dqbuf_fail_after)) {
             return -1;
         }
+        dqbuf_calls++;
         now_us += 62500;   /* 16 fps */
         b->index = (uint32_t)(now_us / 62500) % 2;
         if (broken_frames_before_good > 0) {
@@ -218,10 +228,11 @@ void *fake_mmap(void *addr, size_t len, int prot, int flags, int fd, long offset
 
 jpeg_error_t jpeg_enc_open(jpeg_enc_config_t *info, jpeg_enc_handle_t *jpeg_enc)
 {
-    /* Stream must already be stopped before encoding runs. */
+    /* Stream must already be stopped and shutter played before encoding runs. */
     assert(info && jpeg_enc && !streaming && !info->task_enable);
     assert(info->width == (int)fmt_w && info->height == (int)fmt_h);
     assert(info->rotate == JPEG_ROTATE_0D);
+    shutter_before_encode = (shutters == 1);
     current_quality = info->quality;
     last_src_type = info->src_type;
     last_subsampling = info->subsampling;
@@ -314,16 +325,55 @@ void muse_state_set_asleep(bool asleep)
 void muse_state_set_hint(const char *text)
 {
     assert(video_live && power_on && !screen_asleep);
-    assert(strcmp(text, "TAKING A PHOTO") == 0);
+    assert(cues < (int)(sizeof(hint_log) / sizeof(hint_log[0])));
+    snprintf(hint_log[cues], sizeof(hint_log[cues]), "%s", text);
+    hint_countdown[cues] = cores3_camera_countdown();
+    hint_times[cues] = now_us;
     cues++;
+}
+
+void muse_audio_camera_beep(void)
+{
+    assert(video_live && power_on && streaming && !screen_asleep);
+    assert(beeps < (int)(sizeof(beep_times) / sizeof(beep_times[0])));
+    beep_countdown[beeps] = cores3_camera_countdown();
+    beep_times[beeps] = now_us;
+    beeps++;
+    now_us += 90000;   /* 90 ms countdown beep */
+}
+
+void muse_audio_camera_shutter(void)
+{
+    assert(video_live && power_on && !streaming && !screen_asleep);
+    assert(cores3_camera_countdown() == 0);
+    shutter_time = now_us;
+    shutters++;
+    now_us += 120000;   /* 120 ms shutter click */
+}
+
+static void reset_cues(void)
+{
+    cues = 0;
+    beeps = 0;
+    shutters = 0;
+    shutter_time = 0;
+    shutter_before_encode = false;
+    dqbuf_calls = 0;
+    memset(hint_log, 0, sizeof(hint_log));
+    memset(hint_countdown, 0, sizeof(hint_countdown));
+    memset(hint_times, 0, sizeof(hint_times));
+    memset(beep_countdown, 0, sizeof(beep_countdown));
+    memset(beep_times, 0, sizeof(beep_times));
 }
 
 static bool capture(char **b64, const char **error)
 {
     *error = NULL;
     screen_asleep = true;
+    reset_cues();
     bool ok = cores3_camera_capture(b64, error);
     assert(!power_on && !video_live && !streaming);
+    assert(cores3_camera_countdown() == 0);
     assert(opens == closes && encoders_live == 0 && aligned_live == 0);
     assert(ok == (*b64 != NULL) && ok == (*error == NULL));
     return ok;
@@ -340,9 +390,9 @@ int main(void)
 
     /* NULL I2C bus: fails cleanly without powering the camera. */
     cores3_camera_register(NULL);
-    assert(power_ons == 0 && power_offs == 0);
+    assert(power_ons == 0 && power_offs == 0 && cores3_camera_countdown() == 0);
     assert(!capture(&b64, &error) && strcmp(error, "no camera") == 0);
-    assert(power_ons == 0 && video_inits == 0 && cues == 0);
+    assert(power_ons == 0 && video_inits == 0 && cues == 0 && beeps == 0 && shutters == 0);
 
     /* Register with shared I2C bus: stays powered off until capture. */
     cores3_camera_register(&s_shared_bus);
@@ -352,28 +402,41 @@ int main(void)
     video_init_fail = true;
     assert(!capture(&b64, &error) && strcmp(error, "camera capture failed") == 0);
     assert(power_ons == 1 && power_offs == 1 && video_inits == 1 && video_deinits == 0);
+    assert(cues == 0 && beeps == 0 && shutters == 0);
     video_init_fail = false;
 
     /* Missing sensor (e.g. CoreS3 Lite): esp_video tears down cleanly and power goes off. */
     sensor = false;
     assert(!capture(&b64, &error) && strcmp(error, "no camera") == 0);
-    assert(power_ons == 2 && power_offs == 2 && video_inits == 2 && video_deinits == 1 && cues == 0);
+    assert(power_ons == 2 && power_offs == 2 && video_inits == 2 && video_deinits == 1);
+    assert(cues == 0 && beeps == 0 && shutters == 0);
     sensor = true;
 
     /* Unsupported V4L2 format: fails cleanly with teardown. */
     fmt_pix = 0xDEADBEEF;
     assert(!capture(&b64, &error) && strcmp(error, "unsupported camera format") == 0);
+    assert(cues == 0 && beeps == 0 && shutters == 0);
     fmt_pix = V4L2_PIX_FMT_YUYV;
 
-    /* Normal 640x480 YUYV capture: settles >= 1.5s, drops broken frames, steps quality 90->80->70. */
+    /* Normal 640x480 YUYV capture: 3-2-1 countdown + beeps + shutter, drops broken
+     * frames, settles >= 3s (> 1.5s AEC/AWB settle), steps quality 90->80->70. */
     broken_frames_before_good = 4;
     jpeg_len_at_quality_ten = 20000;
     deinit_busy_retries = 3;   /* simulate shared I2C bus contention during deinit */
     int64_t start = now_us;
     assert(capture(&b64, &error));
-    assert(now_us - start >= 1600000);   /* 100ms wake + >=1500ms settle */
+    assert(now_us - start >= 3100000);   /* 100ms wake + >=3000ms countdown */
     assert(last_quality == 70 && last_src_type == JPEG_PIXEL_FORMAT_YCbYCr && last_subsampling == JPEG_SUBSAMPLE_420);
-    assert(deinit_busy_retries == 0 && !screen_asleep && cues == 1);
+    assert(deinit_busy_retries == 0 && !screen_asleep);
+    assert(cues == 4 && beeps == 3 && shutters == 1 && shutter_before_encode);
+    assert(strcmp(hint_log[0], "TAKING A PHOTO 3") == 0 && hint_countdown[0] == 3);
+    assert(strcmp(hint_log[1], "TAKING A PHOTO 2") == 0 && hint_countdown[1] == 2);
+    assert(strcmp(hint_log[2], "TAKING A PHOTO 1") == 0 && hint_countdown[2] == 1);
+    assert(strcmp(hint_log[3], "PHOTO TAKEN") == 0 && hint_countdown[3] == 0);
+    assert(beep_countdown[0] == 3 && beep_countdown[1] == 2 && beep_countdown[2] == 1);
+    assert(beep_times[1] - beep_times[0] >= 1000000);
+    assert(beep_times[2] - beep_times[1] >= 1000000);
+    assert(shutter_time - beep_times[2] >= 1000000);
     assert(aligned_allocs == 0);
     assert(strncmp(b64, "/9", 2) == 0 && strlen(b64) == (140000 + 2) / 3 * 4);
     free(b64);
@@ -408,34 +471,47 @@ int main(void)
     fmt_h = MAX_H;
     fmt_pix = V4L2_PIX_FMT_YUYV;
 
-    /* Over 150 KB even at quality 20. */
+    /* Over 150 KB even at quality 20: countdown & shutter ran, no "PHOTO TAKEN" cue. */
     jpeg_len_fixed = 200000;
     assert(!capture(&b64, &error) && strcmp(error, "frame over 150 KB even at low quality") == 0);
-    assert(last_quality == 20);
+    assert(last_quality == 20 && cues == 3 && beeps == 3 && shutters == 1);
     jpeg_len_fixed = 0;
 
-    /* REQBUFS OOM propagates ESP_ERR_NO_MEM and tears down cleanly. */
+    /* REQBUFS OOM propagates ESP_ERR_NO_MEM and tears down cleanly without cues/beeps. */
     reqbufs_errno = ENOMEM;
     assert(!capture(&b64, &error) && strcmp(error, "camera memory allocation failed") == 0);
+    assert(cues == 0 && beeps == 0 && shutters == 0);
     reqbufs_errno = 0;
 
-    /* STREAMON OOM (e.g. DVP internal DMA buffer alloc) propagates ESP_ERR_NO_MEM. */
+    /* STREAMON OOM (e.g. DVP internal DMA buffer alloc) propagates ESP_ERR_NO_MEM without cues/beeps. */
     streamon_errno = ENOMEM;
     assert(!capture(&b64, &error) && strcmp(error, "camera memory allocation failed") == 0);
+    assert(cues == 0 && beeps == 0 && shutters == 0);
     streamon_errno = EPERM;
     assert(!capture(&b64, &error) && strcmp(error, "camera capture failed") == 0);
+    assert(cues == 0 && beeps == 0 && shutters == 0);
     streamon_errno = 0;
 
-    /* Sensor sends no frames (DQBUF timeout). */
+    /* Sensor sends no frames (initial DQBUF timeout): no countdown, no beep, no shutter. */
     frames = false;
     assert(!capture(&b64, &error) && strcmp(error, "camera sent no frame") == 0);
+    assert(cues == 0 && beeps == 0 && shutters == 0);
     frames = true;
 
-    /* Stuck stream (VIDIOC_STREAMOFF fails twice): powers off sensor, keeps buffers, refuses further captures. */
+    /* Stream drops mid-countdown: resets countdown to 0, never plays shutter or "PHOTO TAKEN". */
+    dqbuf_fail_after = 3;
+    assert(!capture(&b64, &error) && strcmp(error, "camera sent no frame") == 0);
+    assert(cues == 1 && beeps == 1 && shutters == 0 && cores3_camera_countdown() == 0);
+    dqbuf_fail_after = 0;
+
+    /* Stuck stream (VIDIOC_STREAMOFF fails twice): no shutter, powers off sensor, keeps buffers, refuses further captures. */
     streamoff_fail = true;
+    reset_cues();
     assert(!cores3_camera_capture(&b64, &error) && strcmp(error, "camera stuck: restart the device") == 0);
-    assert(!power_on && video_live && streaming);
+    assert(!power_on && video_live && streaming && shutters == 0 && cues == 3 && cores3_camera_countdown() == 0);
+    reset_cues();
     assert(!cores3_camera_capture(&b64, &error) && strcmp(error, "camera stuck: restart the device") == 0);
+    assert(cues == 0 && beeps == 0 && shutters == 0);
 
     printf("ok\n");
     return 0;

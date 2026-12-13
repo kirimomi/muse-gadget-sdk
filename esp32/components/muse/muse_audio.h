@@ -107,5 +107,9 @@ float muse_audio_level(const int16_t *mono, size_t frames);
 
 /* Short UI chirp: rising for "go", falling for "done". */
 void muse_audio_chirp(int rising);
+/* Short countdown beep before taking a photo. */
+void muse_audio_camera_beep(void);
+/* Camera shutter click when a photo is captured. */
+void muse_audio_camera_shutter(void);
 /* Two-note "ping" for a reply that just arrived. */
 void muse_audio_notify(void);

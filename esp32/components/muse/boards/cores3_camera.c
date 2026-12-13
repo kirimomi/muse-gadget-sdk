@@ -26,6 +26,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,13 +47,17 @@
 #include "freertos/task.h"
 #include "linux/videodev2.h"
 #include "mbedtls/base64.h"
+#include "muse_audio.h"
 #include "muse_state.h"
 
-#define BUFFERS        2
-#define WAKE_MS        100      /* AXP2101 rails + AW9523B enable + GC0308 settle (matches bsp_camera.c) */
-#define SETTLE_US      1500000  /* auto exposure and white balance catch up */
-#define FRAME_WAIT_S   2        /* a stream that stops sending frames */
-#define GRAB_LIMIT_US  (SETTLE_US + 3000000)   /* one that sends only broken ones */
+#define BUFFERS            2
+#define WAKE_MS            100      /* AXP2101 rails + AW9523B enable + GC0308 settle (matches bsp_camera.c) */
+#define SETTLE_US          1500000  /* minimum auto exposure and white balance settle */
+#define COUNTDOWN_STEPS    3        /* 3, 2, 1 before shutter */
+#define COUNTDOWN_STEP_US  1000000  /* 1 s per countdown step */
+#define COUNTDOWN_TOTAL_US (COUNTDOWN_STEPS * COUNTDOWN_STEP_US)
+#define FRAME_WAIT_S       2        /* a stream that stops sending frames */
+#define GRAB_LIMIT_US      (COUNTDOWN_TOTAL_US + 3000000)   /* one that sends only broken ones */
 /* The JPEG has to fit in this: a 380 KB one, about 510 KB as base64, made
  * Muse time out. */
 #define JPEG_MAX_BYTES (150 * 1024)
@@ -72,6 +77,29 @@ static jpeg_subsampling_t s_subsampling;
 /* esp_video could not be torn down (a stream that would not stop, a deinit
  * that kept failing): its buffers stay and the camera stays off. */
 static bool s_stuck;
+static atomic_int s_countdown;
+
+int cores3_camera_countdown(void)
+{
+    return atomic_load(&s_countdown);
+}
+
+static const char *countdown_hint(int step)
+{
+    switch (step) {
+    case 3: return "TAKING A PHOTO 3";
+    case 2: return "TAKING A PHOTO 2";
+    case 1: return "TAKING A PHOTO 1";
+    default: return "TAKING A PHOTO";
+    }
+}
+
+static void announce_countdown(int step)
+{
+    atomic_store(&s_countdown, step);
+    muse_state_set_hint(countdown_hint(step));
+    muse_audio_camera_beep();
+}
 
 static bool map_pixel_format(uint32_t v4l2_fmt, jpeg_pixel_format_t *src_type,
                              jpeg_subsampling_t *subsampling, size_t *bpp)
@@ -210,23 +238,52 @@ fail:
     return ret;
 }
 
-/* The first whole frame after SETTLE_US so GC0308 AEC/AWB settle. */
+/* Verify the stream produces frames, count down 3-2-1 with screen hint and beep
+ * while draining frames so GC0308 AEC/AWB settle (>= SETTLE_US), then keep the
+ * first whole frame once the countdown ends. */
 static esp_err_t grab(struct v4l2_buffer *b)
 {
-    int64_t start = esp_timer_get_time(), until = start + SETTLE_US;
-    for (int frames = 0;; frames++) {
+    /* Confirm the sensor is streaming before announcing the countdown. This also
+     * gives the voice task one frame period (~62 ms) to reopen codecs if waking
+     * from battery sleep. */
+    if (ioctl(s_fd, VIDIOC_DQBUF, b) != 0) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (b->index >= BUFFERS || ioctl(s_fd, VIDIOC_QBUF, b) != 0) {
+        return ESP_FAIL;
+    }
+
+    int64_t start = esp_timer_get_time();
+    int64_t until = start + (COUNTDOWN_TOTAL_US > SETTLE_US ? COUNTDOWN_TOTAL_US : SETTLE_US);
+    int64_t next_tick = start;
+    int next_step = COUNTDOWN_STEPS;
+
+    for (int frames = 1;; frames++) {
+        int64_t now = esp_timer_get_time();
+        if (next_step > 0 && now >= next_tick) {
+            announce_countdown(next_step);
+            next_step--;
+            next_tick = now + COUNTDOWN_STEP_US;
+            if (next_step == 0 && next_tick > until) {
+                until = next_tick;
+            }
+        }
         if (ioctl(s_fd, VIDIOC_DQBUF, b) != 0 || esp_timer_get_time() - start > GRAB_LIMIT_US) {
+            atomic_store(&s_countdown, 0);
             return ESP_ERR_TIMEOUT;
         }
         if (b->index >= BUFFERS) {
+            atomic_store(&s_countdown, 0);
             return ESP_FAIL;
         }
         bool whole = !(b->flags & V4L2_BUF_FLAG_ERROR) && b->bytesused >= s_frame_bytes;
-        if (whole && esp_timer_get_time() >= until) {
+        if (whole && next_step == 0 && esp_timer_get_time() >= until) {
+            atomic_store(&s_countdown, 0);
             ESP_LOGI(TAG, "kept frame %d (%u bytes)", frames, (unsigned)b->bytesused);
             return ESP_OK;
         }
         if (ioctl(s_fd, VIDIOC_QBUF, b) != 0) {
+            atomic_store(&s_countdown, 0);
             return ESP_FAIL;
         }
     }
@@ -306,9 +363,6 @@ static esp_err_t capture(camera_frame_t *out)
         return ESP_ERR_INVALID_RESPONSE;
     }
     ESP_RETURN_ON_ERROR(open_camera(), TAG, "open");
-    /* Muse can ask for a photo at any time: wake the screen and say so. */
-    muse_state_set_asleep(false);
-    muse_state_set_hint("TAKING A PHOTO");
 
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     esp_err_t err = ESP_OK;
@@ -335,15 +389,23 @@ static esp_err_t capture(camera_frame_t *out)
     uint8_t *jpeg = NULL;
     size_t len = 0;
     if (streaming) {
+        /* Muse can ask for a photo at any time: wake the screen before the
+         * countdown so the subject can see it and audio wakes if resting. */
+        muse_state_set_asleep(false);
         struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP };
         err = grab(&b);
         if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0 && ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {
             s_stuck = true;
             err = ESP_ERR_INVALID_RESPONSE;
         }
-        /* DVP DMA is stopped; encode directly from the mmap'd buffer before teardown. */
+        /* Play the shutter click at capture time, then encode from the mmap'd
+         * buffer before teardown. */
         if (err == ESP_OK) {
+            muse_audio_camera_shutter();
             err = encode(s_buf[b.index], s_frame_bytes, &jpeg, &len);
+        }
+        if (err == ESP_OK) {
+            muse_state_set_hint("PHOTO TAKEN");
         }
     }
 
@@ -379,6 +441,7 @@ void cores3_camera_register(i2c_master_bus_handle_t bus)
 {
     s_bus = bus;
     s_stuck = false;
+    atomic_store(&s_countdown, 0);
     camera_register(&s_driver);
 }
 

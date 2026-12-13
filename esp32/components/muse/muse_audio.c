@@ -58,6 +58,9 @@ static int64_t s_short_logged_us;   /* each refused open logs, at most once in 1
 /* Opening, closing and the volume and gain setters, which other tasks call:
  * with a board-switched codec supply, none may reach a codec mid-switch. */
 static SemaphoreHandle_t s_lock;
+/* Serializes concurrent speaker writes across tasks (e.g. camera cues while
+ * the voice task is active); created lazily under s_lock. */
+static SemaphoreHandle_t s_spk_lock;
 static int16_t s_in_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
 static int16_t s_in_mono[MUSE_AUDIO_CHUNK];
 static int16_t s_out_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
@@ -634,16 +637,42 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
     return ESP_OK;
 }
 
+static bool spk_lock_take(void)
+{
+    if (!s_spk_lock && s_lock && lock_within(1000, __func__)) {
+        if (!s_spk_lock) {
+            s_spk_lock = xSemaphoreCreateMutex();
+        }
+        unlock();
+    }
+    return !s_spk_lock || xSemaphoreTake(s_spk_lock, pdMS_TO_TICKS(1000)) == pdTRUE;
+}
+
+static void spk_lock_give(void)
+{
+    if (s_spk_lock) {
+        xSemaphoreGive(s_spk_lock);
+    }
+}
+
 esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
 {
-    if (!s_chain || !frames) {
-        return muse_audio_write_chained(mono, frames);
+    if (!frames) {
+        return ESP_OK;
+    }
+    if (!spk_lock_take()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = ESP_OK;
+    if (!s_chain) {
+        err = muse_audio_write_chained(mono, frames);
+        spk_lock_give();
+        return err;
     }
     int64_t now = esp_timer_get_time();
     if (now - s_chain_us > CHAIN_IDLE_US) {
         muse_spk_chain_reset(s_chain);   /* (a tail it still held was the end of a sound long gone) */
     }
-    esp_err_t err = ESP_OK;
     while (frames && err == ESP_OK) {
         int16_t piece[MUSE_AUDIO_CHUNK];
         size_t n = frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames;
@@ -654,6 +683,7 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
         frames -= n;
     }
     s_chain_us = esp_timer_get_time();
+    spk_lock_give();
     return err;
 }
 
@@ -738,6 +768,95 @@ void muse_audio_chirp(int rising)
         buf[i] = (int16_t)(s * env * 7000.0f);
     }
     muse_audio_write(buf, N);
+    muse_audio_write_end();
+}
+
+void muse_audio_camera_beep(void)
+{
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    wg1200_buzzer_beep(60);
+    return;
+#endif
+    /* 90 ms 1 kHz pip with soft 2nd harmonic: clear on small cavity speakers. */
+    enum { MS = 90, N = MUSE_AUDIO_RATE * MS / 1000 };
+    const float freq = 1000.0f;
+    int16_t chunk[MUSE_AUDIO_CHUNK];
+    float phase = 0;
+    for (int off = 0; off < N; off += MUSE_AUDIO_CHUNK) {
+        int count = N - off < MUSE_AUDIO_CHUNK ? N - off : MUSE_AUDIO_CHUNK;
+        for (int i = 0; i < count; i++) {
+            float x = (float)(off + i) / N;
+            phase += 2.0f * (float)M_PI * freq / MUSE_AUDIO_RATE;
+            float attack = x < 0.05f ? x / 0.05f : 1.0f;
+            float tail = x > 0.85f ? (1.0f - x) / 0.15f : 1.0f;
+            float env = attack * tail * expf(-3.0f * x);
+            float s = sinf(phase) + 0.15f * sinf(2.0f * phase);
+            chunk[i] = (int16_t)(s * env * 9000.0f);
+        }
+        if (muse_audio_write(chunk, (size_t)count) != ESP_OK) {
+            return;
+        }
+    }
+    muse_audio_write_end();
+}
+
+void muse_audio_camera_shutter(void)
+{
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    wg1200_buzzer_beep(90);
+    return;
+#endif
+    /* Two-transient mechanical shutter ("ka-chik", 120 ms): opening click,
+     * 25 ms travel gap, crisper closing click. Uses deterministic xorshift32
+     * high-passed noise + damped resonance so it reads clearly at 16 kHz. */
+    enum {
+        MS = 120,
+        N = MUSE_AUDIO_RATE * MS / 1000,
+        CLICK1_END = MUSE_AUDIO_RATE * 30 / 1000,
+        CLICK2_START = MUSE_AUDIO_RATE * 55 / 1000,
+    };
+    int16_t chunk[MUSE_AUDIO_CHUNK];
+    uint32_t rng = 0x51a77e71u;
+    float prev_noise = 0;
+    float phase1 = 0, phase2a = 0, phase2b = 0;
+    for (int off = 0; off < N; off += MUSE_AUDIO_CHUNK) {
+        int count = N - off < MUSE_AUDIO_CHUNK ? N - off : MUSE_AUDIO_CHUNK;
+        for (int i = 0; i < count; i++) {
+            int idx = off + i;
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            float noise = ((float)(int32_t)rng / 2147483648.0f);
+            float hp = 0.5f * (noise - prev_noise);
+            prev_noise = noise;
+
+            float sample = 0;
+            if (idx < CLICK1_END) {
+                float t = (float)idx / MUSE_AUDIO_RATE;
+                float attack = idx < 16 ? (float)idx / 16.0f : 1.0f;
+                float env = attack * expf(-t / 0.006f);
+                phase1 += 2.0f * (float)M_PI * 1800.0f / MUSE_AUDIO_RATE;
+                sample = (0.60f * hp + 0.40f * sinf(phase1)) * env * 11000.0f;
+            } else if (idx >= CLICK2_START) {
+                int j = idx - CLICK2_START;
+                int len2 = N - CLICK2_START;
+                float t = (float)j / MUSE_AUDIO_RATE;
+                float attack = j < 8 ? (float)j / 8.0f : 1.0f;
+                float tail = j > len2 - 80 ? (float)(len2 - j) / 80.0f : 1.0f;
+                float env = attack * tail * expf(-t / 0.010f);
+                phase2a += 2.0f * (float)M_PI * 2800.0f / MUSE_AUDIO_RATE;
+                phase2b += 2.0f * (float)M_PI * 1400.0f / MUSE_AUDIO_RATE;
+                float ring = 0.65f * sinf(phase2a) + 0.35f * sinf(phase2b);
+                sample = (0.55f * hp + 0.45f * ring) * env * 14000.0f;
+            }
+            if (sample > 32767.0f) sample = 32767.0f;
+            if (sample < -32768.0f) sample = -32768.0f;
+            chunk[i] = (int16_t)sample;
+        }
+        if (muse_audio_write(chunk, (size_t)count) != ESP_OK) {
+            return;
+        }
+    }
     muse_audio_write_end();
 }
 
