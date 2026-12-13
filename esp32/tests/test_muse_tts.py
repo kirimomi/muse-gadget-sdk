@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Host unit tests for Gemini & Cartesia TTS core parser/builder, settings, BLE gate, and redaction."""
+"""Host unit tests for Gemini, Cartesia & ElevenLabs TTS core parser/builder, settings, BLE gate, and redaction."""
 
 from __future__ import annotations
 
@@ -179,6 +179,58 @@ int main(int argc, char **argv)
         size_t clen = muse_tts_cartesia_build_cancel("ctx-1", creq, sizeof(creq));
         assert(clen > 0 && strcmp(creq, "{\"context_id\":\"ctx-1\",\"cancel\":true}") == 0);
         assert(muse_tts_cartesia_build_cancel("../bad", creq, sizeof(creq)) == 0);
+
+        /* ElevenLabs voice presets & resolver */
+        assert(muse_tts_elevenlabs_voice_count() >= 5);
+        const muse_tts_elevenlabs_voice_t *ev0 = muse_tts_elevenlabs_voice_at(0);
+        assert(ev0 && strcmp(ev0->name, "Morioki") == 0);
+        assert(strcmp(ev0->id, "8EkOjt4xTPGMclNlh1pk") == 0);
+        assert(muse_tts_elevenlabs_voice_at(99) == NULL);
+        assert(strcmp(muse_tts_elevenlabs_resolve_voice(""), ev0->id) == 0);
+        assert(strcmp(muse_tts_elevenlabs_resolve_voice(NULL), ev0->id) == 0);
+        assert(strcmp(muse_tts_elevenlabs_resolve_voice("morioki"), ev0->id) == 0);
+        assert(strcmp(muse_tts_elevenlabs_resolve_voice("OTANI"), "3JDquces8E8bkmvbh6Bc") == 0);
+        assert(strcmp(muse_tts_elevenlabs_resolve_voice("sarah"), "EXAVITQu4vr4xnSDxMaL") == 0);
+        assert(strcmp(muse_tts_elevenlabs_resolve_voice("customVoiceId1234567"), "customVoiceId1234567") == 0);
+        assert(strcmp(muse_tts_elevenlabs_voice_display(""), "Morioki") == 0);
+        assert(strcmp(muse_tts_elevenlabs_voice_display(ev0->id), "Morioki") == 0);
+        assert(strcmp(muse_tts_elevenlabs_voice_display("george"), "George") == 0);
+        assert(strcmp(muse_tts_elevenlabs_voice_display("customVoiceId1234567"), "customVoiceId1234567") == 0);
+
+        /* ElevenLabs WS upgrade request builder */
+        char eupg[768];
+        const char *dummy_ekey = "sk" "_el_" "000000000000000000000000";
+        size_t eulen = muse_tts_elevenlabs_build_ws_upgrade(dummy_ekey, b64_key, "Morioki",
+                                                            "eleven_flash_v2_5", "ja", eupg, sizeof(eupg));
+        assert(eulen > 0);
+        assert(strstr(eupg,
+            "GET /v1/text-to-speech/8EkOjt4xTPGMclNlh1pk/stream-input"
+            "?model_id=eleven_flash_v2_5&output_format=pcm_16000&auto_mode=true&language_code=ja HTTP/1.1\r\n") == eupg);
+        assert(strstr(eupg, "Host: api.elevenlabs.io\r\n") != NULL);
+        assert(strstr(eupg, "xi-api-key: sk" "_el_" "000000000000000000000000\r\n") != NULL);
+        /* API key must never appear in the request line URL */
+        const char *eeol = strstr(eupg, "\r\n");
+        assert(eeol && strstr(eupg, dummy_ekey) > eeol);
+        /* Omitting language omits language_code, empty model/voice use defaults */
+        size_t eulen2 = muse_tts_elevenlabs_build_ws_upgrade(dummy_ekey, b64_key, "", "", "", eupg, sizeof(eupg));
+        assert(eulen2 > 0);
+        assert(strstr(eupg, "model_id=eleven_flash_v2_5&output_format=pcm_16000&auto_mode=true HTTP/1.1\r\n") != NULL);
+        assert(strstr(eupg, "language_code=") == NULL);
+        /* Edge rejections */
+        assert(muse_tts_elevenlabs_build_ws_upgrade("", b64_key, "Morioki", "eleven_flash_v2_5", "ja", eupg, sizeof(eupg)) == 0);
+        assert(muse_tts_elevenlabs_build_ws_upgrade("bad\r\nkey", b64_key, "Morioki", "eleven_flash_v2_5", "ja", eupg, sizeof(eupg)) == 0);
+        assert(muse_tts_elevenlabs_build_ws_upgrade(dummy_ekey, b64_key, "../bad", "eleven_flash_v2_5", "ja", eupg, sizeof(eupg)) == 0);
+        assert(muse_tts_elevenlabs_build_ws_upgrade(dummy_ekey, b64_key, "Morioki", "../bad", "ja", eupg, sizeof(eupg)) == 0);
+        assert(muse_tts_elevenlabs_build_ws_upgrade(dummy_ekey, b64_key, "Morioki", "eleven_flash_v2_5", "ja", eupg, 64) == 0);
+
+        /* ElevenLabs BOS / chunk / EOS builders edge checks */
+        char ereq[256];
+        assert(muse_tts_elevenlabs_build_bos(ereq, sizeof(ereq)) == 12 && strcmp(ereq, "{\"text\":\" \"}") == 0);
+        assert(muse_tts_elevenlabs_build_bos(ereq, 8) == 0);
+        assert(muse_tts_elevenlabs_build_eos(ereq, sizeof(ereq)) == 11 && strcmp(ereq, "{\"text\":\"\"}") == 0);
+        assert(muse_tts_elevenlabs_build_eos(ereq, 8) == 0);
+        assert(muse_tts_elevenlabs_build_chunk_n("", 0, true, false, ereq, sizeof(ereq)) == 0);
+        assert(muse_tts_elevenlabs_build_chunk_n("hi", 2, true, false, ereq, 16) == 0);
         return 0;
     }
 
@@ -276,6 +328,66 @@ int main(int argc, char **argv)
         printf("ok=%d rate=%d type=%d done=%d status=%d ctx=%s err=%s\n",
                ok ? 1 : 0, p.sample_rate, (int)p.msg_type, p.msg_done ? 1 : 0,
                p.status_code, p.context_id, p.err_msg);
+        for (size_t i = 0; i < sink.len && i < sink.cap; i++) {
+            printf("%d%c", sink.samples[i], (i + 1 == sink.len) ? '\n' : ',');
+        }
+        free(sink.samples);
+        free(in);
+        return 0;
+    }
+
+    if (argc == 5 && strcmp(argv[1], "elevenlabs_chunk") == 0) {
+        char out[4096];
+        bool flush = strcmp(argv[3], "1") == 0;
+        bool trailing_space = strcmp(argv[4], "1") == 0;
+        size_t n = muse_tts_elevenlabs_build_chunk_n(argv[2], strlen(argv[2]),
+                                                     flush, trailing_space, out, sizeof(out));
+        assert(n > 0);
+        fwrite(out, 1, n, stdout);
+        return 0;
+    }
+
+    if (argc >= 3 && strcmp(argv[1], "elevenlabs_parse") == 0) {
+        size_t step = (size_t)strtoul(argv[2], NULL, 10);
+        size_t abort_after = argc >= 4 ? (size_t)strtoul(argv[3], NULL, 10) : 0;
+        size_t in_len = 0;
+        uint8_t *in = read_stdin_all(&in_len);
+
+        sink_t sink = {
+            .samples = (int16_t *)malloc(16384 * sizeof(int16_t)),
+            .len = 0,
+            .cap = 16384,
+            .last_rate = 0,
+            .abort_after = abort_after,
+        };
+        assert(sink.samples);
+
+        muse_tts_elevenlabs_parser_t p;
+        muse_tts_elevenlabs_parser_init(&p, on_pcm, &sink);
+        bool ok = true;
+        size_t pos = 0;
+        while (pos < in_len && ok) {
+            size_t end = pos;
+            while (end < in_len && in[end] != '\n') end++;
+            if (end > pos) {
+                muse_tts_elevenlabs_parser_begin_msg(&p);
+                for (size_t off = pos; off < end; ) {
+                    size_t chunk = step && off + step < end ? step : end - off;
+                    if (!muse_tts_elevenlabs_parser_feed(&p, in + off, chunk)) {
+                        ok = false;
+                        break;
+                    }
+                    off += chunk;
+                }
+                if (ok) {
+                    ok = muse_tts_elevenlabs_parser_end_msg(&p);
+                }
+            }
+            pos = end < in_len ? end + 1 : in_len;
+        }
+        printf("ok=%d rate=%d final=%d is_err=%d code=%d err=%s\n",
+               ok ? 1 : 0, p.sample_rate, p.is_final ? 1 : 0, p.is_error ? 1 : 0,
+               p.err_code, p.err_msg);
         for (size_t i = 0; i < sink.len && i < sink.cap; i++) {
             printf("%d%c", sink.samples[i], (i + 1 == sink.len) ? '\n' : ',');
         }
@@ -540,6 +652,64 @@ int main(void)
     assert(muse_settings_set_cartesia_voice("") == ESP_OK);
     muse_settings_cartesia_voice(cvoice);
     assert(strcmp(cvoice, "Aiko") == 0);
+
+    /* ---- ElevenLabs TTS & 3-provider selection ---- */
+    char ekey[MUSE_ELEVENLABS_KEY_MAX + 1], evoice[MUSE_ELEVENLABS_VOICE_MAX + 1], emodel[MUSE_TTS_MODEL_MAX + 1];
+    assert(strcmp(muse_settings_tts_provider_name(MUSE_TTS_PROVIDER_GEMINI), "gemini") == 0);
+    assert(strcmp(muse_settings_tts_provider_name(MUSE_TTS_PROVIDER_CARTESIA), "cartesia") == 0);
+    assert(strcmp(muse_settings_tts_provider_name(MUSE_TTS_PROVIDER_ELEVENLABS), "elevenlabs") == 0);
+    assert(muse_settings_elevenlabs_key_len() == 0);
+    muse_settings_elevenlabs_voice(evoice);
+    muse_settings_elevenlabs_model(emodel);
+    assert(strcmp(evoice, "Morioki") == 0);
+    assert(strcmp(emodel, "eleven_flash_v2_5") == 0);
+
+    /* Switching to ElevenLabs reflects ElevenLabs key in tts_configured() */
+    assert(muse_settings_set_tts_provider(MUSE_TTS_PROVIDER_ELEVENLABS) == ESP_OK);
+    assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_ELEVENLABS);
+    assert(!muse_settings_tts_configured());
+
+    /* Reject invalid ElevenLabs inputs */
+    assert(muse_settings_set_elevenlabs_key("bad key") == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_elevenlabs_voice("../evil") == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_elevenlabs_model("bad/model") == ESP_ERR_INVALID_ARG);
+
+    /* Save ElevenLabs key, voice (custom ID), and model, verify NVS reload */
+    const char *dummy_ekey = "sk" "_el_" "000000000000000000000000";
+    assert(muse_settings_set_elevenlabs_key(dummy_ekey) == ESP_OK);
+    assert(muse_settings_tts_configured());
+    assert(muse_settings_set_elevenlabs_voice("3JDquces8E8bkmvbh6Bc") == ESP_OK);
+    assert(muse_settings_set_elevenlabs_model("eleven_multilingual_v2") == ESP_OK);
+
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_ELEVENLABS);
+    assert(muse_settings_tts_configured());
+    muse_settings_elevenlabs_key(ekey);
+    muse_settings_elevenlabs_voice(evoice);
+    muse_settings_elevenlabs_model(emodel);
+    assert(strcmp(ekey, dummy_ekey) == 0);
+    assert(strcmp(evoice, "3JDquces8E8bkmvbh6Bc") == 0);
+    assert(strcmp(emodel, "eleven_multilingual_v2") == 0);
+
+    /* Owner wipe clears ElevenLabs key & resets provider/voice/model */
+    muse_settings_forget_owner();
+    assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_GEMINI);
+    assert(muse_settings_elevenlabs_key_len() == 0);
+    assert(!muse_settings_tts_configured());
+    muse_settings_elevenlabs_voice(evoice);
+    muse_settings_elevenlabs_model(emodel);
+    assert(strcmp(evoice, "Morioki") == 0);
+    assert(strcmp(emodel, "eleven_flash_v2_5") == 0);
+
+    /* Clear via empty string */
+    assert(muse_settings_set_elevenlabs_key(dummy_ekey) == ESP_OK);
+    assert(muse_settings_set_elevenlabs_key("") == ESP_OK);
+    assert(muse_settings_elevenlabs_key_len() == 0);
+    assert(muse_settings_set_elevenlabs_voice("Otani") == ESP_OK);
+    assert(muse_settings_set_elevenlabs_voice("") == ESP_OK);
+    muse_settings_elevenlabs_voice(evoice);
+    assert(strcmp(evoice, "Morioki") == 0);
     return 0;
 }
 """
@@ -751,6 +921,7 @@ typedef struct mock_tls {
     bool connected;
     bool upgraded;
     bool closed;
+    bool is_elevenlabs;
     uint8_t tx_buf[16384];
     size_t tx_len;
     size_t tx_parsed;
@@ -767,7 +938,8 @@ static int s_ws_upgrade_status = 101;
 static int s_ws_req_count;
 static int s_ws_pong_count;
 static int s_ws_cancel_count;
-static char s_ws_last_upgrade[512];
+static char s_ws_last_host[64];
+static char s_ws_last_upgrade[768];
 static char s_ws_req_bodies[8][2048];
 static char s_ws_chunk_b64[8][256];
 static int s_ws_script_n;
@@ -775,6 +947,7 @@ static bool s_ws_stale_close_once;
 static bool s_ws_send_ping_first;
 static bool s_ws_fragment_chunk;
 static bool s_ws_error_mode;
+static uint16_t s_ws_close_code;
 static bool s_ws_block_on_req;
 static bool s_ws_blocked_entered;
 
@@ -887,6 +1060,60 @@ static void ws_mock_process_tx(esp_tls_t *t) {
         if (idx < 8) {
             snprintf(s_ws_req_bodies[idx], sizeof(s_ws_req_bodies[idx]), "%s", payload);
         }
+
+        if (t->is_elevenlabs) {
+            /* Respond once EOS {"text":""} arrives. */
+            if (strcmp(payload, "{\"text\":\"\"}") != 0) {
+                continue;
+            }
+            if (s_ws_block_on_req) {
+                s_ws_blocked_entered = true;
+                pthread_cond_broadcast(&s_ws_cv);
+                continue;
+            }
+            if (s_ws_error_mode) {
+                const char *err_msg =
+                    "{\"detail\":{\"status\":\"payment_required\","
+                    "\"message\":\"Free users cannot use library voices via the API\"}}";
+                ws_mock_push_frame(t, true, 0x1u, (const uint8_t *)err_msg, strlen(err_msg));
+                continue;
+            }
+            if (s_ws_close_code) {
+                uint8_t cpay[32];
+                cpay[0] = (uint8_t)(s_ws_close_code >> 8);
+                cpay[1] = (uint8_t)(s_ws_close_code & 0xffu);
+                memcpy(cpay + 2, "model_not_found", 15);
+                ws_mock_push_frame(t, true, 0x8u, cpay, 17);
+                t->closed = true;
+                continue;
+            }
+            for (int ci = 0; ci < s_ws_script_n; ci++) {
+                char msg[512];
+                int mn = snprintf(msg, sizeof(msg),
+                                  "{\"audio\":\"%s\",\"isFinal\":false,"
+                                  "\"normalizedAlignment\":{\"chars\":[\"a\"]}}",
+                                  s_ws_chunk_b64[ci]);
+                if (ci == 0 && s_ws_fragment_chunk) {
+                    size_t half = (size_t)mn / 2;
+                    ws_mock_push_frame(t, false, 0x1u, (const uint8_t *)msg, half);
+                    if (s_ws_send_ping_first) {
+                        s_ws_send_ping_first = false;
+                        ws_mock_push_frame(t, true, 0x9u, (const uint8_t *)"ping", 4);
+                    }
+                    ws_mock_push_frame(t, true, 0x0u, (const uint8_t *)(msg + half), (size_t)mn - half);
+                } else {
+                    if (ci == 0 && s_ws_send_ping_first) {
+                        s_ws_send_ping_first = false;
+                        ws_mock_push_frame(t, true, 0x9u, (const uint8_t *)"ping", 4);
+                    }
+                    ws_mock_push_frame(t, true, 0x1u, (const uint8_t *)msg, (size_t)mn);
+                }
+            }
+            const char *fin_msg = "{\"audio\":null,\"isFinal\":true}";
+            ws_mock_push_frame(t, true, 0x1u, (const uint8_t *)fin_msg, strlen(fin_msg));
+            continue;
+        }
+
         char ctx[64];
         ws_mock_extract_ctx(payload, ctx);
 
@@ -944,11 +1171,17 @@ static esp_err_t esp_tls_get_conn_sockfd(esp_tls_t *tls, int *fd) { (void)tls; *
 static int network_proxy_tls_connect(const char *host, int hostlen, int port,
                                      const esp_tls_cfg_t *cfg, esp_tls_t *tls) {
     (void)cfg;
-    assert(hostlen == (int)strlen("api.cartesia.ai") && memcmp(host, "api.cartesia.ai", (size_t)hostlen) == 0);
+    bool is_car = hostlen == (int)strlen("api.cartesia.ai") && memcmp(host, "api.cartesia.ai", (size_t)hostlen) == 0;
+    bool is_el = hostlen == (int)strlen("api.elevenlabs.io") && memcmp(host, "api.elevenlabs.io", (size_t)hostlen) == 0;
+    assert(is_car || is_el);
     assert(port == 443);
     pthread_mutex_lock(&s_ws_mu);
     s_ws_connect_calls++;
+    size_t copy = (size_t)hostlen < sizeof(s_ws_last_host) - 1 ? (size_t)hostlen : sizeof(s_ws_last_host) - 1;
+    memcpy(s_ws_last_host, host, copy);
+    s_ws_last_host[copy] = '\0';
     tls->connected = true;
+    tls->is_elevenlabs = is_el;
     pthread_mutex_unlock(&s_ws_mu);
     return 1;
 }
@@ -1001,6 +1234,9 @@ static atomic_uint_fast32_t s_stub_ckey_gen = 1;
 static char s_stub_ckey[MUSE_CARTESIA_KEY_MAX + 1];
 static char s_stub_cvoice[MUSE_CARTESIA_VOICE_MAX + 1] = "Aiko";
 static char s_stub_cmodel[MUSE_TTS_MODEL_MAX + 1] = "sonic-3.6";
+static char s_stub_ekey[MUSE_ELEVENLABS_KEY_MAX + 1];
+static char s_stub_evoice[MUSE_ELEVENLABS_VOICE_MAX + 1] = "Morioki";
+static char s_stub_emodel[MUSE_TTS_MODEL_MAX + 1] = "eleven_flash_v2_5";
 
 muse_tts_provider_t muse_settings_tts_provider(void) { return (muse_tts_provider_t)atomic_load(&s_stub_provider); }
 void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1]) { strcpy(out, "dummy-" "gemini-" "key"); }
@@ -1020,6 +1256,19 @@ size_t muse_settings_cartesia_key_len(void) {
 uint32_t muse_settings_cartesia_key_gen(void) { return (uint32_t)atomic_load(&s_stub_ckey_gen); }
 void muse_settings_cartesia_voice(char out[MUSE_CARTESIA_VOICE_MAX + 1]) { strcpy(out, s_stub_cvoice); }
 void muse_settings_cartesia_model(char out[MUSE_TTS_MODEL_MAX + 1]) { strcpy(out, s_stub_cmodel); }
+void muse_settings_elevenlabs_key(char out[MUSE_ELEVENLABS_KEY_MAX + 1]) {
+    pthread_mutex_lock(&s_ws_mu);
+    strcpy(out, s_stub_ekey);
+    pthread_mutex_unlock(&s_ws_mu);
+}
+size_t muse_settings_elevenlabs_key_len(void) {
+    pthread_mutex_lock(&s_ws_mu);
+    size_t n = strlen(s_stub_ekey);
+    pthread_mutex_unlock(&s_ws_mu);
+    return n;
+}
+void muse_settings_elevenlabs_voice(char out[MUSE_ELEVENLABS_VOICE_MAX + 1]) { strcpy(out, s_stub_evoice); }
+void muse_settings_elevenlabs_model(char out[MUSE_TTS_MODEL_MAX + 1]) { strcpy(out, s_stub_emodel); }
 
 /* ---- Programmable mock esp_http_client ---- */
 typedef enum { HTTP_METHOD_GET = 0, HTTP_METHOD_POST = 1 } esp_http_client_method_t;
@@ -1247,6 +1496,7 @@ static void reset_ws_mock(void) {
     s_ws_send_ping_first = false;
     s_ws_fragment_chunk = false;
     s_ws_error_mode = false;
+    s_ws_close_code = 0;
     s_ws_block_on_req = false;
     s_ws_blocked_entered = false;
     pthread_mutex_unlock(&s_ws_mu);
@@ -1511,6 +1761,121 @@ int main(int argc, char **argv) {
     assert(got13 == chunk_samples);
     assert(s_ws_destroy_calls == destroys_before_switch + 1);
 
+    /* ---- Test 14: ElevenLabs WS multi-chunk streaming, fragmented frame + Ping/Pong ---- */
+    atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_ELEVENLABS);
+    pthread_mutex_lock(&s_ws_mu);
+    snprintf(s_stub_ekey, sizeof(s_stub_ekey), "%s%s%s", "sk", "_el_", "000000000000000000000000");
+    snprintf(s_ws_chunk_b64[0], sizeof(s_ws_chunk_b64[0]), "%s", b64_0);
+    snprintf(s_ws_chunk_b64[1], sizeof(s_ws_chunk_b64[1]), "%s", b64_1);
+    snprintf(s_ws_chunk_b64[2], sizeof(s_ws_chunk_b64[2]), "%s", b64_2);
+    s_ws_script_n = 3;
+    s_ws_connect_calls = 0;
+    s_ws_destroy_calls = 0;
+    pthread_mutex_unlock(&s_ws_mu);
+    reset_ws_mock();
+    s_ws_fragment_chunk = true;
+    s_ws_send_ping_first = true;
+
+    assert(muse_tts_start(reply, reply_len));
+    size_t got14 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_OK);
+    assert(got14 == chunk_samples * 3);
+    assert(muse_tts_spoken_bytes() == reply_len);
+    assert(s_ws_connect_calls == 1);
+    assert(s_ws_destroy_calls == 1);   /* closed cleanly after stream completes */
+    assert(strcmp(s_ws_last_host, "api.elevenlabs.io") == 0);
+    assert(s_ws_pong_count == 1);      /* server Ping answered with Pong */
+    assert(strstr(s_ws_last_upgrade,
+        "GET /v1/text-to-speech/8EkOjt4xTPGMclNlh1pk/stream-input"
+        "?model_id=eleven_flash_v2_5&output_format=pcm_16000&auto_mode=true&language_code=ja HTTP/1.1\r\n") != NULL);
+    assert(strstr(s_ws_last_upgrade, "xi-api-key: sk" "_el_" "000000000000000000000000\r\n") != NULL);
+    /* Frames sent: BOS + 3 sentence chunks + EOS = 5 */
+    assert(s_ws_req_count == 5);
+    assert(strcmp(s_ws_req_bodies[0], "{\"text\":\" \"}") == 0);
+    assert(strstr(s_ws_req_bodies[1], "\"flush\":true") != NULL);
+    assert(strstr(s_ws_req_bodies[1], "はい、わかりました。") != NULL);
+    assert(strstr(s_ws_req_bodies[2], "\"try_trigger_generation\":true") != NULL);
+    assert(strstr(s_ws_req_bodies[3], "\"try_trigger_generation\":true") != NULL);
+    assert(strcmp(s_ws_req_bodies[4], "{\"text\":\"\"}") == 0);
+
+    /* ---- Test 15: ElevenLabs HTTP 401 upgrade rejection -> DONE_ERROR, 0 samples ---- */
+    reset_ws_mock();
+    s_ws_upgrade_status = 401;
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got15 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(got15 == 0);
+    assert(muse_tts_spoken_bytes() == 0);
+
+    /* ---- Test 16: ElevenLabs in-band JSON error (e.g. 402 library voice on Free) ---- */
+    reset_ws_mock();
+    s_ws_error_mode = true;
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got16 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(got16 == 0);
+    assert(muse_tts_spoken_bytes() == 0);
+
+    /* ---- Test 17: ElevenLabs abnormal WS close (1008 model_not_found) -> DONE_ERROR ---- */
+    reset_ws_mock();
+    s_ws_close_code = 1008;
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got17 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(got17 == 0);
+    assert(muse_tts_spoken_bytes() == 0);
+
+    /* ---- Test 18: Empty ElevenLabs API key -> DONE_ERROR without connecting ---- */
+    reset_ws_mock();
+    pthread_mutex_lock(&s_ws_mu);
+    s_stub_ekey[0] = '\0';
+    pthread_mutex_unlock(&s_ws_mu);
+    int el_connects_before = s_ws_connect_calls;
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got18 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(got18 == 0);
+    assert(s_ws_connect_calls == el_connects_before);
+
+    /* ---- Test 19: ElevenLabs barge-in cancel closes WS cleanly & recovers ---- */
+    reset_ws_mock();
+    pthread_mutex_lock(&s_ws_mu);
+    snprintf(s_stub_ekey, sizeof(s_stub_ekey), "%s%s%s", "sk", "_el_", "000000000000000000000000");
+    s_ws_script_n = 1;
+    s_ws_block_on_req = true;
+    pthread_mutex_unlock(&s_ws_mu);
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    pthread_mutex_lock(&s_ws_mu);
+    while (!s_ws_blocked_entered) {
+        pthread_cond_wait(&s_ws_cv, &s_ws_mu);
+    }
+    pthread_mutex_unlock(&s_ws_mu);
+    muse_tts_cancel();
+    assert(muse_tts_status() == MUSE_TTS_IDLE);
+    vTaskDelay(30);
+
+    reset_ws_mock();
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got19 = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_OK);
+    assert(got19 == chunk_samples);
+
+    /* ---- Test 20: Switching Cartesia -> ElevenLabs closes persistent Cartesia WS ---- */
+    atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_CARTESIA);
+    reset_ws_mock();
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got20a = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_OK && got20a == chunk_samples);
+    int destroys_before_el = s_ws_destroy_calls;
+
+    atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_ELEVENLABS);
+    reset_ws_mock();
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got20b = drain_until_done_rate(buf, 1024, &st, 16000);
+    assert(st == MUSE_TTS_DONE_OK && got20b == chunk_samples);
+    /* +1 for closing persistent Cartesia WS, +1 for closing ElevenLabs WS after done */
+    assert(s_ws_destroy_calls == destroys_before_el + 2);
+
     return 0;
 }
 """
@@ -1561,7 +1926,7 @@ class MuseTtsCoreTest(unittest.TestCase):
             check=True,
         )
 
-        # Build BLE gate helper for tts.key / tts.cartesia.key gating check
+        # Build BLE gate helper for tts.key / tts.cartesia.key / tts.elevenlabs.key gating check
         cls.gate_exe = d / "gate_harness"
         (d / "gate_harness.c").write_text(r"""
 #include <assert.h>
@@ -1569,17 +1934,23 @@ class MuseTtsCoreTest(unittest.TestCase):
 int main(void) {
     assert(muse_ble_gate_is_provisioning("tts.key"));
     assert(muse_ble_gate_is_provisioning("tts.cartesia.key"));
+    assert(muse_ble_gate_is_provisioning("tts.elevenlabs.key"));
     assert(!muse_ble_gate_is_provisioning("tts.provider"));
     assert(!muse_ble_gate_is_provisioning("tts.voice"));
     assert(!muse_ble_gate_is_provisioning("tts.model"));
     assert(!muse_ble_gate_is_provisioning("tts.cartesia.voice"));
     assert(!muse_ble_gate_is_provisioning("tts.cartesia.model"));
+    assert(!muse_ble_gate_is_provisioning("tts.elevenlabs.voice"));
+    assert(!muse_ble_gate_is_provisioning("tts.elevenlabs.model"));
     assert(!muse_ble_gate_allows("tts.key", true, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.key", false, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.key", true, false, 5000000, 10000000));
     assert(!muse_ble_gate_allows("tts.cartesia.key", true, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.cartesia.key", false, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.cartesia.key", true, false, 5000000, 10000000));
+    assert(!muse_ble_gate_allows("tts.elevenlabs.key", true, false, 5000000, 0));
+    assert(muse_ble_gate_allows("tts.elevenlabs.key", false, false, 5000000, 0));
+    assert(muse_ble_gate_allows("tts.elevenlabs.key", true, false, 5000000, 10000000));
     return 0;
 }
 """)
@@ -1756,6 +2127,11 @@ int main(void) {
         self.assertNotIn(fake_cartesia[:8], out_c)
         self.assertIn("<redacted:", out_c)
 
+        fake_eleven = "sk" + "_el_" + "7" * 24
+        out_e = redact.redact_text(f">tts.elevenlabs.key={fake_eleven}\n")
+        self.assertNotIn(fake_eleven[:8], out_e)
+        self.assertIn("<redacted:", out_e)
+
     def run_cartesia_parse(self, messages: list[dict | str], step: int = 0, abort_after: int = 0):
         raw = "\n".join(m if isinstance(m, str) else json.dumps(m) for m in messages).encode("utf-8") + b"\n"
         args = [str(self.core_exe), "cartesia_parse", str(step)]
@@ -1847,6 +2223,99 @@ int main(void) {
         )
         self.assertEqual(hdr2["ok"], "0")
         self.assertEqual(got2, samples[:200])
+
+    def run_elevenlabs_parse(self, messages: list[dict | str], step: int = 0, abort_after: int = 0):
+        raw = "\n".join(m if isinstance(m, str) else json.dumps(m) for m in messages).encode("utf-8") + b"\n"
+        args = [str(self.core_exe), "elevenlabs_parse", str(step)]
+        if abort_after:
+            args.append(str(abort_after))
+        proc = subprocess.run(args, input=raw, capture_output=True, check=True)
+        lines = proc.stdout.decode().splitlines()
+        hdr = {}
+        for item in lines[0].split(" ", 5):
+            k, v = item.split("=", 1)
+            hdr[k] = v
+        samples = [int(x) for x in lines[1].split(",") if x] if len(lines) > 1 and lines[1] else []
+        return hdr, samples
+
+    def test_elevenlabs_chunk_json_japanese_and_escaping(self) -> None:
+        text = 'こんにちは、"ElevenLabs"！\n改行と\\バックスラッシュ\tタブ'
+        proc = subprocess.run(
+            [str(self.core_exe), "elevenlabs_chunk", text, "1", "0"],
+            capture_output=True,
+            check=True,
+        )
+        body = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(body["text"], text)
+        self.assertIs(body["flush"], True)
+        self.assertNotIn("try_trigger_generation", body)
+
+        proc2 = subprocess.run(
+            [str(self.core_exe), "elevenlabs_chunk", "Hello world.", "0", "1"],
+            capture_output=True,
+            check=True,
+        )
+        body2 = json.loads(proc2.stdout.decode("utf-8"))
+        self.assertEqual(body2["text"], "Hello world. ")
+        self.assertIs(body2["try_trigger_generation"], True)
+        self.assertNotIn("flush", body2)
+
+    def test_elevenlabs_parser_streaming_pcm_odd_split_and_final(self) -> None:
+        samples = [((i * 251) % 65536) - 32768 for i in range(500)]
+        raw = struct.pack(f"<{len(samples)}h", *samples)
+        split = 277  # odd byte split across two WebSocket audio messages
+        c1 = base64.b64encode(raw[:split]).decode("ascii").replace("/", r"\/")
+        c2 = base64.b64encode(raw[split:]).decode("ascii")
+        msgs = [
+            '{"audio":"' + c1 + '","isFinal":false,"normalizedAlignment":{"chars":["a"],"charStartTimesMs":[0]}}',
+            {"audio": c2, "isFinal": False, "alignment": {"chars": ["b"]}},
+            {"audio": None, "isFinal": True},
+        ]
+        for step in (0, 17, 1):
+            hdr, got = self.run_elevenlabs_parse(msgs, step=step)
+            self.assertEqual(hdr["ok"], "1", f"step={step}")
+            self.assertEqual(hdr["rate"], "16000")
+            self.assertEqual(hdr["final"], "1")
+            self.assertEqual(hdr["is_err"], "0")
+            self.assertEqual(got, samples)
+
+        # Also accept snake_case is_final
+        hdr_snake, got_snake = self.run_elevenlabs_parse(
+            [{"audio": c2, "is_final": True}], step=7
+        )
+        self.assertEqual(hdr_snake["ok"], "1")
+        self.assertEqual(hdr_snake["final"], "1")
+        self.assertGreater(len(got_snake), 0)
+
+    def test_elevenlabs_parser_errors_and_abort(self) -> None:
+        # Top-level error/code/message
+        hdr, got = self.run_elevenlabs_parse(
+            [{"error": "invalid_api_key", "code": 401, "message": "Invalid API key"}], step=1
+        )
+        self.assertEqual(hdr["ok"], "1")
+        self.assertEqual(hdr["is_err"], "1")
+        self.assertEqual(hdr["code"], "401")
+        self.assertEqual(hdr["err"], "Invalid API key")
+        self.assertEqual(got, [])
+
+        # Nested detail object (e.g. 402 library voice on Free tier)
+        hdr2, got2 = self.run_elevenlabs_parse(
+            [{"detail": {"status": "payment_required", "message": "Free users cannot use library voices"}}],
+            step=1,
+        )
+        self.assertEqual(hdr2["ok"], "1")
+        self.assertEqual(hdr2["is_err"], "1")
+        self.assertEqual(hdr2["err"], "Free users cannot use library voices")
+        self.assertEqual(got2, [])
+
+        # Abort callback stops early
+        samples = list(range(600))
+        b64 = base64.b64encode(struct.pack(f"<{len(samples)}h", *samples)).decode("ascii")
+        hdr3, got3 = self.run_elevenlabs_parse(
+            [{"audio": b64, "isFinal": False}], step=23, abort_after=200
+        )
+        self.assertEqual(hdr3["ok"], "0")
+        self.assertEqual(got3, samples[:200])
 
     def test_ble_gate_protects_tts_key(self) -> None:
         subprocess.run([str(self.gate_exe)], check=True)

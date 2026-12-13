@@ -25,10 +25,11 @@ extern "C" {
 #endif
 
 /*
- * Pure-C TTS protocol helpers (Gemini HTTPS SSE & Cartesia Sonic WebSocket):
- * request builders, URL/upgrade builders, input validators, sentence chunker,
- * and zero-allocation streaming JSON/base64/PCM parsers. Free of ESP-IDF so
- * the full suite runs on the host under sanitizers.
+ * Pure-C TTS protocol helpers (Gemini HTTPS SSE, Cartesia Sonic WebSocket,
+ * and ElevenLabs Flash WebSocket): request builders, URL/upgrade builders,
+ * input validators, sentence chunker, and zero-allocation streaming
+ * JSON/base64/PCM parsers. Free of ESP-IDF so the full suite runs on the host
+ * under sanitizers.
  */
 
 #define MUSE_TTS_DEFAULT_RATE 24000
@@ -43,6 +44,12 @@ extern "C" {
 #define MUSE_CARTESIA_SAMPLE_RATE 16000
 #define MUSE_CARTESIA_DEFAULT_MODEL "sonic-3.6"
 #define MUSE_CARTESIA_DEFAULT_VOICE "Aiko"
+
+#define MUSE_ELEVENLABS_HOST "api.elevenlabs.io"
+#define MUSE_ELEVENLABS_PORT 443
+#define MUSE_ELEVENLABS_SAMPLE_RATE 16000
+#define MUSE_ELEVENLABS_DEFAULT_MODEL "eleven_flash_v2_5"
+#define MUSE_ELEVENLABS_DEFAULT_VOICE "Morioki"
 
 /* Validates an API key: empty (clears) or 1..max_len printable non-space ASCII. */
 bool muse_tts_validate_key(const char *s, size_t max_len);
@@ -251,6 +258,97 @@ void muse_tts_cartesia_parser_init(muse_tts_cartesia_parser_t *p, muse_tts_pcm_c
 void muse_tts_cartesia_parser_begin_msg(muse_tts_cartesia_parser_t *p);
 bool muse_tts_cartesia_parser_feed(muse_tts_cartesia_parser_t *p, const uint8_t *data, size_t len);
 bool muse_tts_cartesia_parser_end_msg(muse_tts_cartesia_parser_t *p);
+
+/* ---- ElevenLabs Flash WebSocket TTS helpers ---- */
+
+typedef struct {
+    const char *name;     /* short identifier saved in NVS / serial (e.g. "Morioki") */
+    const char *label;    /* UI label (e.g. "Morioki (Female)") */
+    const char *id;       /* ElevenLabs 20-char voice ID */
+} muse_tts_elevenlabs_voice_t;
+
+size_t muse_tts_elevenlabs_voice_count(void);
+const muse_tts_elevenlabs_voice_t *muse_tts_elevenlabs_voice_at(size_t idx);
+
+/* Resolves a preset name (case-insensitive) or custom voice ID to an ElevenLabs voice ID.
+ * NULL or empty resolves to the default voice ID. */
+const char *muse_tts_elevenlabs_resolve_voice(const char *voice);
+
+/* Returns the preset short name if `voice` matches a preset name or ID;
+ * otherwise returns `voice` (or the default preset name if NULL/empty). */
+const char *muse_tts_elevenlabs_voice_display(const char *voice);
+
+/* Builds the HTTP/1.1 WebSocket upgrade request for
+ * wss://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream-input?model_id=...&output_format=pcm_16000&auto_mode=true
+ * Authenticates via xi-api-key header (API key never in URL).
+ * `voice` may be a preset name, custom voice ID, or NULL/empty (default).
+ * `model` may be NULL/empty (default eleven_flash_v2_5).
+ * `language` is optional (e.g. "ja"); NULL or empty omits language_code.
+ * Returns length written (excluding NUL), or 0 on invalid input or buffer overflow. */
+size_t muse_tts_elevenlabs_build_ws_upgrade(const char *api_key, const char *ws_key_b64,
+                                            const char *voice, const char *model,
+                                            const char *language, char *out, size_t cap);
+
+/* Builds the ElevenLabs WebSocket BOS initialization frame: {"text":" "}. */
+size_t muse_tts_elevenlabs_build_bos(char *out, size_t cap);
+
+/* Builds an ElevenLabs WebSocket text chunk JSON frame.
+ * Sets "flush":true when `flush` is true (lowest first-audio latency), or
+ * "try_trigger_generation":true otherwise. If `trailing_space` is true, appends
+ * a single ASCII space inside the JSON string to preserve word boundaries.
+ * Returns length written (excluding NUL), or 0 on invalid input or buffer overflow. */
+size_t muse_tts_elevenlabs_build_chunk_n(const char *text, size_t text_len,
+                                         bool flush, bool trailing_space,
+                                         char *out, size_t cap);
+
+/* Builds the ElevenLabs WebSocket EOS termination frame: {"text":""}. */
+size_t muse_tts_elevenlabs_build_eos(char *out, size_t cap);
+
+typedef struct {
+    muse_tts_pcm_cb_t cb;
+    void *cb_ctx;
+    int sample_rate;
+
+    /* Per-message JSON scanner state (reset by muse_tts_elevenlabs_parser_begin_msg) */
+    uint8_t state;
+    bool esc;
+    bool expect_val;
+    bool expect_detail_obj;
+    uint8_t cur_key;
+    uint16_t depth;
+    uint16_t detail_depth;
+
+    char key_buf[24];
+    uint8_t key_len;
+    bool key_overflow;
+
+    char val_buf[64];
+    uint8_t val_len;
+
+    bool is_final;
+    bool is_error;
+    int err_code;
+    char err_msg[96];
+
+    /* Streaming base64 state (per audio field) */
+    uint8_t b64_q[4];
+    uint8_t b64_n;
+
+    /* Raw PCM16 little-endian assembly (persists across messages in the same stream) */
+    bool has_odd_byte;
+    uint8_t odd_byte;
+    int16_t pcm_buf[MUSE_TTS_PCM_BATCH];
+    size_t pcm_len;
+
+    /* Stats across the stream */
+    size_t total_samples;
+    bool aborted;
+} muse_tts_elevenlabs_parser_t;
+
+void muse_tts_elevenlabs_parser_init(muse_tts_elevenlabs_parser_t *p, muse_tts_pcm_cb_t cb, void *ctx);
+void muse_tts_elevenlabs_parser_begin_msg(muse_tts_elevenlabs_parser_t *p);
+bool muse_tts_elevenlabs_parser_feed(muse_tts_elevenlabs_parser_t *p, const uint8_t *data, size_t len);
+bool muse_tts_elevenlabs_parser_end_msg(muse_tts_elevenlabs_parser_t *p);
 
 #ifdef __cplusplus
 }

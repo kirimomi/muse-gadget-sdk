@@ -120,7 +120,7 @@ static int build_status(char *out, size_t len)
                     muse_link_hatch_linked() ? "true" : "false", muse_link_state_name(muse_link_state()),
 #if CONFIG_MUSE_GEMINI_TTS
                     muse_settings_tts_configured() ? "true" : "false",
-                    muse_settings_tts_provider() == MUSE_TTS_PROVIDER_CARTESIA ? "cartesia" : "gemini",
+                    muse_settings_tts_provider_name(muse_settings_tts_provider()),
 #endif
                     muse_settings_volume(), muse_settings_speaker_on() ? "true" : "false",
                     muse_settings_mic_gain(), muse_settings_brightness(),
@@ -225,7 +225,8 @@ static void report(const char *cmd, const char *v, const char *res)
 {
     bool secret = !strcmp(cmd, "wifi.pass") || !strncmp(cmd, "hatch.token", 11) ||
                   !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy") ||
-                  !strcmp(cmd, "tts.key") || !strcmp(cmd, "tts.cartesia.key");
+                  !strcmp(cmd, "tts.key") || !strcmp(cmd, "tts.cartesia.key") ||
+                  !strcmp(cmd, "tts.elevenlabs.key");
     snprintf(s_last, sizeof(s_last), "%s: %s", cmd, res);
     ESP_LOGI(TAG, "cmd %s%s%s -> %s", cmd, secret ? "" : "=", secret ? "" : v, res);
     muse_state_poke();
@@ -353,8 +354,10 @@ static void run_command(char *cmd, muse_line_origin_t origin)
             prov = MUSE_TTS_PROVIDER_GEMINI;
         } else if (!strcmp(v, "cartesia") || !strcmp(v, "Cartesia") || !strcmp(v, "CARTESIA")) {
             prov = MUSE_TTS_PROVIDER_CARTESIA;
+        } else if (!strcmp(v, "elevenlabs") || !strcmp(v, "ElevenLabs") || !strcmp(v, "ELEVENLABS")) {
+            prov = MUSE_TTS_PROVIDER_ELEVENLABS;
         } else {
-            res = "error: use gemini or cartesia";
+            res = "error: use gemini, cartesia or elevenlabs";
             prov = MUSE_TTS_PROVIDER_GEMINI;
         }
         if (res[0] == 'o') {
@@ -394,6 +397,23 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         }
     } else if (!strcmp(cmd, "tts.cartesia.model")) {
         esp_err_t err = muse_settings_set_cartesia_model(v);
+        if (err != ESP_OK) {
+            res = err == ESP_ERR_INVALID_ARG ? "error: invalid model" : "error: model not saved";
+        }
+    } else if (!strcmp(cmd, "tts.elevenlabs.key")) {
+        esp_err_t err = muse_settings_set_elevenlabs_key(v);
+        if (err != ESP_OK) {
+            res = err == ESP_ERR_INVALID_ARG ? "error: invalid key" : "error: key not saved";
+        } else {
+            res = v[0] ? "ok: saved" : "ok: cleared";
+        }
+    } else if (!strcmp(cmd, "tts.elevenlabs.voice")) {
+        esp_err_t err = muse_settings_set_elevenlabs_voice(v);
+        if (err != ESP_OK) {
+            res = err == ESP_ERR_INVALID_ARG ? "error: invalid voice" : "error: voice not saved";
+        }
+    } else if (!strcmp(cmd, "tts.elevenlabs.model")) {
+        esp_err_t err = muse_settings_set_elevenlabs_model(v);
         if (err != ESP_OK) {
             res = err == ESP_ERR_INVALID_ARG ? "error: invalid model" : "error: model not saved";
         }

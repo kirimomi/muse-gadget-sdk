@@ -2658,7 +2658,7 @@ static void start_tts(void)
                 s_turn.down_rate = 0;
                 mark(M_TTS);
                 ESP_LOGI(TAG, "speaking message %s via %s TTS (%u bytes)", m.id,
-                         muse_settings_tts_provider() == MUSE_TTS_PROVIDER_CARTESIA ? "Cartesia" : "Gemini",
+                         muse_settings_tts_provider_name(muse_settings_tts_provider()),
                          (unsigned)tlen);
                 show_reply_start(m);
                 return;

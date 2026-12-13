@@ -27,9 +27,10 @@ extern "C" {
 /*
  * Asynchronous TTS streaming worker (CONFIG_MUSE_GEMINI_TTS).
  *
- * Supports two selectable providers (muse_settings_tts_provider()):
+ * Supports three selectable providers (muse_settings_tts_provider()):
  *   - Gemini TTS: HTTPS POST :streamGenerateContent?alt=sse (24 kHz PCM)
  *   - Cartesia Sonic: persistent WebSocket /tts/websocket (16 kHz raw pcm_s16le)
+ *   - ElevenLabs Flash: WebSocket /v1/text-to-speech/{voice_id}/stream-input (16 kHz pcm_16000)
  *
  * Runs on a PSRAM-backed worker task so muse_chat_session's task stays
  * responsive to WebSocket keepalives and barge-in cancellations. Decoded mono

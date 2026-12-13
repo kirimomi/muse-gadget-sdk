@@ -788,16 +788,18 @@ menu "Muse"
             session to its paired VM and replies are shown as text.
 
     config MUSE_GEMINI_TTS
-        bool "Speak replies with Gemini or Cartesia Sonic TTS when an API key is configured"
+        bool "Speak replies with Gemini, Cartesia Sonic, or ElevenLabs Flash TTS when an API key is configured"
         depends on MUSE_ENABLED && MUSE_HATCH
         default n
         help
             Reads Muse's reply text aloud via Gemini TTS
-            (generativelanguage.googleapis.com) or Cartesia Sonic WebSocket TTS
-            (api.cartesia.ai) using the existing speaker and volume settings.
+            (generativelanguage.googleapis.com), Cartesia Sonic WebSocket TTS
+            (api.cartesia.ai), or ElevenLabs Flash WebSocket TTS
+            (api.elevenlabs.io) using the existing speaker and volume settings.
             API keys are never compiled into the firmware; they are stored in
             NVS on the device via Settings > Sound or serial/BLE commands
-            (tts.provider=gemini|cartesia, tts.key=<KEY>, tts.cartesia.key=<KEY>).
+            (tts.provider=gemini|cartesia|elevenlabs, tts.key=<KEY>,
+            tts.cartesia.key=<KEY>, tts.elevenlabs.key=<KEY>).
             When no key is set for the active provider, or when the speaker is
             off or muted, replies stay text-only at reading pace.
 
@@ -834,6 +836,28 @@ menu "Muse"
             Default Cartesia Japanese voice preset name (Aiko, Yuzuki, Sakura,
             Yuto, Naoki) or Cartesia voice UUID unless overridden in Settings >
             Sound or via tts.cartesia.voice=<VOICE>.
+
+    config MUSE_ELEVENLABS_TTS_MODEL
+        string "Default ElevenLabs Flash TTS model"
+        depends on MUSE_GEMINI_TTS
+        default "eleven_flash_v2_5"
+        help
+            ElevenLabs model ID used for WebSocket speech synthesis unless
+            overridden in NVS via tts.elevenlabs.model=<MODEL>. Uses pcm_16000
+            raw 16 kHz output (available on Free/Starter/Creator plans;
+            pcm_44100 requires Pro or above).
+
+    config MUSE_ELEVENLABS_TTS_VOICE
+        string "Default ElevenLabs Japanese voice"
+        depends on MUSE_GEMINI_TTS
+        default "Morioki"
+        help
+            Default ElevenLabs voice preset name (Morioki, Otani, Ishibashi,
+            Sarah, George) or 20-character ElevenLabs voice ID unless
+            overridden in Settings > Sound or via tts.elevenlabs.voice=<VOICE>.
+            Voice Library voices (Morioki, Otani, Ishibashi) require a paid
+            ElevenLabs plan via API; Sarah and George are built-in multilingual
+            presets usable on the Free tier.
 
     config MUSE_REPLY_NOTIFY
         bool "Flash the screen and ping when a reply arrives"

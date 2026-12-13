@@ -59,6 +59,7 @@ static const char *TAG = "muse_tts";
 #define TTS_TOTAL_TIMEOUT_US (120LL * 1000000LL)
 #define CARTESIA_WS_HDR_MAX 4096
 #define CARTESIA_WS_UPGRADE_REQ_MAX 512
+#define ELEVENLABS_WS_UPGRADE_REQ_MAX 768
 #define CARTESIA_WS_IO_TIMEOUT_US (15LL * 1000000LL)
 #define CARTESIA_WS_PING_INTERVAL_US (30LL * 1000000LL)
 #define CARTESIA_WS_IDLE_CLOSE_US (300LL * 1000000LL)
@@ -656,12 +657,35 @@ typedef enum {
     WS_RES_ERROR,       /* protocol/TLS/timeout error */
 } ws_read_res_t;
 
-static ws_read_res_t ws_read_message(esp_tls_t *tls, muse_tts_cartesia_parser_t *parser,
+typedef struct {
+    void (*begin_msg)(void *ctx);
+    bool (*feed)(void *ctx, const uint8_t *data, size_t len);
+    bool (*end_msg)(void *ctx);
+    void *ctx;
+} ws_msg_sink_t;
+
+static void cartesia_sink_begin(void *ctx) { muse_tts_cartesia_parser_begin_msg((muse_tts_cartesia_parser_t *)ctx); }
+static bool cartesia_sink_feed(void *ctx, const uint8_t *d, size_t n) {
+    return muse_tts_cartesia_parser_feed((muse_tts_cartesia_parser_t *)ctx, d, n);
+}
+static bool cartesia_sink_end(void *ctx) { return muse_tts_cartesia_parser_end_msg((muse_tts_cartesia_parser_t *)ctx); }
+
+static void elevenlabs_sink_begin(void *ctx) { muse_tts_elevenlabs_parser_begin_msg((muse_tts_elevenlabs_parser_t *)ctx); }
+static bool elevenlabs_sink_feed(void *ctx, const uint8_t *d, size_t n) {
+    return muse_tts_elevenlabs_parser_feed((muse_tts_elevenlabs_parser_t *)ctx, d, n);
+}
+static bool elevenlabs_sink_end(void *ctx) { return muse_tts_elevenlabs_parser_end_msg((muse_tts_elevenlabs_parser_t *)ctx); }
+
+static ws_read_res_t ws_read_message(esp_tls_t *tls, const ws_msg_sink_t *sink,
                                      uint8_t *rx_buf, uint32_t gen,
-                                     int64_t job_started_us, int64_t *last_rx_us, bool wait)
+                                     int64_t job_started_us, int64_t *last_rx_us, bool wait,
+                                     const char *log_name, uint16_t *close_code)
 {
     bool in_msg = false;
     bool is_text = false;
+    if (close_code) {
+        *close_code = 0;
+    }
 
     for (;;) {
         uint8_t hdr[2];
@@ -671,11 +695,11 @@ static ws_read_res_t ws_read_message(esp_tls_t *tls, muse_tts_cartesia_parser_t 
             }
             int64_t now = esp_timer_get_time();
             if (wait && now - job_started_us > TTS_TOTAL_TIMEOUT_US) {
-                ESP_LOGW(TAG, "Cartesia TTS total timeout");
+                ESP_LOGW(TAG, "%s TTS total timeout", log_name);
                 return WS_RES_ERROR;
             }
             if (wait && now - *last_rx_us > TTS_STALL_TIMEOUT_US) {
-                ESP_LOGW(TAG, "Cartesia TTS stream stalled");
+                ESP_LOGW(TAG, "%s TTS stream stalled", log_name);
                 return WS_RES_ERROR;
             }
             ssize_t n = esp_tls_conn_read(tls, hdr, 1);
@@ -740,6 +764,9 @@ static ws_read_res_t ws_read_message(esp_tls_t *tls, muse_tts_cartesia_parser_t 
             }
             *last_rx_us = esp_timer_get_time();
             if (opcode == 0x8u) {
+                if (close_code && plen >= 2) {
+                    *close_code = (uint16_t)(((uint16_t)ctrl[0] << 8) | ctrl[1]);
+                }
                 return WS_RES_CLOSED;
             }
             if (opcode == 0x9u) {
@@ -757,8 +784,8 @@ static ws_read_res_t ws_read_message(esp_tls_t *tls, muse_tts_cartesia_parser_t 
             }
             in_msg = true;
             is_text = (opcode == 0x1u);
-            if (is_text && parser) {
-                muse_tts_cartesia_parser_begin_msg(parser);
+            if (is_text && sink && sink->begin_msg) {
+                sink->begin_msg(sink->ctx);
             }
         } else if (opcode != 0x0u) {
             return WS_RES_ERROR;
@@ -772,11 +799,11 @@ static ws_read_res_t ws_read_message(esp_tls_t *tls, muse_tts_cartesia_parser_t 
             }
             int64_t now = esp_timer_get_time();
             if (wait && now - job_started_us > TTS_TOTAL_TIMEOUT_US) {
-                ESP_LOGW(TAG, "Cartesia TTS total timeout");
+                ESP_LOGW(TAG, "%s TTS total timeout", log_name);
                 return WS_RES_ERROR;
             }
             if (now - *last_rx_us > TTS_STALL_TIMEOUT_US) {
-                ESP_LOGW(TAG, "Cartesia TTS frame stalled");
+                ESP_LOGW(TAG, "%s TTS frame stalled", log_name);
                 return WS_RES_ERROR;
             }
             size_t want = rem < TTS_RX_BUF ? (size_t)rem : TTS_RX_BUF;
@@ -789,7 +816,7 @@ static ws_read_res_t ws_read_message(esp_tls_t *tls, muse_tts_cartesia_parser_t 
                     mask_off += (size_t)n;
                 }
                 rem -= (uint64_t)n;
-                if (is_text && parser && !muse_tts_cartesia_parser_feed(parser, rx_buf, (size_t)n)) {
+                if (is_text && sink && sink->feed && !sink->feed(sink->ctx, rx_buf, (size_t)n)) {
                     return WS_RES_ABORTED;
                 }
                 /* Update after feeding so playback backpressure in on_pcm() never
@@ -803,7 +830,7 @@ static ws_read_res_t ws_read_message(esp_tls_t *tls, muse_tts_cartesia_parser_t 
         }
 
         if (fin) {
-            if (is_text && parser && !muse_tts_cartesia_parser_end_msg(parser)) {
+            if (is_text && sink && sink->end_msg && !sink->end_msg(sink->ctx)) {
                 return WS_RES_ABORTED;
             }
             return WS_RES_MSG;
@@ -829,7 +856,8 @@ static void cartesia_ws_idle_tick(void)
     if (rx_buf) {
         int64_t last_rx = now;
         for (int i = 0; i < 4 && s_cartesia_ws.tls; i++) {
-            ws_read_res_t r = ws_read_message(s_cartesia_ws.tls, NULL, rx_buf, 0, now, &last_rx, false);
+            ws_read_res_t r = ws_read_message(s_cartesia_ws.tls, NULL, rx_buf, 0, now, &last_rx,
+                                              false, "Cartesia", NULL);
             if (r == WS_RES_EMPTY) {
                 break;
             }
@@ -890,13 +918,14 @@ static bool run_cartesia_tts_chunk(uint32_t gen, const char *api_key, uint32_t k
         }
 
         muse_tts_cartesia_parser_init(parser, on_pcm, pctx);
+        ws_msg_sink_t sink = { cartesia_sink_begin, cartesia_sink_feed, cartesia_sink_end, parser };
         int64_t last_rx_us = esp_timer_get_time();
         bool done = false;
         bool retry_fresh = false;
 
         while (!job_cancelled(gen)) {
-            ws_read_res_t r = ws_read_message(s_cartesia_ws.tls, parser, rx_buf, gen,
-                                              job_started_us, &last_rx_us, true);
+            ws_read_res_t r = ws_read_message(s_cartesia_ws.tls, &sink, rx_buf, gen,
+                                              job_started_us, &last_rx_us, true, "Cartesia", NULL);
             if (r == WS_RES_CANCELLED) {
                 char cancel_buf[96];
                 size_t clen = muse_tts_cartesia_build_cancel(context_id, cancel_buf, sizeof(cancel_buf));
@@ -1056,6 +1085,248 @@ static bool run_cartesia_tts(uint32_t gen, const char *text)
     return ok;
 }
 
+/* ---- ElevenLabs Flash WebSocket TTS client (worker task only) ---- */
+
+static esp_tls_t *elevenlabs_ws_connect(uint32_t gen, const char *api_key,
+                                        const char *voice, const char *model)
+{
+    if (job_cancelled(gen)) {
+        return NULL;
+    }
+    esp_tls_t *tls = esp_tls_init();
+    if (!tls) {
+        ESP_LOGW(TAG, "ElevenLabs WS tls init failed");
+        return NULL;
+    }
+    esp_tls_cfg_t cfg = {
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = TTS_CONNECT_TIMEOUT_MS,
+    };
+    int64_t t0 = esp_timer_get_time();
+    if (network_proxy_tls_connect(MUSE_ELEVENLABS_HOST, sizeof(MUSE_ELEVENLABS_HOST) - 1,
+                                  MUSE_ELEVENLABS_PORT, &cfg, tls) != 1) {
+        ESP_LOGW(TAG, "ElevenLabs WS TLS connect failed");
+        esp_tls_conn_destroy(tls);
+        return NULL;
+    }
+    if (job_cancelled(gen)) {
+        esp_tls_conn_destroy(tls);
+        return NULL;
+    }
+    int fd = -1;
+    if (esp_tls_get_conn_sockfd(tls, &fd) != ESP_OK || fd < 0) {
+        ESP_LOGW(TAG, "ElevenLabs WS sockfd unavailable");
+        esp_tls_conn_destroy(tls);
+        return NULL;
+    }
+    lwip_fcntl(fd, F_SETFL, lwip_fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+
+    char *req = (char *)psram_alloc(ELEVENLABS_WS_UPGRADE_REQ_MAX);
+    char *hdr = (char *)psram_alloc(CARTESIA_WS_HDR_MAX);
+    if (!req || !hdr) {
+        ESP_LOGW(TAG, "ElevenLabs WS out of memory");
+        free(req);
+        free(hdr);
+        esp_tls_conn_destroy(tls);
+        return NULL;
+    }
+
+    uint8_t nonce[16];
+    for (int i = 0; i < 4; i++) {
+        uint32_t r = esp_random();
+        memcpy(nonce + i * 4, &r, 4);
+    }
+    char ws_key[25];
+    muse_tts_b64_encode_16(nonce, ws_key);
+    size_t req_len = muse_tts_elevenlabs_build_ws_upgrade(api_key, ws_key, voice, model, "ja",
+                                                          req, ELEVENLABS_WS_UPGRADE_REQ_MAX);
+    int64_t deadline = esp_timer_get_time() + CARTESIA_WS_IO_TIMEOUT_US;
+    bool sent = req_len > 0 && ws_write_all(tls, req, req_len, gen, deadline);
+    mbedtls_platform_zeroize(req, ELEVENLABS_WS_UPGRADE_REQ_MAX);
+    free(req);
+    if (!sent) {
+        ESP_LOGW(TAG, "ElevenLabs WS upgrade write failed");
+        free(hdr);
+        esp_tls_conn_destroy(tls);
+        return NULL;
+    }
+
+    /* Read upgrade headers 1 byte at a time so we never over-read past \r\n\r\n
+     * into the first WebSocket frame. */
+    size_t have = 0;
+    bool hdr_done = false;
+    while (have < CARTESIA_WS_HDR_MAX) {
+        if (job_cancelled(gen) || esp_timer_get_time() >= deadline) {
+            break;
+        }
+        uint8_t ch = 0;
+        ssize_t n = esp_tls_conn_read(tls, &ch, 1);
+        if (n == 1) {
+            hdr[have++] = (char)ch;
+            if (have >= 4 && memcmp(hdr + have - 4, "\r\n\r\n", 4) == 0) {
+                hdr_done = true;
+                break;
+            }
+        } else if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        } else {
+            break;
+        }
+    }
+    int status = hdr_done ? muse_tts_ws_parse_status(hdr, have) : 0;
+    free(hdr);
+    if (status != 101) {
+        if (!job_cancelled(gen)) {
+            ESP_LOGW(TAG, "ElevenLabs WS upgrade rejected (HTTP %d)", status);
+        }
+        esp_tls_conn_destroy(tls);
+        return NULL;
+    }
+    ESP_LOGI(TAG, "ElevenLabs WS connected in %lld ms", (long long)((esp_timer_get_time() - t0) / 1000));
+    return tls;
+}
+
+static bool run_elevenlabs_tts(uint32_t gen, const char *text)
+{
+    char api_key[MUSE_ELEVENLABS_KEY_MAX + 1];
+    char voice[MUSE_ELEVENLABS_VOICE_MAX + 1];
+    char model[MUSE_TTS_MODEL_MAX + 1];
+
+    muse_settings_elevenlabs_key(api_key);
+    muse_settings_elevenlabs_voice(voice);
+    muse_settings_elevenlabs_model(model);
+
+    if (!api_key[0]) {
+        mbedtls_platform_zeroize(api_key, sizeof(api_key));
+        return false;
+    }
+
+    char *body = (char *)psram_alloc(TTS_REQ_MAX);
+    uint8_t *rx_buf = (uint8_t *)psram_alloc(TTS_RX_BUF);
+    muse_tts_elevenlabs_parser_t *parser = (muse_tts_elevenlabs_parser_t *)psram_alloc(sizeof(*parser));
+    if (!body || !rx_buf || !parser) {
+        ESP_LOGW(TAG, "ElevenLabs TTS out of memory");
+        mbedtls_platform_zeroize(api_key, sizeof(api_key));
+        free(body);
+        free(rx_buf);
+        free(parser);
+        return false;
+    }
+
+    bool ok = false;
+    int64_t job_started_us = esp_timer_get_time();
+    esp_tls_t *tls = elevenlabs_ws_connect(gen, api_key, voice, model);
+    /* Key was sent in the upgrade header; wipe our stack copy immediately. */
+    mbedtls_platform_zeroize(api_key, sizeof(api_key));
+    if (!tls) {
+        goto cleanup;
+    }
+
+    /* Send BOS, sentence chunks (flush on chunk 0 for minimal TTFB), then EOS. */
+    int64_t write_deadline = esp_timer_get_time() + CARTESIA_WS_IO_TIMEOUT_US;
+    size_t bos_len = muse_tts_elevenlabs_build_bos(body, TTS_REQ_MAX);
+    if (!bos_len || !ws_send_frame(tls, 0x1u, (const uint8_t *)body, bos_len, gen, write_deadline)) {
+        ESP_LOGW(TAG, "ElevenLabs WS BOS write failed");
+        goto cleanup;
+    }
+
+    size_t text_len = strlen(text);
+    size_t cursor = 0;
+    int chunk_idx = 0;
+    muse_tts_chunk_t chunk;
+    while (muse_tts_next_chunk(text, text_len, &cursor, chunk_idx == 0, &chunk)) {
+        if (job_cancelled(gen)) {
+            goto cleanup;
+        }
+        bool trailing_space = cursor < text_len &&
+                              (unsigned char)text[chunk.start + chunk.len - 1] < 0x80;
+        size_t clen = muse_tts_elevenlabs_build_chunk_n(text + chunk.start, chunk.len,
+                                                        chunk_idx == 0, trailing_space,
+                                                        body, TTS_REQ_MAX);
+        if (!clen) {
+            ESP_LOGW(TAG, "ElevenLabs TTS chunk %d build failed", chunk_idx);
+            goto cleanup;
+        }
+        ESP_LOGI(TAG, "ElevenLabs TTS chunk %d (%s, voice %s, %u bytes)", chunk_idx, model,
+                 muse_tts_elevenlabs_voice_display(voice), (unsigned)chunk.len);
+        write_deadline = esp_timer_get_time() + CARTESIA_WS_IO_TIMEOUT_US;
+        if (!ws_send_frame(tls, 0x1u, (const uint8_t *)body, clen, gen, write_deadline)) {
+            ESP_LOGW(TAG, "ElevenLabs WS chunk %d write failed", chunk_idx);
+            goto cleanup;
+        }
+        chunk_idx++;
+    }
+    if (chunk_idx == 0) {
+        goto cleanup;
+    }
+
+    size_t eos_len = muse_tts_elevenlabs_build_eos(body, TTS_REQ_MAX);
+    write_deadline = esp_timer_get_time() + CARTESIA_WS_IO_TIMEOUT_US;
+    if (!eos_len || !ws_send_frame(tls, 0x1u, (const uint8_t *)body, eos_len, gen, write_deadline)) {
+        ESP_LOGW(TAG, "ElevenLabs WS EOS write failed");
+        goto cleanup;
+    }
+
+    pcm_ctx_t pctx = { .gen = gen, .first_pcm = false, .started_us = job_started_us };
+    muse_tts_elevenlabs_parser_init(parser, on_pcm, &pctx);
+    ws_msg_sink_t sink = { elevenlabs_sink_begin, elevenlabs_sink_feed, elevenlabs_sink_end, parser };
+    int64_t last_rx_us = esp_timer_get_time();
+    bool done = false;
+
+    while (!job_cancelled(gen)) {
+        uint16_t close_code = 0;
+        ws_read_res_t r = ws_read_message(tls, &sink, rx_buf, gen,
+                                          job_started_us, &last_rx_us, true, "ElevenLabs", &close_code);
+        if (r == WS_RES_CANCELLED || r == WS_RES_ABORTED) {
+            break;
+        }
+        if (r == WS_RES_CLOSED) {
+            if ((close_code == 0 || close_code == 1000) && parser->total_samples > 0 && !parser->is_error) {
+                done = true;
+            } else if (!job_cancelled(gen)) {
+                ESP_LOGW(TAG, "ElevenLabs WS closed (%u)", (unsigned)close_code);
+            }
+            break;
+        }
+        if (r != WS_RES_MSG) {
+            if (!job_cancelled(gen)) {
+                ESP_LOGW(TAG, "ElevenLabs WS read error");
+            }
+            break;
+        }
+        if (parser->is_error) {
+            ESP_LOGW(TAG, "ElevenLabs TTS error %d (%s)", parser->err_code,
+                     parser->err_msg[0] ? parser->err_msg : "error");
+            break;
+        }
+        if (parser->is_final) {
+            done = true;
+            break;
+        }
+    }
+
+    if (done && parser->total_samples > 0 && !job_cancelled(gen)) {
+        atomic_store(&s_spoken_bytes, text_len);
+        ok = true;
+        ESP_LOGI(TAG, "ElevenLabs TTS done: %d chunk(s), %u samples @ %d Hz (%.2fs) in %lld ms",
+                 chunk_idx, (unsigned)parser->total_samples, MUSE_ELEVENLABS_SAMPLE_RATE,
+                 (double)parser->total_samples / MUSE_ELEVENLABS_SAMPLE_RATE,
+                 (long long)((esp_timer_get_time() - job_started_us) / 1000));
+    } else if (done && parser->total_samples == 0 && !job_cancelled(gen)) {
+        ESP_LOGW(TAG, "ElevenLabs TTS returned no audio");
+    }
+
+cleanup:
+    if (tls) {
+        esp_tls_conn_destroy(tls);
+    }
+    mbedtls_platform_zeroize(api_key, sizeof(api_key));
+    free(body);
+    free(rx_buf);
+    free(parser);
+    return ok;
+}
+
 static size_t utf8_whole_chars(const char *s, size_t n)
 {
     size_t lead = n;
@@ -1102,14 +1373,22 @@ static void tts_worker_task(void *arg)
         /* Consumer only reads s_pcm_sb when s_stream_gen == s_active_gen, so
          * resetting here before publishing s_stream_gen has no concurrent reader. */
         xStreamBufferReset(s_pcm_sb);
-        atomic_store(&s_rate_hz,
-                     provider == MUSE_TTS_PROVIDER_CARTESIA ? MUSE_CARTESIA_SAMPLE_RATE : MUSE_TTS_DEFAULT_RATE);
+        int init_rate = MUSE_TTS_DEFAULT_RATE;
+        if (provider == MUSE_TTS_PROVIDER_CARTESIA) {
+            init_rate = MUSE_CARTESIA_SAMPLE_RATE;
+        } else if (provider == MUSE_TTS_PROVIDER_ELEVENLABS) {
+            init_rate = MUSE_ELEVENLABS_SAMPLE_RATE;
+        }
+        atomic_store(&s_rate_hz, init_rate);
         atomic_store(&s_spoken_bytes, 0);
         atomic_store(&s_stream_gen, gen);
 
         bool ok;
         if (provider == MUSE_TTS_PROVIDER_CARTESIA) {
             ok = run_cartesia_tts(gen, s_worker_text);
+        } else if (provider == MUSE_TTS_PROVIDER_ELEVENLABS) {
+            cartesia_ws_close();
+            ok = run_elevenlabs_tts(gen, s_worker_text);
         } else {
             cartesia_ws_close();
             ok = run_gemini_tts(gen, s_worker_text);

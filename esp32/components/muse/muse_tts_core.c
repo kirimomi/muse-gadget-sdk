@@ -1532,3 +1532,509 @@ bool muse_tts_cartesia_parser_end_msg(muse_tts_cartesia_parser_t *p)
     }
     return cartesia_flush_pcm(p);
 }
+
+/* ---- ElevenLabs Flash WebSocket TTS helpers ---- */
+
+/*
+ * Verified ElevenLabs voice presets (20-char voice IDs):
+ *   - Morioki, Otani, Ishibashi: native Japanese voices from ElevenLabs Voice
+ *     Library (API access requires a paid ElevenLabs plan; Free tier returns 402).
+ *   - Sarah, George: official built-in multilingual voices usable on all plans
+ *     including the Free tier (speak Japanese via eleven_flash_v2_5 + language_code=ja).
+ */
+static const muse_tts_elevenlabs_voice_t ELEVENLABS_VOICES[] = {
+    { "Morioki",   "Morioki (Female)",     "8EkOjt4xTPGMclNlh1pk" },
+    { "Otani",     "Otani (Male)",         "3JDquces8E8bkmvbh6Bc" },
+    { "Ishibashi", "Ishibashi (Male)",     "j210dv0vWm7fCknyQpbA" },
+    { "Sarah",     "Sarah (Female, Free)", "EXAVITQu4vr4xnSDxMaL" },
+    { "George",    "George (Male, Free)",  "JBFqnCBsd6RMkjVDRZzb" },
+};
+
+size_t muse_tts_elevenlabs_voice_count(void)
+{
+    return sizeof(ELEVENLABS_VOICES) / sizeof(ELEVENLABS_VOICES[0]);
+}
+
+const muse_tts_elevenlabs_voice_t *muse_tts_elevenlabs_voice_at(size_t idx)
+{
+    if (idx >= muse_tts_elevenlabs_voice_count()) {
+        return NULL;
+    }
+    return &ELEVENLABS_VOICES[idx];
+}
+
+const char *muse_tts_elevenlabs_resolve_voice(const char *voice)
+{
+    if (!voice || !voice[0]) {
+        return ELEVENLABS_VOICES[0].id;
+    }
+    for (size_t i = 0; i < muse_tts_elevenlabs_voice_count(); i++) {
+        if (ascii_ieq(voice, ELEVENLABS_VOICES[i].name) || ascii_ieq(voice, ELEVENLABS_VOICES[i].id)) {
+            return ELEVENLABS_VOICES[i].id;
+        }
+    }
+    return voice;
+}
+
+const char *muse_tts_elevenlabs_voice_display(const char *voice)
+{
+    if (!voice || !voice[0]) {
+        return ELEVENLABS_VOICES[0].name;
+    }
+    for (size_t i = 0; i < muse_tts_elevenlabs_voice_count(); i++) {
+        if (ascii_ieq(voice, ELEVENLABS_VOICES[i].name) || ascii_ieq(voice, ELEVENLABS_VOICES[i].id)) {
+            return ELEVENLABS_VOICES[i].name;
+        }
+    }
+    return voice;
+}
+
+size_t muse_tts_elevenlabs_build_ws_upgrade(const char *api_key, const char *ws_key_b64,
+                                            const char *voice, const char *model,
+                                            const char *language, char *out, size_t cap)
+{
+    if (!api_key || !api_key[0] || !ws_key_b64 || !ws_key_b64[0] || !out || cap < 160) {
+        return 0;
+    }
+    if (!muse_tts_validate_key(api_key, 128) || !muse_tts_validate_key(ws_key_b64, 64)) {
+        return 0;
+    }
+    if (voice && voice[0] && !muse_tts_validate_ident(voice, 63)) {
+        return 0;
+    }
+    const char *voice_id = muse_tts_elevenlabs_resolve_voice(voice);
+    if (!voice_id || !voice_id[0] || !muse_tts_validate_ident(voice_id, 63)) {
+        return 0;
+    }
+    const char *m = (model && model[0]) ? model : MUSE_ELEVENLABS_DEFAULT_MODEL;
+    if (!muse_tts_validate_ident(m, 63)) {
+        return 0;
+    }
+    if (language && language[0] && !muse_tts_validate_ident(language, 15)) {
+        return 0;
+    }
+    const char *lang_pfx = (language && language[0]) ? "&language_code=" : "";
+    const char *lang_val = (language && language[0]) ? language : "";
+    int n = snprintf(out, cap,
+                     "GET /v1/text-to-speech/%s/stream-input"
+                     "?model_id=%s&output_format=pcm_16000&auto_mode=true%s%s HTTP/1.1\r\n"
+                     "Host: " MUSE_ELEVENLABS_HOST "\r\n"
+                     "Upgrade: websocket\r\n"
+                     "Connection: Upgrade\r\n"
+                     "Sec-WebSocket-Version: 13\r\n"
+                     "Sec-WebSocket-Key: %s\r\n"
+                     "xi-api-key: %s\r\n"
+                     "\r\n",
+                     voice_id, m, lang_pfx, lang_val, ws_key_b64, api_key);
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+}
+
+size_t muse_tts_elevenlabs_build_bos(char *out, size_t cap)
+{
+    static const char bos[] = "{\"text\":\" \"}";
+    if (!out || cap < sizeof(bos)) {
+        return 0;
+    }
+    memcpy(out, bos, sizeof(bos));
+    return sizeof(bos) - 1;
+}
+
+size_t muse_tts_elevenlabs_build_chunk_n(const char *text, size_t text_len,
+                                         bool flush, bool trailing_space,
+                                         char *out, size_t cap)
+{
+    if (!text || !text_len || !out || cap < 48) {
+        return 0;
+    }
+    size_t pos = 0;
+    static const char head[] = "{\"text\":\"";
+    static const char tail_flush[] = "\",\"flush\":true}";
+    static const char tail_trigger[] = "\",\"try_trigger_generation\":true}";
+
+    if (!append_raw(out, cap, &pos, head, sizeof(head) - 1)) return 0;
+    if (!append_json_escaped_n(out, cap, &pos, text, text_len)) return 0;
+    if (trailing_space) {
+        if (!append_raw(out, cap, &pos, " ", 1)) return 0;
+    }
+    if (flush) {
+        if (!append_raw(out, cap, &pos, tail_flush, sizeof(tail_flush) - 1)) return 0;
+    } else {
+        if (!append_raw(out, cap, &pos, tail_trigger, sizeof(tail_trigger) - 1)) return 0;
+    }
+    return pos;
+}
+
+size_t muse_tts_elevenlabs_build_eos(char *out, size_t cap)
+{
+    static const char eos[] = "{\"text\":\"\"}";
+    if (!out || cap < sizeof(eos)) {
+        return 0;
+    }
+    memcpy(out, eos, sizeof(eos));
+    return sizeof(eos) - 1;
+}
+
+/* ---- Streaming ElevenLabs JSON/base64/PCM16 parser ---- */
+
+enum {
+    EJ_SCAN = 0,
+    EJ_STR_KEY,
+    EJ_STR_AUDIO,
+    EJ_STR_ERR,
+    EJ_STR_SKIP,
+    EJ_PRIM,
+};
+
+enum {
+    EKEY_NONE = 0,
+    EKEY_AUDIO,
+    EKEY_IS_FINAL,
+    EKEY_CODE,
+    EKEY_ERR_MSG,    /* "message": always preferred for err_msg */
+    EKEY_ERR_LOW,    /* "error" / detail."status": marks error, sets err_msg if empty */
+    EKEY_DETAIL,     /* "detail": object or string error payload */
+};
+
+static bool elevenlabs_flush_pcm(muse_tts_elevenlabs_parser_t *p)
+{
+    if (!p->pcm_len) {
+        return !p->aborted;
+    }
+    size_t n = p->pcm_len;
+    p->pcm_len = 0;
+    p->total_samples += n;
+    if (p->cb && !p->cb(p->pcm_buf, n, p->sample_rate, p->cb_ctx)) {
+        p->aborted = true;
+        return false;
+    }
+    return true;
+}
+
+static bool elevenlabs_push_byte(muse_tts_elevenlabs_parser_t *p, uint8_t b)
+{
+    if (!p->has_odd_byte) {
+        p->odd_byte = b;
+        p->has_odd_byte = true;
+        return true;
+    }
+    int16_t s = (int16_t)((uint16_t)p->odd_byte | ((uint16_t)b << 8));
+    p->has_odd_byte = false;
+    p->pcm_buf[p->pcm_len++] = s;
+    if (p->pcm_len == MUSE_TTS_PCM_BATCH) {
+        return elevenlabs_flush_pcm(p);
+    }
+    return true;
+}
+
+static bool elevenlabs_feed_b64_char(muse_tts_elevenlabs_parser_t *p, uint8_t c)
+{
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        return true;
+    }
+    if (c != '=' && b64_val(c) < 0) {
+        return true;
+    }
+    p->b64_q[p->b64_n++] = c;
+    if (p->b64_n < 4) {
+        return true;
+    }
+    p->b64_n = 0;
+    int v0 = b64_val(p->b64_q[0]);
+    int v1 = b64_val(p->b64_q[1]);
+    if (v0 < 0 || v1 < 0) {
+        return true;
+    }
+    if (!elevenlabs_push_byte(p, (uint8_t)((v0 << 2) | (v1 >> 4)))) {
+        return false;
+    }
+    if (p->b64_q[2] != '=') {
+        int v2 = b64_val(p->b64_q[2]);
+        if (v2 >= 0) {
+            if (!elevenlabs_push_byte(p, (uint8_t)(((v1 & 0x0f) << 4) | (v2 >> 2)))) {
+                return false;
+            }
+            if (p->b64_q[3] != '=') {
+                int v3 = b64_val(p->b64_q[3]);
+                if (v3 >= 0) {
+                    if (!elevenlabs_push_byte(p, (uint8_t)(((v2 & 0x03) << 6) | v3))) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool elevenlabs_finish_audio(muse_tts_elevenlabs_parser_t *p)
+{
+    if (p->b64_n >= 2) {
+        while (p->b64_n < 4) {
+            p->b64_q[p->b64_n++] = '=';
+        }
+        p->b64_n = 3;
+        if (!elevenlabs_feed_b64_char(p, '=')) {
+            return false;
+        }
+    }
+    p->b64_n = 0;
+    return elevenlabs_flush_pcm(p);
+}
+
+static void elevenlabs_finish_prim(muse_tts_elevenlabs_parser_t *p)
+{
+    p->val_buf[p->val_len] = '\0';
+    if (p->cur_key == EKEY_IS_FINAL) {
+        if (strcmp(p->val_buf, "true") == 0) {
+            p->is_final = true;
+        } else if (strcmp(p->val_buf, "false") == 0) {
+            p->is_final = false;
+        }
+    } else if (p->cur_key == EKEY_CODE && isdigit((unsigned char)p->val_buf[0])) {
+        p->err_code = (int)strtol(p->val_buf, NULL, 10);
+        if (p->err_code >= 400) {
+            p->is_error = true;
+        }
+    }
+    p->val_len = 0;
+    p->expect_val = false;
+    p->cur_key = EKEY_NONE;
+    p->state = EJ_SCAN;
+}
+
+void muse_tts_elevenlabs_parser_init(muse_tts_elevenlabs_parser_t *p, muse_tts_pcm_cb_t cb, void *ctx)
+{
+    memset(p, 0, sizeof(*p));
+    p->cb = cb;
+    p->cb_ctx = ctx;
+    p->sample_rate = MUSE_ELEVENLABS_SAMPLE_RATE;
+}
+
+void muse_tts_elevenlabs_parser_begin_msg(muse_tts_elevenlabs_parser_t *p)
+{
+    if (!p) {
+        return;
+    }
+    p->state = EJ_SCAN;
+    p->esc = false;
+    p->expect_val = false;
+    p->expect_detail_obj = false;
+    p->cur_key = EKEY_NONE;
+    p->depth = 0;
+    p->detail_depth = 0;
+    p->key_len = 0;
+    p->key_overflow = false;
+    p->val_len = 0;
+    p->is_final = false;
+    p->is_error = false;
+    p->err_code = 0;
+    p->err_msg[0] = '\0';
+    p->b64_n = 0;
+}
+
+bool muse_tts_elevenlabs_parser_feed(muse_tts_elevenlabs_parser_t *p, const uint8_t *data, size_t len)
+{
+    if (!p || p->aborted) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = data[i];
+    rescan:
+        switch (p->state) {
+        case EJ_SCAN:
+            if (c == '"') {
+                p->esc = false;
+                if (p->expect_val) {
+                    bool in_detail = p->detail_depth && p->depth == p->detail_depth;
+                    if (p->depth == 1 && p->cur_key == EKEY_AUDIO && !p->is_error) {
+                        p->b64_n = 0;
+                        p->state = EJ_STR_AUDIO;
+                    } else if ((p->depth == 1 || in_detail) && p->cur_key == EKEY_ERR_MSG) {
+                        if (in_detail) {
+                            p->is_error = true;
+                        }
+                        p->val_len = 0;
+                        p->state = EJ_STR_ERR;
+                    } else if ((p->depth == 1 || in_detail) && p->cur_key == EKEY_ERR_LOW) {
+                        p->is_error = true;
+                        if (!p->err_msg[0]) {
+                            p->val_len = 0;
+                            p->state = EJ_STR_ERR;
+                        } else {
+                            p->state = EJ_STR_SKIP;
+                        }
+                    } else if (p->depth == 1 && p->cur_key == EKEY_DETAIL) {
+                        p->is_error = true;
+                        p->val_len = 0;
+                        p->state = EJ_STR_ERR;
+                    } else {
+                        p->state = EJ_STR_SKIP;
+                    }
+                    p->expect_val = false;
+                    p->expect_detail_obj = false;
+                    p->cur_key = EKEY_NONE;
+                } else {
+                    p->key_len = 0;
+                    p->key_overflow = false;
+                    p->state = EJ_STR_KEY;
+                }
+            } else if (c == '{') {
+                p->depth++;
+                if (p->expect_detail_obj && !p->detail_depth) {
+                    p->detail_depth = p->depth;
+                }
+                p->expect_detail_obj = false;
+                p->expect_val = false;
+                p->cur_key = EKEY_NONE;
+                p->key_len = 0;
+            } else if (c == '}') {
+                if (p->depth > 0) {
+                    if (p->depth == p->detail_depth) {
+                        p->detail_depth = 0;
+                    }
+                    p->depth--;
+                }
+                p->expect_detail_obj = false;
+                p->expect_val = false;
+                p->cur_key = EKEY_NONE;
+                p->key_len = 0;
+            } else if (c == '[' || c == ']' || c == ',') {
+                p->expect_detail_obj = false;
+                p->expect_val = false;
+                p->cur_key = EKEY_NONE;
+                p->key_len = 0;
+            } else if (c == ':') {
+                p->expect_val = true;
+                p->expect_detail_obj = false;
+                p->cur_key = EKEY_NONE;
+                if (!p->key_overflow && p->key_len > 0) {
+                    p->key_buf[p->key_len] = '\0';
+                    if (p->depth == 1) {
+                        if (strcmp(p->key_buf, "audio") == 0) {
+                            p->cur_key = EKEY_AUDIO;
+                        } else if (strcmp(p->key_buf, "isFinal") == 0 || strcmp(p->key_buf, "is_final") == 0) {
+                            p->cur_key = EKEY_IS_FINAL;
+                        } else if (strcmp(p->key_buf, "code") == 0) {
+                            p->cur_key = EKEY_CODE;
+                        } else if (strcmp(p->key_buf, "message") == 0) {
+                            p->cur_key = EKEY_ERR_MSG;
+                        } else if (strcmp(p->key_buf, "error") == 0) {
+                            p->cur_key = EKEY_ERR_LOW;
+                        } else if (strcmp(p->key_buf, "detail") == 0) {
+                            p->cur_key = EKEY_DETAIL;
+                            p->expect_detail_obj = true;
+                        }
+                    } else if (p->detail_depth && p->depth == p->detail_depth) {
+                        if (strcmp(p->key_buf, "message") == 0) {
+                            p->cur_key = EKEY_ERR_MSG;
+                        } else if (strcmp(p->key_buf, "status") == 0) {
+                            p->cur_key = EKEY_ERR_LOW;
+                        }
+                    }
+                }
+                p->key_len = 0;
+            } else if (p->expect_val && p->depth == 1 &&
+                       (p->cur_key == EKEY_IS_FINAL || p->cur_key == EKEY_CODE) &&
+                       c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                p->val_len = 0;
+                if ((size_t)p->val_len + 1u < sizeof(p->val_buf)) {
+                    p->val_buf[p->val_len++] = (char)c;
+                }
+                p->state = EJ_PRIM;
+            } else if (p->expect_val && c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                /* Primitive (e.g. "audio": null) for another key: clear expect_val. */
+                p->expect_val = false;
+                p->expect_detail_obj = false;
+                p->cur_key = EKEY_NONE;
+            }
+            break;
+
+        case EJ_PRIM:
+            if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                elevenlabs_finish_prim(p);
+                goto rescan;
+            }
+            if ((size_t)p->val_len + 1u < sizeof(p->val_buf)) {
+                p->val_buf[p->val_len++] = (char)c;
+            }
+            break;
+
+        case EJ_STR_KEY:
+            if (p->esc) {
+                p->esc = false;
+                if ((size_t)p->key_len + 1u < sizeof(p->key_buf)) {
+                    p->key_buf[p->key_len++] = (char)c;
+                } else {
+                    p->key_overflow = true;
+                }
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->state = EJ_SCAN;
+            } else if ((size_t)p->key_len + 1u < sizeof(p->key_buf)) {
+                p->key_buf[p->key_len++] = (char)c;
+            } else {
+                p->key_overflow = true;
+            }
+            break;
+
+        case EJ_STR_AUDIO:
+            if (p->esc) {
+                p->esc = false;
+                if (c == '/' && !elevenlabs_feed_b64_char(p, '/')) {
+                    return false;
+                }
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->state = EJ_SCAN;
+                if (!elevenlabs_finish_audio(p)) {
+                    return false;
+                }
+            } else {
+                if (!elevenlabs_feed_b64_char(p, c)) {
+                    return false;
+                }
+            }
+            break;
+
+        case EJ_STR_ERR:
+            if (p->esc) {
+                p->esc = false;
+                if ((size_t)p->val_len + 1u < sizeof(p->err_msg)) {
+                    p->err_msg[p->val_len++] = (char)c;
+                }
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->err_msg[p->val_len] = '\0';
+                p->state = EJ_SCAN;
+            } else if ((size_t)p->val_len + 1u < sizeof(p->err_msg)) {
+                p->err_msg[p->val_len++] = (char)c;
+            }
+            break;
+
+        case EJ_STR_SKIP:
+            if (p->esc) {
+                p->esc = false;
+            } else if (c == '\\') {
+                p->esc = true;
+            } else if (c == '"') {
+                p->state = EJ_SCAN;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+bool muse_tts_elevenlabs_parser_end_msg(muse_tts_elevenlabs_parser_t *p)
+{
+    if (!p || p->aborted) {
+        return false;
+    }
+    if (p->state == EJ_PRIM) {
+        elevenlabs_finish_prim(p);
+    }
+    return elevenlabs_flush_pcm(p);
+}

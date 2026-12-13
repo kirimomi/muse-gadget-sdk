@@ -41,6 +41,9 @@
 #define MUSE_SETTINGS_KEY_CARTESIA_KEY "cartesia_key"
 #define MUSE_SETTINGS_KEY_CARTESIA_VOICE "cartesia_voice"
 #define MUSE_SETTINGS_KEY_CARTESIA_MODEL "cartesia_model"
+#define MUSE_SETTINGS_KEY_ELEVENLABS_KEY "eleven_key"
+#define MUSE_SETTINGS_KEY_ELEVENLABS_VOICE "eleven_voice"
+#define MUSE_SETTINGS_KEY_ELEVENLABS_MODEL "eleven_model"
 /* muse_settings.c's own Wi-Fi network, kept only when Link's isn't there. */
 #define MUSE_SETTINGS_KEY_SSID "ssid"
 #define MUSE_SETTINGS_KEY_PASS "pass"

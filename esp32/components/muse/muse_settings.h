@@ -43,8 +43,10 @@
 #define MUSE_TOKEN_MAX 1023
 #define MUSE_GEMINI_KEY_MAX 128
 #define MUSE_CARTESIA_KEY_MAX 128
+#define MUSE_ELEVENLABS_KEY_MAX 128
 #define MUSE_TTS_VOICE_MAX 31
 #define MUSE_CARTESIA_VOICE_MAX 63
+#define MUSE_ELEVENLABS_VOICE_MAX 63
 #define MUSE_TTS_MODEL_MAX 63
 
 #define MUSE_MIC_GAIN_MAX 36      /* dB; ES7210 PGA, applied in 3 dB steps */
@@ -231,11 +233,13 @@ esp_err_t muse_settings_set_hatch_token(const char *token, bool append);
 typedef enum {
     MUSE_TTS_PROVIDER_GEMINI = 0,
     MUSE_TTS_PROVIDER_CARTESIA = 1,
+    MUSE_TTS_PROVIDER_ELEVENLABS = 2,
 } muse_tts_provider_t;
 
 /* TTS settings (CONFIG_MUSE_GEMINI_TTS): kept in RAM for PSRAM-stack
  * callers and persisted in NVS under MUSE_SETTINGS_NS (wiped on owner change). */
 muse_tts_provider_t muse_settings_tts_provider(void);
+const char *muse_settings_tts_provider_name(muse_tts_provider_t provider);
 esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t provider);
 /* True if the currently selected TTS provider has an API key configured. */
 bool muse_settings_tts_configured(void);
@@ -256,4 +260,12 @@ void muse_settings_cartesia_voice(char out[MUSE_CARTESIA_VOICE_MAX + 1]);
 esp_err_t muse_settings_set_cartesia_voice(const char *voice);
 void muse_settings_cartesia_model(char out[MUSE_TTS_MODEL_MAX + 1]);
 esp_err_t muse_settings_set_cartesia_model(const char *model);
+
+void muse_settings_elevenlabs_key(char out[MUSE_ELEVENLABS_KEY_MAX + 1]);
+size_t muse_settings_elevenlabs_key_len(void);
+esp_err_t muse_settings_set_elevenlabs_key(const char *key);
+void muse_settings_elevenlabs_voice(char out[MUSE_ELEVENLABS_VOICE_MAX + 1]);
+esp_err_t muse_settings_set_elevenlabs_voice(const char *voice);
+void muse_settings_elevenlabs_model(char out[MUSE_TTS_MODEL_MAX + 1]);
+esp_err_t muse_settings_set_elevenlabs_model(const char *model);
 #endif
