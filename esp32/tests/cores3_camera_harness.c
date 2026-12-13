@@ -160,6 +160,23 @@ int fake_close(int fd)
     return 0;
 }
 
+static int corrupt_frames_before_clean;
+static int clean_frames_seen;
+
+/* Textured scanlines; a corrupt frame repeats one scanline over a band. */
+static void fill_frame(uint32_t idx, bool corrupt)
+{
+    size_t row = (size_t)fmt_w * 2;
+    for (int y = 0; y < fmt_h; y++) {
+        for (size_t x = 0; x < row; x++) {
+            buffers[idx][(size_t)y * row + x] = (uint8_t)(x * 7 + y * 13 + (x ^ y));
+        }
+    }
+    for (int y = 101; corrupt && y < 117; y++) {
+        memcpy(&buffers[idx][(size_t)y * row], &buffers[idx][100 * row], row);
+    }
+}
+
 static size_t active_frame_bytes(void)
 {
     size_t bpp = (fmt_pix == V4L2_PIX_FMT_GREY) ? 1 : 2;
@@ -209,6 +226,15 @@ int fake_ioctl(int fd, unsigned long request, void *arg)
         dqbuf_calls++;
         now_us += 62500;   /* 16 fps */
         b->index = (uint32_t)(now_us / 62500) % 2;
+        if (fmt_pix == V4L2_PIX_FMT_YUYV && fmt_h > 120) {
+            bool bad = corrupt_frames_before_clean > 0;
+            if (bad) {
+                corrupt_frames_before_clean--;
+            } else {
+                clean_frames_seen++;
+            }
+            fill_frame(b->index, bad);
+        }
         if (broken_frames_before_good > 0) {
             broken_frames_before_good--;
             b->flags = (broken_frames_before_good % 2 == 0) ? V4L2_BUF_FLAG_ERROR : 0;
@@ -446,6 +472,18 @@ int main(void)
     assert(aligned_allocs == 0);
     assert(strncmp(b64, "/9", 2) == 0 && strlen(b64) == (140000 + 2) / 3 * 4);
     free(b64);
+
+    /* Frames with a repeated-scanline band are skipped for a clean one; a stream
+     * that never sends a clean frame still yields a photo. */
+    corrupt_frames_before_clean = 27;   /* a few past the 1.5 s settle (~24 frames) */
+    clean_frames_seen = 0;
+    assert(capture(&b64, &error));
+    assert(corrupt_frames_before_clean == 0 && clean_frames_seen >= 1);
+    free(b64);
+    corrupt_frames_before_clean = 1000;
+    assert(capture(&b64, &error));
+    free(b64);
+    corrupt_frames_before_clean = 0;
 
     /* Configurable countdown intervals: longer (1000 ms and max 3000 ms) and
      * shorter than SETTLE_US (200 ms and min 100 ms, still settling >= 1.5 s

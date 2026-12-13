@@ -68,8 +68,9 @@ CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
 
 # Built-in GC0308 camera over 8-bit DVP for camera.capture and Photo with voice notes.
 # The ESP32-S3 DVP driver (esp_cam_sensor) allocates a contiguous internal DMA bounce
-# buffer at VIDIOC_STREAMON; 16 KB (two 8192 B halves, exact divisor of 640x480x2)
-# avoids the default 32 KB (30,720 B) contiguous DMA OOM (video->ops->start=0x101).
+# buffer at VIDIOC_STREAMON, copied to the frame buffer by a task half by half; a
+# larger bounce buffer gives that task more slack (frames it still garbles are
+# dropped in cores3_camera.c).
 # Disable the unused SPI camera driver so it doesn't pull SPI_SLAVE_ISR_IN_IRAM.
 CONFIG_MUSE_CORES3_CAMERA=y
 CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=y

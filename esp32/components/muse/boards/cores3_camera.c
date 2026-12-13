@@ -66,6 +66,14 @@
 #define MAX_HEIGHT     480
 static const uint8_t QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20 };
 
+/* The DVP driver copies each half of its internal bounce buffer into the frame
+ * buffer from a task. When that task runs late (PSRAM/flash cache contention,
+ * Wi-Fi, LCD, audio), a half is copied twice or skipped and the frame carries
+ * bands of one scanline repeated. A real scene never repeats a textured
+ * scanline byte for byte, so such a frame is dropped and the next one is used. */
+#define DUP_ROWS_MAX       4   /* repeated textured scanlines tolerated per frame */
+#define MAX_REJECTED       8   /* then keep the frame rather than never shoot */
+
 static const char *TAG = "cores3.camera";
 static i2c_master_bus_handle_t s_bus;
 static int s_fd = -1;
@@ -78,6 +86,37 @@ static jpeg_subsampling_t s_subsampling;
  * that kept failing): its buffers stay and the camera stays off. */
 static bool s_stuck;
 static atomic_int s_countdown;
+
+/* Scanlines identical to the one above them that are not a flat colour. */
+static size_t duplicated_rows(const uint8_t *frame)
+{
+    size_t row = s_frame_bytes / (size_t)s_h, dups = 0;
+    for (int y = 1; y < s_h; y++) {
+        const uint8_t *cur = frame + (size_t)y * row;
+        if (memcmp(cur, cur - row, row) != 0) {
+            continue;
+        }
+        for (size_t i = 1; i < row; i++) {
+            if (cur[i] != cur[0]) {
+                dups++;
+                break;
+            }
+        }
+    }
+    return dups;
+}
+
+/* The frame is written by the CPU (bounce buffer copy), so push dirty lines to
+ * PSRAM first and only then drop the lines: invalidating alone throws away the
+ * newest, still dirty, rows and leaves older frame data in their place. */
+static void sync_frame(uint8_t *frame)
+{
+    (void)esp_cache_msync(frame, s_frame_bytes,
+                          ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    (void)esp_cache_msync(frame, s_frame_bytes,
+                          ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_INVALIDATE |
+                          ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+}
 
 int cores3_camera_countdown(void)
 {
@@ -277,6 +316,7 @@ static esp_err_t grab(struct v4l2_buffer *b)
     int64_t next_tick = until - total_us;
     int next_step = COUNTDOWN_STEPS;
 
+    int rejected = 0;
     for (int frames = 1;; frames++) {
         int64_t now = esp_timer_get_time();
         if (next_step > 0 && now >= next_tick) {
@@ -297,9 +337,16 @@ static esp_err_t grab(struct v4l2_buffer *b)
         }
         bool whole = !(b->flags & V4L2_BUF_FLAG_ERROR) && b->bytesused >= s_frame_bytes;
         if (whole && next_step == 0 && esp_timer_get_time() >= until) {
-            atomic_store(&s_countdown, 0);
-            ESP_LOGI(TAG, "kept frame %d (%u bytes)", frames, (unsigned)b->bytesused);
-            return ESP_OK;
+            sync_frame(s_buf[b->index]);
+            size_t dups = duplicated_rows(s_buf[b->index]);
+            if (dups <= DUP_ROWS_MAX || rejected >= MAX_REJECTED) {
+                atomic_store(&s_countdown, 0);
+                ESP_LOGI(TAG, "kept frame %d (%u bytes, %u repeated rows, %d dropped)", frames,
+                         (unsigned)b->bytesused, (unsigned)dups, rejected);
+                return ESP_OK;
+            }
+            rejected++;
+            ESP_LOGW(TAG, "frame %d has %u repeated rows, trying the next", frames, (unsigned)dups);
         }
         if (ioctl(s_fd, VIDIOC_QBUF, b) != 0) {
             atomic_store(&s_countdown, 0);
@@ -421,12 +468,6 @@ static esp_err_t capture(camera_frame_t *out)
          * buffer before teardown. */
         if (err == ESP_OK) {
             muse_audio_camera_shutter();
-            /* DMA wrote the frame behind the CPU cache; drop stale lines
-             * before reading or bands of the previous frame show through. */
-            (void)esp_cache_msync(s_buf[b.index], s_frame_bytes,
-                                  ESP_CACHE_MSYNC_FLAG_DIR_M2C |
-                                  ESP_CACHE_MSYNC_FLAG_INVALIDATE |
-                                  ESP_CACHE_MSYNC_FLAG_UNALIGNED);
             err = encode(s_buf[b.index], s_frame_bytes, &jpeg, &len);
         }
         if (err == ESP_OK) {

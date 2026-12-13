@@ -234,4 +234,5 @@ int muse_settings_camera_countdown_ms(void);
 #define ESP_CACHE_MSYNC_FLAG_INVALIDATE 1
 #define ESP_CACHE_MSYNC_FLAG_UNALIGNED 2
 #define ESP_CACHE_MSYNC_FLAG_DIR_M2C 8
+#define ESP_CACHE_MSYNC_FLAG_DIR_C2M 4
 static inline int esp_cache_msync(void *a, size_t n, int f) { (void)a; (void)n; (void)f; return 0; }
