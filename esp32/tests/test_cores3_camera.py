@@ -268,7 +268,7 @@ int main(void) {
         self.assertIn("CONFIG_MUSE_CORES3_CAMERA=y", cores3_cfg)
         self.assertIn("CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=y", cores3_cfg)
         self.assertIn("CONFIG_CAM_CTRL_DVP_ENABLE=y", cores3_cfg)
-        self.assertIn("CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=16384", cores3_cfg)
+        self.assertIn("CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=32768", cores3_cfg)
         self.assertIn("CONFIG_CAM_CTRL_DVP_LOG_ENABLE=n", cores3_cfg)
         self.assertIn("CONFIG_CAM_CTRL_SPI_ENABLE=n", cores3_cfg)
         self.assertIn("CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y", cores3_cfg)
