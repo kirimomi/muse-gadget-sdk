@@ -545,6 +545,17 @@ menu "Muse"
             per capture in software. Power rails (AXP2101) and AW9523B enable
             stay off except during capture. Not available on CoreS3 Lite.
 
+    config MUSE_CAMERA_COUNTDOWN_MS
+        int "Default camera countdown interval (ms)"
+        depends on MUSE_CORES3_CAMERA
+        range 100 3000
+        default 500
+        help
+            Default interval in milliseconds (100..3000) between each step of
+            the 3-2-1 photo countdown before shutter on CoreS3, unless
+            overridden in NVS via serial/BLE command
+            camera.countdown_ms=<100..3000>.
+
     config MUSE_CJK_FONT
         bool "Show Chinese, Japanese and Korean in captions"
         depends on MUSE_ENABLED

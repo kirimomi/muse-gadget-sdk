@@ -48,7 +48,8 @@
 static const char *TAG = "muse_photo";
 
 #if CONFIG_MUSE_CORES3_CAMERA
-#define WAIT_MS 6000      /* after the release: 3 s countdown plus capture and JPEG encode */
+#define WAIT_MIN_MS   6000  /* floor: room for default countdown plus capture and JPEG encode */
+#define WAIT_EXTRA_MS 3000  /* capture startup, audio cues and JPEG encode headroom */
 #else
 #define WAIT_MS 3000      /* after the release: a capture takes under a second, start-up included */
 #endif
@@ -114,13 +115,29 @@ void muse_photo_note_begin(bool press)
     s_pending = true;
 }
 
+static uint32_t wait_ms(void)
+{
+#if CONFIG_MUSE_CORES3_CAMERA
+    int step_ms = muse_settings_camera_countdown_ms();
+    if (step_ms < MUSE_CAMERA_COUNTDOWN_MIN_MS) {
+        step_ms = MUSE_CAMERA_COUNTDOWN_MIN_MS;
+    } else if (step_ms > MUSE_CAMERA_COUNTDOWN_MAX_MS) {
+        step_ms = MUSE_CAMERA_COUNTDOWN_MAX_MS;
+    }
+    uint32_t ms = (uint32_t)step_ms * 3u + WAIT_EXTRA_MS;
+    return ms > WAIT_MIN_MS ? ms : WAIT_MIN_MS;
+#else
+    return WAIT_MS;
+#endif
+}
+
 void muse_photo_note_wait(void)
 {
     if (!s_pending) {
         return;
     }
     s_pending = false;
-    if (xSemaphoreTake(s_done, pdMS_TO_TICKS(WAIT_MS)) == pdTRUE) {
+    if (xSemaphoreTake(s_done, pdMS_TO_TICKS(wait_ms())) == pdTRUE) {
         return;
     }
     int taking = PHOTO_TAKING;

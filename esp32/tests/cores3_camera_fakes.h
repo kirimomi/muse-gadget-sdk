@@ -225,3 +225,8 @@ void muse_state_set_asleep(bool asleep);
 void muse_state_set_hint(const char *text);
 void muse_audio_camera_beep(void);
 void muse_audio_camera_shutter(void);
+
+#define MUSE_CAMERA_COUNTDOWN_MIN_MS     100
+#define MUSE_CAMERA_COUNTDOWN_MAX_MS     3000
+#define MUSE_CAMERA_COUNTDOWN_DEFAULT_MS 500
+int muse_settings_camera_countdown_ms(void);

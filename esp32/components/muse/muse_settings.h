@@ -157,6 +157,16 @@ void muse_settings_set_apps_on(bool on);
 bool muse_settings_photo_notes(void);
 void muse_settings_set_photo_notes(bool on);
 #endif
+#if CONFIG_MUSE_CORES3_CAMERA
+#ifndef MUSE_CAMERA_COUNTDOWN_MIN_MS
+#define MUSE_CAMERA_COUNTDOWN_MIN_MS 100
+#define MUSE_CAMERA_COUNTDOWN_MAX_MS 3000
+#define MUSE_CAMERA_COUNTDOWN_DEFAULT_MS 500
+#endif
+/* Camera countdown interval per step (ms, MUSE_CAMERA_COUNTDOWN_MIN_MS..MUSE_CAMERA_COUNTDOWN_MAX_MS). */
+int muse_settings_camera_countdown_ms(void);
+esp_err_t muse_settings_set_camera_countdown_ms(int ms);
+#endif
 
 void muse_settings_wifi(char ssid[MUSE_SSID_MAX + 1], char pass[MUSE_PASS_MAX + 1]);
 void muse_settings_hatch_host(char out[MUSE_HOST_MAX + 1]);

@@ -113,6 +113,9 @@ static int build_status(char *out, size_t len)
 #if CONFIG_MUSE_GEMINI_TTS
                     "\"tts\":%s,\"tts_provider\":\"%s\",\"tts_gain\":%d,"
 #endif
+#if CONFIG_MUSE_CORES3_CAMERA
+                    "\"camera_countdown_ms\":%d,"
+#endif
                     "\"volume\":%d,\"speaker\":%s,\"mic_gain\":%d,\"brightness\":%d,\"sleep\":%d,\"last\":\"%s\"}",
                     s_name, esp_app_get_description()->version, p.battery_pct,
                     muse_settings_wifi_on() ? "true" : "false", wifi_state_name(w.state), ssid_e, w.ip, w.rssi,
@@ -122,6 +125,9 @@ static int build_status(char *out, size_t len)
                     muse_settings_tts_configured() ? "true" : "false",
                     muse_settings_tts_provider_name(muse_settings_tts_provider()),
                     muse_settings_tts_gain_db(),
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+                    muse_settings_camera_countdown_ms(),
 #endif
                     muse_settings_volume(), muse_settings_speaker_on() ? "true" : "false",
                     muse_settings_mic_gain(), muse_settings_brightness(),
@@ -423,6 +429,14 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         esp_err_t err = muse_settings_set_elevenlabs_model(v);
         if (err != ESP_OK) {
             res = err == ESP_ERR_INVALID_ARG ? "error: invalid model" : "error: model not saved";
+        }
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    } else if (!strcmp(cmd, "camera.countdown_ms")) {
+        if (!parse_int(v, MUSE_CAMERA_COUNTDOWN_MIN_MS, MUSE_CAMERA_COUNTDOWN_MAX_MS, &n)) {
+            res = "error: use 100..3000";
+        } else if (muse_settings_set_camera_countdown_ms(n) != ESP_OK) {
+            res = "error: countdown not saved";
         }
 #endif
     } else {

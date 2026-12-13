@@ -79,6 +79,13 @@ static const char *TAG = "muse_settings";
 #define DEFAULT_TTS_GAIN_DB MUSE_TTS_GAIN_DEFAULT
 #endif
 #endif
+#if CONFIG_MUSE_CORES3_CAMERA
+#ifdef CONFIG_MUSE_CAMERA_COUNTDOWN_MS
+#define DEFAULT_CAMERA_COUNTDOWN_MS CONFIG_MUSE_CAMERA_COUNTDOWN_MS
+#else
+#define DEFAULT_CAMERA_COUNTDOWN_MS MUSE_CAMERA_COUNTDOWN_DEFAULT_MS
+#endif
+#endif
 
 static struct {
     uint8_t volume;
@@ -112,6 +119,9 @@ static struct {
     char elevenlabs_voice[MUSE_ELEVENLABS_VOICE_MAX + 1];
     char elevenlabs_model[MUSE_TTS_MODEL_MAX + 1];
 #endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    uint16_t camera_countdown_ms;
+#endif
 } s = {
     .volume = CONFIG_MUSE_DEFAULT_VOLUME,
     .speaker_on = true,
@@ -133,6 +143,9 @@ static struct {
     .cartesia_model = DEFAULT_CARTESIA_MODEL,
     .elevenlabs_voice = DEFAULT_ELEVENLABS_VOICE,
     .elevenlabs_model = DEFAULT_ELEVENLABS_MODEL,
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    .camera_countdown_ms = DEFAULT_CAMERA_COUNTDOWN_MS,
 #endif
 };
 
@@ -375,6 +388,15 @@ esp_err_t muse_settings_init(void)
         strlcpy(s.elevenlabs_model, DEFAULT_ELEVENLABS_MODEL, sizeof(s.elevenlabs_model));
     }
 #endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    uint16_t cd_ms = DEFAULT_CAMERA_COUNTDOWN_MS;
+    if (nvs_get_u16(s_nvs, MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS, &cd_ms) == ESP_OK &&
+        cd_ms >= MUSE_CAMERA_COUNTDOWN_MIN_MS && cd_ms <= MUSE_CAMERA_COUNTDOWN_MAX_MS) {
+        s.camera_countdown_ms = cd_ms;
+    } else {
+        s.camera_countdown_ms = DEFAULT_CAMERA_COUNTDOWN_MS;
+    }
+#endif
 
     s.volume = clampi(s.volume, 0, 100);
     s.mic_gain = clampi(s.mic_gain, 0, MUSE_MIC_GAIN_MAX);
@@ -388,6 +410,9 @@ esp_err_t muse_settings_init(void)
              s.gemini_key[0] ? "key set" : "no key", s.tts_voice, s.tts_model,
              s.cartesia_key[0] ? "key set" : "no key", s.cartesia_voice, s.cartesia_model,
              s.elevenlabs_key[0] ? "key set" : "no key", s.elevenlabs_voice, s.elevenlabs_model);
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    ESP_LOGI(TAG, "camera countdown %u ms", (unsigned)s.camera_countdown_ms);
 #endif
     return ESP_OK;
 }
@@ -900,6 +925,56 @@ void muse_settings_set_photo_notes(bool on)
     } else {
         erase_key(MUSE_SETTINGS_KEY_PHOTO_NOTES);
     }
+}
+#endif
+
+#if CONFIG_MUSE_CORES3_CAMERA
+int muse_settings_camera_countdown_ms(void)
+{
+    uint16_t ms;
+    if (s_lock) {
+        LOCKED(ms = s.camera_countdown_ms);
+    } else {
+        ms = s.camera_countdown_ms;
+    }
+    return (ms >= MUSE_CAMERA_COUNTDOWN_MIN_MS && ms <= MUSE_CAMERA_COUNTDOWN_MAX_MS)
+               ? (int)ms
+               : DEFAULT_CAMERA_COUNTDOWN_MS;
+}
+
+esp_err_t muse_settings_set_camera_countdown_ms(int ms)
+{
+    if (ms < MUSE_CAMERA_COUNTDOWN_MIN_MS || ms > MUSE_CAMERA_COUNTDOWN_MAX_MS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        if (ms == DEFAULT_CAMERA_COUNTDOWN_MS) {
+            err = nvs_erase_key(s_nvs, MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                err = ESP_OK;
+            } else if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+        } else {
+            err = nvs_set_u16(s_nvs, MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS, (uint16_t)ms);
+            if (err == ESP_ERR_NVS_REMOVE_FAILED) {
+                err = ESP_OK;
+            }
+            if (err == ESP_OK) {
+                err = nvs_commit(s_nvs);
+            }
+        }
+        if (err == ESP_OK) {
+            s.camera_countdown_ms = (uint16_t)ms;
+        }
+    });
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "camera countdown not saved: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "camera countdown -> %d ms", ms);
+    }
+    return err;
 }
 #endif
 
@@ -1447,6 +1522,9 @@ void muse_settings_forget_owner(void)
             memset(s.elevenlabs_key, 0, sizeof(s.elevenlabs_key));
             strlcpy(s.elevenlabs_voice, DEFAULT_ELEVENLABS_VOICE, sizeof(s.elevenlabs_voice));
             strlcpy(s.elevenlabs_model, DEFAULT_ELEVENLABS_MODEL, sizeof(s.elevenlabs_model));
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+            s.camera_countdown_ms = DEFAULT_CAMERA_COUNTDOWN_MS;
 #endif
         });
     }

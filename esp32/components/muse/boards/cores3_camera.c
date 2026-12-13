@@ -48,16 +48,15 @@
 #include "linux/videodev2.h"
 #include "mbedtls/base64.h"
 #include "muse_audio.h"
+#include "muse_settings.h"
 #include "muse_state.h"
 
 #define BUFFERS            2
 #define WAKE_MS            100      /* AXP2101 rails + AW9523B enable + GC0308 settle (matches bsp_camera.c) */
 #define SETTLE_US          1500000  /* minimum auto exposure and white balance settle */
 #define COUNTDOWN_STEPS    3        /* 3, 2, 1 before shutter */
-#define COUNTDOWN_STEP_US  1000000  /* 1 s per countdown step */
-#define COUNTDOWN_TOTAL_US (COUNTDOWN_STEPS * COUNTDOWN_STEP_US)
 #define FRAME_WAIT_S       2        /* a stream that stops sending frames */
-#define GRAB_LIMIT_US      (COUNTDOWN_TOTAL_US + 3000000)   /* one that sends only broken ones */
+#define GRAB_HEADROOM_US   3000000  /* extra budget for a stream that sends broken frames */
 /* The JPEG has to fit in this: a 380 KB one, about 510 KB as base64, made
  * Muse time out. */
 #define JPEG_MAX_BYTES (150 * 1024)
@@ -92,6 +91,18 @@ static const char *countdown_hint(int step)
     case 1: return "TAKING A PHOTO 1";
     default: return "TAKING A PHOTO";
     }
+}
+
+static int countdown_step_ms(void)
+{
+    int ms = muse_settings_camera_countdown_ms();
+    if (ms < MUSE_CAMERA_COUNTDOWN_MIN_MS) {
+        return MUSE_CAMERA_COUNTDOWN_MIN_MS;
+    }
+    if (ms > MUSE_CAMERA_COUNTDOWN_MAX_MS) {
+        return MUSE_CAMERA_COUNTDOWN_MAX_MS;
+    }
+    return ms;
 }
 
 static void announce_countdown(int step)
@@ -253,9 +264,16 @@ static esp_err_t grab(struct v4l2_buffer *b)
         return ESP_FAIL;
     }
 
+    int64_t step_us = (int64_t)countdown_step_ms() * 1000;
+    int64_t total_us = COUNTDOWN_STEPS * step_us;
+    int64_t min_wait_us = total_us > SETTLE_US ? total_us : SETTLE_US;
+    int64_t grab_limit_us = min_wait_us + GRAB_HEADROOM_US;
+
     int64_t start = esp_timer_get_time();
-    int64_t until = start + (COUNTDOWN_TOTAL_US > SETTLE_US ? COUNTDOWN_TOTAL_US : SETTLE_US);
-    int64_t next_tick = start;
+    int64_t until = start + min_wait_us;
+    /* When total countdown is shorter than AEC/AWB settle, finish settling
+     * before starting 3-2-1 so the shutter follows step 1 by one step_us. */
+    int64_t next_tick = until - total_us;
     int next_step = COUNTDOWN_STEPS;
 
     for (int frames = 1;; frames++) {
@@ -263,12 +281,12 @@ static esp_err_t grab(struct v4l2_buffer *b)
         if (next_step > 0 && now >= next_tick) {
             announce_countdown(next_step);
             next_step--;
-            next_tick = now + COUNTDOWN_STEP_US;
+            next_tick = now + step_us;
             if (next_step == 0 && next_tick > until) {
                 until = next_tick;
             }
         }
-        if (ioctl(s_fd, VIDIOC_DQBUF, b) != 0 || esp_timer_get_time() - start > GRAB_LIMIT_US) {
+        if (ioctl(s_fd, VIDIOC_DQBUF, b) != 0 || esp_timer_get_time() - start > grab_limit_us) {
             atomic_store(&s_countdown, 0);
             return ESP_ERR_TIMEOUT;
         }

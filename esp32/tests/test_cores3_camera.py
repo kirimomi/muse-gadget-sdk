@@ -61,6 +61,7 @@ HEADERS = (
     "linux/videodev2.h",
     "mbedtls/base64.h",
     "muse_audio.h",
+    "muse_settings.h",
     "muse_state.h",
     "sys/ioctl.h",
     "sys/mman.h",
@@ -164,11 +165,13 @@ static bool s_attached;
 static uint32_t s_attached_note;
 static int s_captures;
 static int s_countdown;
+static int s_countdown_ms = 500;
 static TickType_t s_last_wait_ticks;
 static char *s_jpeg;
 static size_t s_jpeg_len;
 
 bool muse_settings_photo_notes(void) { return true; }
+int muse_settings_camera_countdown_ms(void) { return s_countdown_ms; }
 uint32_t muse_chat_note_id(void) { return 42; }
 bool muse_chat_attach_jpeg(char *b64, size_t len, uint32_t note) {
     s_attached = true;
@@ -216,9 +219,17 @@ int main(void) {
     muse_photo_note_begin(true);
     muse_photo_note_wait();
     assert(s_captures == 1 && s_attached && s_attached_note == 42);
-    assert(s_last_wait_ticks >= 6000);   /* room for 3 s countdown + capture + encode */
+    assert(s_last_wait_ticks == 6000);   /* floor for default countdown + capture + encode */
     assert(strcmp(s_jpeg, "/9j/AA==") == 0 && s_jpeg_len == 8);
     assert(strcmp(muse_photo_note_label(), "PHOTO TAKEN") == 0);
+    free(s_jpeg);
+
+    /* Longer configured countdown (3000 ms -> 9 s total) scales wait timeout. */
+    s_countdown_ms = 3000;
+    s_attached = false;
+    muse_photo_note_begin(true);
+    muse_photo_note_wait();
+    assert(s_captures == 2 && s_attached && s_last_wait_ticks == 12000);
     free(s_jpeg);
     printf("ok\\n");
     return 0;
@@ -274,6 +285,9 @@ int main(void) {
         kconfig = (MUSE / "Kconfig").read_text()
         self.assertIn("config MUSE_CORES3_CAMERA", kconfig)
         self.assertIn("depends on MUSE_BOARD_M5STACK_CORES3 && SPIRAM", kconfig)
+        self.assertIn("config MUSE_CAMERA_COUNTDOWN_MS", kconfig)
+        self.assertIn("range 100 3000", kconfig)
+        self.assertIn("default 500", kconfig)
 
         cmake = (MUSE / "CMakeLists.txt").read_text()
         self.assertIn("boards/cores3_camera.c", cmake)
@@ -483,6 +497,437 @@ int main(void)
                     str(MUSE / "muse_audio_dma.c"),
                     str(MUSE / "muse_spk_dsp.c"),
                     "-lm",
+                    "-o", str(binary),
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            proc = subprocess.run([str(binary)], capture_output=True, env=ENV)
+            self.assertEqual((proc.returncode, proc.stdout), (0, b"ok\n"), proc.stderr.decode())
+
+    def test_camera_countdown_settings_nvs(self) -> None:
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        if not cc or shutil.which(cc[0]) is None:
+            self.skipTest("C compiler not available")
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_ARG 0x102
+#define ESP_ERR_INVALID_SIZE 0x104
+#define ESP_ERR_NVS_NO_FREE_PAGES 0x110d
+#define ESP_ERR_NVS_NEW_VERSION_FOUND 0x1110
+#define ESP_ERR_NVS_NOT_FOUND 0x1102
+#define ESP_ERR_NVS_REMOVE_FAILED 0x1108
+static const char *esp_err_to_name(esp_err_t e) { (void)e; return "err"; }
+#define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
+#define ESP_LOGI(tag, fmt, ...) ((void)(tag))
+#define ESP_LOGW(tag, fmt, ...) ((void)(tag))
+#define ESP_LOGE(tag, fmt, ...) ((void)(tag))
+
+typedef void *SemaphoreHandle_t;
+typedef uint32_t TickType_t;
+#define portMAX_DELAY 0xffffffffu
+#define pdTRUE 1
+static int s_mutex_dummy;
+static SemaphoreHandle_t xSemaphoreCreateMutex(void) { return &s_mutex_dummy; }
+static int xSemaphoreTake(SemaphoreHandle_t m, TickType_t t) { (void)m; (void)t; return pdTRUE; }
+static int xSemaphoreGive(SemaphoreHandle_t m) { (void)m; return pdTRUE; }
+
+typedef uint32_t nvs_handle_t;
+typedef enum { NVS_READONLY, NVS_READWRITE } nvs_open_mode_t;
+
+typedef struct {
+    char key[32];
+    uint16_t u16;
+    uint8_t u8;
+    char str[256];
+    int kind; /* 1=u8, 2=u16, 3=str */
+} kv_t;
+static kv_t store[32];
+static size_t store_n;
+static esp_err_t s_nvs_write_err = ESP_OK;
+static esp_err_t s_nvs_commit_err = ESP_OK;
+
+static kv_t *find_kv(const char *k) {
+    for (size_t i = 0; i < store_n; i++) {
+        if (strcmp(store[i].key, k) == 0) return &store[i];
+    }
+    return NULL;
+}
+static kv_t *upsert_kv(const char *k) {
+    kv_t *e = find_kv(k);
+    if (!e) {
+        assert(store_n < sizeof(store) / sizeof(store[0]));
+        e = &store[store_n++];
+        memset(e, 0, sizeof(*e));
+        strncpy(e->key, k, sizeof(e->key) - 1);
+    }
+    return e;
+}
+
+static esp_err_t nvs_flash_init(void) { return ESP_OK; }
+static esp_err_t nvs_flash_erase(void) { store_n = 0; return ESP_OK; }
+static esp_err_t nvs_open(const char *ns, nvs_open_mode_t m, nvs_handle_t *h) {
+    (void)ns; (void)m; *h = 1; return ESP_OK;
+}
+static void nvs_close(nvs_handle_t h) { (void)h; }
+static esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return s_nvs_commit_err; }
+static esp_err_t nvs_get_u8(nvs_handle_t h, const char *k, uint8_t *v) {
+    (void)h; kv_t *e = find_kv(k); if (!e || e->kind != 1) return ESP_ERR_NVS_NOT_FOUND; *v = e->u8; return ESP_OK;
+}
+static esp_err_t nvs_set_u8(nvs_handle_t h, const char *k, uint8_t v) {
+    (void)h; kv_t *e = upsert_kv(k); e->kind = 1; e->u8 = v; return ESP_OK;
+}
+static esp_err_t nvs_get_u16(nvs_handle_t h, const char *k, uint16_t *v) {
+    (void)h; kv_t *e = find_kv(k); if (!e || e->kind != 2) return ESP_ERR_NVS_NOT_FOUND; *v = e->u16; return ESP_OK;
+}
+static esp_err_t nvs_set_u16(nvs_handle_t h, const char *k, uint16_t v) {
+    (void)h;
+    if (s_nvs_write_err != ESP_OK && s_nvs_write_err != ESP_ERR_NVS_REMOVE_FAILED) {
+        return s_nvs_write_err;
+    }
+    kv_t *e = upsert_kv(k);
+    e->kind = 2;
+    e->u16 = v;
+    return s_nvs_write_err;
+}
+static esp_err_t nvs_get_str(nvs_handle_t h, const char *k, char *out, size_t *len) {
+    (void)h; kv_t *e = find_kv(k); if (!e || e->kind != 3) return ESP_ERR_NVS_NOT_FOUND;
+    size_t need = strlen(e->str) + 1;
+    if (!out) { *len = need; return ESP_OK; }
+    if (*len < need) return ESP_ERR_INVALID_SIZE;
+    memcpy(out, e->str, need); *len = need; return ESP_OK;
+}
+static esp_err_t nvs_set_str(nvs_handle_t h, const char *k, const char *v) {
+    (void)h; kv_t *e = upsert_kv(k); e->kind = 3; strncpy(e->str, v, sizeof(e->str) - 1); return ESP_OK;
+}
+static esp_err_t nvs_erase_key(nvs_handle_t h, const char *k) {
+    (void)h;
+    for (size_t i = 0; i < store_n; i++) {
+        if (strcmp(store[i].key, k) == 0) {
+            store[i] = store[--store_n];
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NVS_NOT_FOUND;
+}
+
+static bool muse_link_wifi_get(char *s, char *p) { (void)s; (void)p; return false; }
+static bool muse_link_wifi_set(const char *s, const char *p) { (void)s; (void)p; return false; }
+
+#include "host_compat.h"
+#include "muse_settings.c"
+
+int main(void)
+{
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == MUSE_CAMERA_COUNTDOWN_DEFAULT_MS);
+    assert(muse_settings_camera_countdown_ms() == 500);
+    assert(find_kv(MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS) == NULL);
+
+    /* Invalid values rejected without mutating state or NVS */
+    assert(muse_settings_set_camera_countdown_ms(-100) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_camera_countdown_ms(0) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_camera_countdown_ms(99) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_camera_countdown_ms(3001) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_camera_countdown_ms(9999) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_camera_countdown_ms() == 500);
+    assert(find_kv(MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS) == NULL);
+
+    /* Minimum 100 ms persists in NVS and survives reload */
+    assert(muse_settings_set_camera_countdown_ms(100) == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 100);
+    assert(find_kv(MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS) != NULL);
+    assert(find_kv(MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS)->u16 == 100);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 100);
+
+    /* Maximum 3000 ms persists in NVS and survives reload */
+    assert(muse_settings_set_camera_countdown_ms(3000) == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 3000);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 3000);
+
+    /* ESP_ERR_NVS_REMOVE_FAILED is treated as success (new value written) */
+    s_nvs_write_err = ESP_ERR_NVS_REMOVE_FAILED;
+    assert(muse_settings_set_camera_countdown_ms(1250) == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 1250);
+    s_nvs_write_err = ESP_OK;
+
+    /* NVS write/commit failures return error without mutating RAM */
+    s_nvs_write_err = ESP_FAIL;
+    assert(muse_settings_set_camera_countdown_ms(800) == ESP_FAIL);
+    assert(muse_settings_camera_countdown_ms() == 1250);
+    s_nvs_write_err = ESP_OK;
+
+    s_nvs_commit_err = ESP_FAIL;
+    assert(muse_settings_set_camera_countdown_ms(800) == ESP_FAIL);
+    assert(muse_settings_camera_countdown_ms() == 1250);
+    s_nvs_commit_err = ESP_OK;
+
+    /* Setting back to default 500 ms erases NVS entry and reloads as 500 */
+    assert(muse_settings_set_camera_countdown_ms(500) == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 500);
+    assert(find_kv(MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS) == NULL);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 500);
+
+    /* Out-of-range value stored in NVS falls back to default 500 ms on boot */
+    assert(nvs_set_u16(1, MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS, 50) == ESP_OK);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 500);
+
+    assert(nvs_set_u16(1, MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS, 5000) == ESP_OK);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 500);
+
+    /* Owner wipe resets RAM value back to default 500 ms */
+    assert(muse_settings_set_camera_countdown_ms(2000) == ESP_OK);
+    assert(muse_settings_camera_countdown_ms() == 2000);
+    muse_settings_forget_owner();
+    assert(muse_settings_camera_countdown_ms() == 500);
+
+    printf("ok\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "sdkconfig.h").write_text(
+                "#define CONFIG_MUSE_CORES3_CAMERA 1\n"
+                "#define CONFIG_MUSE_DEFAULT_VOLUME 80\n"
+            )
+            for name in (
+                "esp_err.h", "esp_log.h", "freertos/FreeRTOS.h",
+                "freertos/semphr.h", "nvs.h", "nvs_flash.h", "muse_link.h",
+            ):
+                (out / name).parent.mkdir(parents=True, exist_ok=True)
+                (out / name).write_text("/* stub */\n")
+            src = out / "countdown_settings_harness.c"
+            binary = out / "countdown_settings_harness"
+            src.write_text(harness)
+            proc = subprocess.run(
+                [
+                    *cc,
+                    "-std=gnu11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-unused-function",
+                    *SANITIZE,
+                    "-I", str(out),
+                    "-I", str(TESTS),
+                    "-I", str(MUSE),
+                    str(src),
+                    "-o", str(binary),
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            proc = subprocess.run([str(binary)], capture_output=True, env=ENV)
+            self.assertEqual((proc.returncode, proc.stdout), (0, b"ok\n"), proc.stderr.decode())
+
+    def test_ble_and_serial_camera_countdown_command_and_status(self) -> None:
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        if not cc or shutil.which(cc[0]) is None:
+            self.skipTest("C compiler not available")
+        ble_src = (MUSE / "muse_ble.c").read_text()
+
+        def block(text: str, start: str, end: str) -> str:
+            i = text.index(start)
+            return text[i:text.index(end, i)]
+
+        status_block = block(ble_src, "static void json_str(", "\n/* The user's setup window")
+        cmd_block = block(ble_src, "static bool s_token_parts;", "\n/* Lines run one at a time")
+
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "muse_ble_gate.h"
+#include "muse_line_origin.h"
+
+#define CONFIG_MUSE_CORES3_CAMERA 1
+#define CONFIG_MUSE_GEMINI_TTS 0
+#define CONFIG_MUSE_BOARD_WXM_WG1200 0
+#define CONFIG_MUSE_MOTION_GESTURES 0
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_ARG 0x102
+#define ESP_ERR_INVALID_SIZE 0x104
+#define MUSE_SSID_MAX 32
+#define MUSE_PASS_MAX 64
+#define MUSE_HOST_MAX 63
+#define MUSE_VM_MAX 63
+#define MUSE_TOKEN_MAX 1023
+#define MUSE_MIC_GAIN_MAX 36
+#define MUSE_CAMERA_COUNTDOWN_MIN_MS 100
+#define MUSE_CAMERA_COUNTDOWN_MAX_MS 3000
+#define MUSE_CAMERA_COUNTDOWN_DEFAULT_MS 500
+#define MUSE_VOL_BY_PHONE 1
+#define MUSE_BIG_CAPS 0
+#define ESP_LOGI(tag, fmt, ...) ((void)(tag), (void)snprintf(NULL, 0, fmt, __VA_ARGS__))
+static const char *TAG = "muse_ble";
+static const char *s_name = "MuseGadget-TEST";
+static void *heap_caps_calloc(size_t n, size_t size, int caps) { (void)caps; return calloc(n, size); }
+static void heap_caps_free(void *p) { free(p); }
+static void mbedtls_platform_zeroize(void *p, size_t n) { memset(p, 0, n); }
+static void muse_state_poke(void) {}
+#define BLE_HS_CONN_HANDLE_NONE 0xffff
+struct os_mbuf;
+static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE, s_status_handle;
+static struct os_mbuf *ble_hs_mbuf_from_flat(const void *d, uint16_t n) { (void)d; (void)n; return NULL; }
+static int ble_gatts_notify_custom(uint16_t c, uint16_t h, struct os_mbuf *om) { (void)c; (void)h; (void)om; return 0; }
+static char s_last[64];
+static bool set_up(void) { return true; } /* already set up: proves camera.countdown_ms works over BLE outside setup window */
+static volatile int64_t s_window_until_us;
+static int64_t esp_timer_get_time(void) { return 5000000; }
+static bool muse_ble_setup_window_open(void) { return false; }
+
+typedef struct { int state; char ssid[MUSE_SSID_MAX + 1]; char ip[16]; int rssi; } muse_wifi_status_t;
+typedef struct { int state; } muse_hatch_status_t;
+typedef struct { int battery_pct; } muse_power_t;
+typedef struct { const char *version; } esp_app_desc_t;
+static const esp_app_desc_t s_app_desc = { "1.0.0-test" };
+static const esp_app_desc_t *esp_app_get_description(void) { return &s_app_desc; }
+static void muse_wifi_status(muse_wifi_status_t *w) { memset(w, 0, sizeof(*w)); strcpy(w->ip, "127.0.0.1"); }
+static void muse_hatch_status(muse_hatch_status_t *h) { h->state = 0; }
+static muse_power_t muse_state_power(void) { muse_power_t p = { 90 }; return p; }
+static const char *wifi_state_name(int s) { (void)s; return "connected"; }
+static const char *muse_hatch_state_name(int s) { (void)s; return "ready"; }
+static bool muse_link_hatch_linked(void) { return true; }
+static int muse_link_state(void) { return 0; }
+static const char *muse_link_state_name(int s) { (void)s; return "ok"; }
+static bool muse_settings_wifi_on(void) { return true; }
+static void muse_settings_hatch_host(char out[MUSE_HOST_MAX + 1]) { strcpy(out, "hatch.metaaivm.com"); }
+static void muse_settings_hatch_vm(char out[MUSE_VM_MAX + 1]) { out[0] = '\0'; }
+static size_t muse_settings_hatch_token_len(void) { return 1; }
+static int muse_settings_volume(void) { return 80; }
+static bool muse_settings_speaker_on(void) { return true; }
+static int muse_settings_mic_gain(void) { return 30; }
+static int muse_settings_brightness(void) { return 100; }
+static int muse_settings_sleep_s(void) { return 120; }
+static void muse_settings_set_wifi_on(bool on) { (void)on; }
+static void muse_settings_set_wifi(const char *s, const char *p) { (void)s; (void)p; }
+static void muse_wifi_forget(const char *s) { (void)s; }
+static bool muse_settings_set_hatch_host(const char *h) { (void)h; return true; }
+static void muse_settings_set_hatch_vm(const char *v) { (void)v; }
+static esp_err_t muse_settings_set_hatch_token(const char *t, bool a) { (void)t; (void)a; return ESP_OK; }
+static void muse_hatch_test(void) {}
+static void muse_voice_request_loopback(void) {}
+static void muse_settings_set_volume_by(int v, int by) { (void)v; (void)by; }
+static void muse_settings_set_speaker_on_by(int v, int by) { (void)v; (void)by; }
+static void muse_settings_set_mic_gain(int v) { (void)v; }
+static void muse_settings_set_brightness(int v) { (void)v; }
+static void muse_settings_set_sleep_s(int v) { (void)v; }
+
+static int s_countdown_ms = MUSE_CAMERA_COUNTDOWN_DEFAULT_MS;
+static esp_err_t s_save_err = ESP_OK;
+static int muse_settings_camera_countdown_ms(void) { return s_countdown_ms; }
+static esp_err_t muse_settings_set_camera_countdown_ms(int ms) {
+    if (s_save_err != ESP_OK) return s_save_err;
+    s_countdown_ms = ms;
+    return ESP_OK;
+}
+""" + status_block + "\n" + cmd_block + r"""
+static void send(const char *line, muse_line_origin_t origin) {
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", line);
+    run_command(buf, origin);
+}
+
+int main(void) {
+    char status[512];
+
+    /* Gate check: non-provisioning preference, allowed over BLE even when set up */
+    assert(!muse_ble_gate_is_provisioning("camera.countdown_ms"));
+    assert(muse_ble_gate_allows("camera.countdown_ms", true, false, 5000000, 0));
+
+    build_status(status, sizeof(status));
+    assert(strstr(status, "\"camera_countdown_ms\":500") != NULL);
+
+    /* Wired USB serial: boundary and typical values */
+    send("camera.countdown_ms=100", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "camera.countdown_ms: ok") == 0 && s_countdown_ms == 100);
+    build_status(status, sizeof(status));
+    assert(strstr(status, "\"camera_countdown_ms\":100") != NULL);
+
+    send("camera.countdown_ms=1500", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "camera.countdown_ms: ok") == 0 && s_countdown_ms == 1500);
+
+    /* Wireless BLE (already set up, outside setup window): allowed */
+    send("camera.countdown_ms=3000", MUSE_LINE_WIRELESS);
+    assert(strcmp(s_last, "camera.countdown_ms: ok") == 0 && s_countdown_ms == 3000);
+    build_status(status, sizeof(status));
+    assert(strstr(status, "\"camera_countdown_ms\":3000") != NULL);
+
+    /* Invalid values rejected without mutating saved countdown */
+    const char *bad[] = {
+        "camera.countdown_ms=99",
+        "camera.countdown_ms=3001",
+        "camera.countdown_ms=0",
+        "camera.countdown_ms=-500",
+        "camera.countdown_ms=abc",
+        "camera.countdown_ms=500ms",
+        "camera.countdown_ms=",
+        "camera.countdown_ms",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        send(bad[i], MUSE_LINE_WIRED);
+        assert(strcmp(s_last, "camera.countdown_ms: error: use 100..3000") == 0);
+        assert(s_countdown_ms == 3000);
+        send(bad[i], MUSE_LINE_WIRELESS);
+        assert(strcmp(s_last, "camera.countdown_ms: error: use 100..3000") == 0);
+        assert(s_countdown_ms == 3000);
+    }
+
+    /* NVS save failure reported cleanly */
+    s_save_err = ESP_FAIL;
+    send("camera.countdown_ms=500", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "camera.countdown_ms: error: countdown not saved") == 0);
+    assert(s_countdown_ms == 3000);
+
+    printf("ok\n");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            src = out / "ble_countdown_harness.c"
+            binary = out / "ble_countdown_harness"
+            src.write_text(harness)
+            proc = subprocess.run(
+                [
+                    *cc,
+                    "-std=gnu11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-unused-function",
+                    *SANITIZE,
+                    "-include", str(TESTS / "host_compat.h"),
+                    "-I", str(MUSE),
+                    str(src),
+                    str(MUSE / "muse_ble_gate.c"),
                     "-o", str(binary),
                 ],
                 text=True,

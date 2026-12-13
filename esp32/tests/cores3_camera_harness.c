@@ -56,6 +56,12 @@ static int beep_countdown[8];
 static int64_t beep_times[8];
 static int64_t shutter_time;
 static bool shutter_before_encode;
+static int configured_countdown_ms = MUSE_CAMERA_COUNTDOWN_DEFAULT_MS;
+
+int muse_settings_camera_countdown_ms(void)
+{
+    return configured_countdown_ms;
+}
 
 /* 16-byte aligned frame storage (+16 bytes for unaligned offset testing). */
 static alignas(16) uint8_t buffers[2][MAX_W * MAX_H * 2 + 16];
@@ -418,14 +424,14 @@ int main(void)
     assert(cues == 0 && beeps == 0 && shutters == 0);
     fmt_pix = V4L2_PIX_FMT_YUYV;
 
-    /* Normal 640x480 YUYV capture: 3-2-1 countdown + beeps + shutter, drops broken
-     * frames, settles >= 3s (> 1.5s AEC/AWB settle), steps quality 90->80->70. */
+    /* Normal 640x480 YUYV capture: 3-2-1 countdown (0.5s steps) + beeps + shutter,
+     * drops broken frames, settles >= 1.5s (AEC/AWB settle), steps quality 90->80->70. */
     broken_frames_before_good = 4;
     jpeg_len_at_quality_ten = 20000;
     deinit_busy_retries = 3;   /* simulate shared I2C bus contention during deinit */
     int64_t start = now_us;
     assert(capture(&b64, &error));
-    assert(now_us - start >= 3100000);   /* 100ms wake + >=3000ms countdown */
+    assert(now_us - start >= 1600000);   /* 100ms wake + >=1500ms countdown */
     assert(last_quality == 70 && last_src_type == JPEG_PIXEL_FORMAT_YCbYCr && last_subsampling == JPEG_SUBSAMPLE_420);
     assert(deinit_busy_retries == 0 && !screen_asleep);
     assert(cues == 4 && beeps == 3 && shutters == 1 && shutter_before_encode);
@@ -434,12 +440,72 @@ int main(void)
     assert(strcmp(hint_log[2], "TAKING A PHOTO 1") == 0 && hint_countdown[2] == 1);
     assert(strcmp(hint_log[3], "PHOTO TAKEN") == 0 && hint_countdown[3] == 0);
     assert(beep_countdown[0] == 3 && beep_countdown[1] == 2 && beep_countdown[2] == 1);
-    assert(beep_times[1] - beep_times[0] >= 1000000);
-    assert(beep_times[2] - beep_times[1] >= 1000000);
-    assert(shutter_time - beep_times[2] >= 1000000);
+    assert(beep_times[1] - beep_times[0] >= 500000 && beep_times[1] - beep_times[0] < 1000000);
+    assert(beep_times[2] - beep_times[1] >= 500000 && beep_times[2] - beep_times[1] < 1000000);
+    assert(shutter_time - beep_times[2] >= 500000 && shutter_time - beep_times[2] < 1000000);
     assert(aligned_allocs == 0);
     assert(strncmp(b64, "/9", 2) == 0 && strlen(b64) == (140000 + 2) / 3 * 4);
     free(b64);
+
+    /* Configurable countdown intervals: longer (1000 ms and max 3000 ms) and
+     * shorter than SETTLE_US (200 ms and min 100 ms, still settling >= 1.5 s
+     * while keeping evenly spaced 3-2-1-shutter intervals). */
+    jpeg_len_at_quality_ten = 10000;
+    configured_countdown_ms = 1000;
+    start = now_us;
+    assert(capture(&b64, &error));
+    assert(now_us - start >= 3100000);
+    assert(cues == 4 && beeps == 3 && shutters == 1);
+    assert(beep_times[1] - beep_times[0] >= 1000000 && beep_times[1] - beep_times[0] < 1200000);
+    assert(beep_times[2] - beep_times[1] >= 1000000 && beep_times[2] - beep_times[1] < 1200000);
+    assert(shutter_time - beep_times[2] >= 1000000 && shutter_time - beep_times[2] < 1200000);
+    free(b64);
+
+    configured_countdown_ms = 3000;
+    start = now_us;
+    assert(capture(&b64, &error));
+    assert(now_us - start >= 9100000);
+    assert(cues == 4 && beeps == 3 && shutters == 1);
+    assert(beep_times[1] - beep_times[0] >= 3000000 && beep_times[1] - beep_times[0] < 3200000);
+    assert(beep_times[2] - beep_times[1] >= 3000000 && beep_times[2] - beep_times[1] < 3200000);
+    assert(shutter_time - beep_times[2] >= 3000000 && shutter_time - beep_times[2] < 3200000);
+    free(b64);
+
+    configured_countdown_ms = 200;
+    start = now_us;
+    assert(capture(&b64, &error));
+    assert(now_us - start >= 1600000);   /* AEC/AWB still settles >= 1.5 s */
+    assert(cues == 4 && beeps == 3 && shutters == 1);
+    assert(beep_times[1] - beep_times[0] >= 200000 && beep_times[1] - beep_times[0] < 400000);
+    assert(beep_times[2] - beep_times[1] >= 200000 && beep_times[2] - beep_times[1] < 400000);
+    assert(shutter_time - beep_times[2] >= 200000 && shutter_time - beep_times[2] < 400000);
+    free(b64);
+
+    configured_countdown_ms = 100;
+    start = now_us;
+    assert(capture(&b64, &error));
+    assert(now_us - start >= 1600000);   /* AEC/AWB still settles >= 1.5 s */
+    assert(cues == 4 && beeps == 3 && shutters == 1);
+    assert(beep_times[1] - beep_times[0] >= 100000 && beep_times[1] - beep_times[0] < 300000);
+    assert(beep_times[2] - beep_times[1] >= 100000 && beep_times[2] - beep_times[1] < 300000);
+    assert(shutter_time - beep_times[2] >= 100000 && shutter_time - beep_times[2] < 300000);
+    free(b64);
+
+    /* Out-of-range values from settings are clamped defensively to 100..3000 ms. */
+    configured_countdown_ms = 0;
+    start = now_us;
+    assert(capture(&b64, &error));
+    assert(now_us - start >= 1600000);
+    assert(beep_times[1] - beep_times[0] >= 100000 && beep_times[1] - beep_times[0] < 300000);
+    free(b64);
+
+    configured_countdown_ms = 99999;
+    start = now_us;
+    assert(capture(&b64, &error));
+    assert(beep_times[1] - beep_times[0] >= 3000000 && beep_times[1] - beep_times[0] < 3200000);
+    free(b64);
+
+    configured_countdown_ms = MUSE_CAMERA_COUNTDOWN_DEFAULT_MS;
 
     /* Unaligned MMAP buffer falls back to 16-byte aligned copy and frees it. */
     unaligned_mmap = true;
