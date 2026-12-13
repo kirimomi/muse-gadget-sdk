@@ -83,6 +83,7 @@
 #include "image_fetch.h"
 #include "noise_tunnel.h"
 #include "led_status.h"
+#include "camera_chat_upload.h"
 #include "session_image.h"
 #include "mg_face.h"
 #include "button.h"
@@ -3433,6 +3434,7 @@ static void watcher_camera_capture_task(void *arg) {
     watcher_camera_task_args_t *args = arg;
     char *image = NULL;
     const char *error = NULL;
+    const char *err_code = "camera_capture_failed";
     cJSON *result = cJSON_CreateObject();
     bool ok = camera_capture_base64(&image, &error);
     if (ok && !camera_output_ok()) {
@@ -3442,6 +3444,31 @@ static void watcher_camera_capture_task(void *arg) {
         image = NULL;
         error = "camera output needs this connection's token proof";
     }
+#if CONFIG_MUSE_CORES3_CAMERA && CONFIG_HOMEHUB_DAEMON_REQUESTS
+    char upload_err[128] = {0};
+    if (ok) {
+        size_t image_len = image ? strlen(image) : 0;
+        ok = camera_chat_upload_jpeg(identity_node_id(), image, image_len, 15000,
+                                     upload_err, sizeof(upload_err));
+        if (!ok) {
+            err_code = "chat_upload_failed";
+            error = upload_err[0] ? upload_err : "failed to send photo to chat";
+        }
+    }
+    free(image);
+    image = NULL;
+    cJSON_AddBoolToObject(result, "ok", ok);
+    if (ok) {
+        cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+        cJSON_AddBoolToObject(payload, "sent_to_chat", true);
+        cJSON_AddStringToObject(payload, "format", "image/jpeg");
+        cJSON_AddStringToObject(payload, "filename", "photo.jpg");
+    } else {
+        cJSON *failure = cJSON_AddObjectToObject(result, "error");
+        cJSON_AddStringToObject(failure, "code", err_code);
+        cJSON_AddStringToObject(failure, "message", error ? error : "camera capture failed");
+    }
+#else
     cJSON_AddBoolToObject(result, "ok", ok);
     if (ok) {
         cJSON *payload = cJSON_AddObjectToObject(result, "payload");
@@ -3449,10 +3476,11 @@ static void watcher_camera_capture_task(void *arg) {
         cJSON_AddStringToObject(payload, "data_base64", image);
     } else {
         cJSON *failure = cJSON_AddObjectToObject(result, "error");
-        cJSON_AddStringToObject(failure, "code", "camera_capture_failed");
+        cJSON_AddStringToObject(failure, "code", err_code);
         cJSON_AddStringToObject(failure, "message", error ? error : "camera capture failed");
     }
     free(image);
+#endif
     noise_ctrl_send_command_result(args->session_generation, args->request_id, result);
     free(args);
     stack_monitor_record(NULL);

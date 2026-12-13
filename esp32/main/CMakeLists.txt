@@ -39,6 +39,7 @@ set(GADGET_SRCS
     "bug_report.c"
     "ota.c"
     "image_fetch.c"
+    "camera_chat_upload.c"
     "session_image.c"
     "mg_face.c"
     "mg_face_core.c"
