@@ -438,6 +438,16 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         } else if (muse_settings_set_camera_countdown_ms(n) != ESP_OK) {
             res = "error: countdown not saved";
         }
+#if CONFIG_MUSE_PHOTO_NOTES
+    } else if (!strcmp(cmd, "camera.photo_notes")) {
+        if (!strcmp(v, "on") || !strcmp(v, "1")) {
+            muse_settings_set_photo_notes(true);
+        } else if (!strcmp(v, "off") || !strcmp(v, "0")) {
+            muse_settings_set_photo_notes(false);
+        } else {
+            res = "error: use on/off";
+        }
+#endif
 #endif
     } else {
         res = "error: unknown command or bad value";
