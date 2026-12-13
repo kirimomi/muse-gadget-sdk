@@ -24,6 +24,7 @@
 #include "cores3_camera.h"
 #include "camera.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -186,7 +187,13 @@ static esp_err_t open_camera(void)
     struct v4l2_requestbuffers req = {
         .count = BUFFERS, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP,
     };
-    ESP_GOTO_ON_FALSE(ioctl(s_fd, VIDIOC_REQBUFS, &req) == 0, ESP_FAIL, fail, TAG, "REQBUFS");
+    errno = 0;
+    if (ioctl(s_fd, VIDIOC_REQBUFS, &req) != 0) {
+        int e = errno;
+        ret = e == ENOMEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+        ESP_LOGE(TAG, "REQBUFS failed (errno %d)", e);
+        goto fail;
+    }
     for (int i = 0; i < BUFFERS; i++) {
         struct v4l2_buffer b = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = i };
         ESP_GOTO_ON_FALSE(ioctl(s_fd, VIDIOC_QUERYBUF, &b) == 0 && b.length >= s_frame_bytes,
@@ -309,12 +316,25 @@ static esp_err_t capture(camera_frame_t *out)
         struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP, .index = i };
         err = ioctl(s_fd, VIDIOC_QBUF, &b) == 0 ? ESP_OK : ESP_FAIL;
     }
-    bool streaming = err == ESP_OK && ioctl(s_fd, VIDIOC_STREAMON, &type) == 0;
+    bool streaming = false;
+    if (err == ESP_OK) {
+        errno = 0;
+        if (ioctl(s_fd, VIDIOC_STREAMON, &type) == 0) {
+            streaming = true;
+        } else {
+            int e = errno;
+            err = e == ENOMEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+            ESP_LOGW(TAG, "STREAMON failed (errno %d; dma free=%u largest=%u, int free=%u largest=%u)",
+                     e,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        }
+    }
     uint8_t *jpeg = NULL;
     size_t len = 0;
-    if (!streaming) {
-        err = ESP_FAIL;
-    } else {
+    if (streaming) {
         struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP };
         err = grab(&b);
         if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0 && ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {

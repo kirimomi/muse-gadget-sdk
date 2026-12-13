@@ -49,9 +49,13 @@ const char *esp_err_to_name(esp_err_t err);
         if (err_rc_ != ESP_OK) { ret = err_rc_; goto goto_tag; } } while (0)
 #define ESP_GOTO_ON_FALSE(a, err, goto_tag, tag, ...) do { if (!(a)) { ret = (err); goto goto_tag; } } while (0)
 
-#define MALLOC_CAP_SPIRAM 1
-#define MALLOC_CAP_8BIT   2
+#define MALLOC_CAP_SPIRAM   1
+#define MALLOC_CAP_8BIT     2
+#define MALLOC_CAP_INTERNAL 4
+#define MALLOC_CAP_DMA      8
 #define heap_caps_malloc(size, caps) malloc(size)
+size_t heap_caps_get_free_size(uint32_t caps);
+size_t heap_caps_get_largest_free_block(uint32_t caps);
 
 int64_t esp_timer_get_time(void);
 #define pdMS_TO_TICKS(ms) ((uint32_t)(ms))

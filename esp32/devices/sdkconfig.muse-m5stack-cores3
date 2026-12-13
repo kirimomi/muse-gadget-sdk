@@ -58,9 +58,25 @@ CONFIG_BSP_LCD_DRAW_BUF_DOUBLE=y
 CONFIG_MUSE_CJK_FONT=y
 CONFIG_MUSE_GEMINI_TTS=y
 
+# Preserve internal/DMA headroom for DVP camera streaming, Wi-Fi, BLE and audio.
+# Code/rodata already run from PSRAM above, so eligible static buffers and app/setup
+# task stacks live in PSRAM; flash-mapping, power and console tasks stay internal.
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+CONFIG_MUSE_STACKS_IN_PSRAM=y
+CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
+
 # Built-in GC0308 camera over 8-bit DVP for camera.capture and Photo with voice notes.
+# The ESP32-S3 DVP driver (esp_cam_sensor) allocates a contiguous internal DMA bounce
+# buffer at VIDIOC_STREAMON; 16 KB (two 8192 B halves, exact divisor of 640x480x2)
+# avoids the default 32 KB (30,720 B) contiguous DMA OOM (video->ops->start=0x101).
+# Disable the unused SPI camera driver so it doesn't pull SPI_SLAVE_ISR_IN_IRAM.
 CONFIG_MUSE_CORES3_CAMERA=y
 CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=y
+CONFIG_CAM_CTRL_DVP_ENABLE=y
+CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=16384
+CONFIG_CAM_CTRL_DVP_LOG_ENABLE=n
+CONFIG_CAM_CTRL_SPI_ENABLE=n
 CONFIG_CAMERA_GC0308=y
 CONFIG_CAMERA_GC0308_AUTO_DETECT_DVP_INTERFACE_SENSOR=y
 CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS=y

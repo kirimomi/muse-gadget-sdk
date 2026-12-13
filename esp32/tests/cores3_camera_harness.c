@@ -17,6 +17,7 @@
 /* boards/cores3_camera.c for test_cores3_camera.py, against a scripted
  * m5stack_core_s3 BSP, esp_video DVP device and esp_new_jpeg encoder. */
 #include <assert.h>
+#include <errno.h>
 #include <stdalign.h>
 #include <stdio.h>
 #include <string.h>
@@ -33,6 +34,7 @@ static i2c_master_bus_handle_t expected_bus = &s_shared_bus;
 
 static bool power_on, video_live, streaming, sensor = true, frames = true;
 static bool video_init_fail, streamoff_fail, unaligned_mmap;
+static int reqbufs_errno, streamon_errno;
 static int deinit_busy_retries;
 static int power_ons, power_offs, video_inits, video_deinits, opens, closes;
 static int encoders_live, aligned_live, aligned_allocs;
@@ -53,6 +55,18 @@ const char *esp_err_to_name(esp_err_t err)
 {
     (void)err;
     return "err";
+}
+
+size_t heap_caps_get_free_size(uint32_t caps)
+{
+    (void)caps;
+    return 65536;
+}
+
+size_t heap_caps_get_largest_free_block(uint32_t caps)
+{
+    (void)caps;
+    return 32768;
 }
 
 int64_t esp_timer_get_time(void)
@@ -148,12 +162,22 @@ int fake_ioctl(int fd, unsigned long request, void *arg)
         f->fmt.pix.height = fmt_h;
         f->fmt.pix.pixelformat = fmt_pix;
         return 0;
+    case VIDIOC_REQBUFS:
+        if (reqbufs_errno) {
+            errno = reqbufs_errno;
+            return -1;
+        }
+        return 0;
     case VIDIOC_QUERYBUF:
         assert(b->index < 2);
         b->length = (uint32_t)active_frame_bytes();
         b->m.offset = b->index;
         return 0;
     case VIDIOC_STREAMON:
+        if (streamon_errno) {
+            errno = streamon_errno;
+            return -1;
+        }
         streaming = true;
         return 0;
     case VIDIOC_STREAMOFF:
@@ -389,6 +413,18 @@ int main(void)
     assert(!capture(&b64, &error) && strcmp(error, "frame over 150 KB even at low quality") == 0);
     assert(last_quality == 20);
     jpeg_len_fixed = 0;
+
+    /* REQBUFS OOM propagates ESP_ERR_NO_MEM and tears down cleanly. */
+    reqbufs_errno = ENOMEM;
+    assert(!capture(&b64, &error) && strcmp(error, "camera memory allocation failed") == 0);
+    reqbufs_errno = 0;
+
+    /* STREAMON OOM (e.g. DVP internal DMA buffer alloc) propagates ESP_ERR_NO_MEM. */
+    streamon_errno = ENOMEM;
+    assert(!capture(&b64, &error) && strcmp(error, "camera memory allocation failed") == 0);
+    streamon_errno = EPERM;
+    assert(!capture(&b64, &error) && strcmp(error, "camera capture failed") == 0);
+    streamon_errno = 0;
 
     /* Sensor sends no frames (DQBUF timeout). */
     frames = false;
