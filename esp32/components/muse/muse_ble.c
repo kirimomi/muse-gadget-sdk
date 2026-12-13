@@ -246,6 +246,24 @@ static void report(const char *cmd, const char *v, const char *res)
     }
 }
 
+#if CONFIG_MUSE_GEMINI_TTS
+static const char *tts_key_res(esp_err_t err, const char *v)
+{
+    if (err != ESP_OK) {
+        return err == ESP_ERR_INVALID_ARG ? "error: invalid key" : "error: key not saved";
+    }
+    return v[0] ? "ok: saved" : "ok: cleared";
+}
+
+static const char *tts_ident_res(esp_err_t err, const char *invalid_msg, const char *save_msg)
+{
+    if (err != ESP_OK) {
+        return err == ESP_ERR_INVALID_ARG ? invalid_msg : save_msg;
+    }
+    return "ok";
+}
+#endif
+
 /* origin: where the line came from (muse_line_origin.h). Wi-Fi and account writes from a wireless origin (the GATT
  * write, which already needs the passkey bond) go through the setup gate; a wired console's line runs with no window
  * (the USB console is fully open: an automated run never waits on a person). */
@@ -356,7 +374,8 @@ static void run_command(char *cmd, muse_line_origin_t origin)
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
     } else if (!strcmp(cmd, "tts.provider")) {
-        muse_tts_provider_t prov;
+        muse_tts_provider_t prov = MUSE_TTS_PROVIDER_GEMINI;
+        bool valid = true;
         if (!strcmp(v, "gemini") || !strcmp(v, "Gemini") || !strcmp(v, "GEMINI")) {
             prov = MUSE_TTS_PROVIDER_GEMINI;
         } else if (!strcmp(v, "cartesia") || !strcmp(v, "Cartesia") || !strcmp(v, "CARTESIA")) {
@@ -364,14 +383,11 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         } else if (!strcmp(v, "elevenlabs") || !strcmp(v, "ElevenLabs") || !strcmp(v, "ELEVENLABS")) {
             prov = MUSE_TTS_PROVIDER_ELEVENLABS;
         } else {
+            valid = false;
             res = "error: use gemini, cartesia or elevenlabs";
-            prov = MUSE_TTS_PROVIDER_GEMINI;
         }
-        if (res[0] == 'o') {
-            esp_err_t err = muse_settings_set_tts_provider(prov);
-            if (err != ESP_OK) {
-                res = "error: provider not saved";
-            }
+        if (valid && muse_settings_set_tts_provider(prov) != ESP_OK) {
+            res = "error: provider not saved";
         }
     } else if (!strcmp(cmd, "tts.gain")) {
         if (!parse_int(v, MUSE_TTS_GAIN_MIN, MUSE_TTS_GAIN_MAX, &n)) {
@@ -380,56 +396,23 @@ static void run_command(char *cmd, muse_line_origin_t origin)
             res = "error: gain not saved";
         }
     } else if (!strcmp(cmd, "tts.key")) {
-        esp_err_t err = muse_settings_set_gemini_key(v);
-        if (err != ESP_OK) {
-            res = err == ESP_ERR_INVALID_ARG ? "error: invalid key" : "error: key not saved";
-        } else {
-            res = v[0] ? "ok: saved" : "ok: cleared";
-        }
+        res = tts_key_res(muse_settings_set_gemini_key(v), v);
     } else if (!strcmp(cmd, "tts.voice")) {
-        esp_err_t err = muse_settings_set_tts_voice(v);
-        if (err != ESP_OK) {
-            res = err == ESP_ERR_INVALID_ARG ? "error: invalid voice" : "error: voice not saved";
-        }
+        res = tts_ident_res(muse_settings_set_tts_voice(v), "error: invalid voice", "error: voice not saved");
     } else if (!strcmp(cmd, "tts.model")) {
-        esp_err_t err = muse_settings_set_tts_model(v);
-        if (err != ESP_OK) {
-            res = err == ESP_ERR_INVALID_ARG ? "error: invalid model" : "error: model not saved";
-        }
+        res = tts_ident_res(muse_settings_set_tts_model(v), "error: invalid model", "error: model not saved");
     } else if (!strcmp(cmd, "tts.cartesia.key")) {
-        esp_err_t err = muse_settings_set_cartesia_key(v);
-        if (err != ESP_OK) {
-            res = err == ESP_ERR_INVALID_ARG ? "error: invalid key" : "error: key not saved";
-        } else {
-            res = v[0] ? "ok: saved" : "ok: cleared";
-        }
+        res = tts_key_res(muse_settings_set_cartesia_key(v), v);
     } else if (!strcmp(cmd, "tts.cartesia.voice")) {
-        esp_err_t err = muse_settings_set_cartesia_voice(v);
-        if (err != ESP_OK) {
-            res = err == ESP_ERR_INVALID_ARG ? "error: invalid voice" : "error: voice not saved";
-        }
+        res = tts_ident_res(muse_settings_set_cartesia_voice(v), "error: invalid voice", "error: voice not saved");
     } else if (!strcmp(cmd, "tts.cartesia.model")) {
-        esp_err_t err = muse_settings_set_cartesia_model(v);
-        if (err != ESP_OK) {
-            res = err == ESP_ERR_INVALID_ARG ? "error: invalid model" : "error: model not saved";
-        }
+        res = tts_ident_res(muse_settings_set_cartesia_model(v), "error: invalid model", "error: model not saved");
     } else if (!strcmp(cmd, "tts.elevenlabs.key")) {
-        esp_err_t err = muse_settings_set_elevenlabs_key(v);
-        if (err != ESP_OK) {
-            res = err == ESP_ERR_INVALID_ARG ? "error: invalid key" : "error: key not saved";
-        } else {
-            res = v[0] ? "ok: saved" : "ok: cleared";
-        }
+        res = tts_key_res(muse_settings_set_elevenlabs_key(v), v);
     } else if (!strcmp(cmd, "tts.elevenlabs.voice")) {
-        esp_err_t err = muse_settings_set_elevenlabs_voice(v);
-        if (err != ESP_OK) {
-            res = err == ESP_ERR_INVALID_ARG ? "error: invalid voice" : "error: voice not saved";
-        }
+        res = tts_ident_res(muse_settings_set_elevenlabs_voice(v), "error: invalid voice", "error: voice not saved");
     } else if (!strcmp(cmd, "tts.elevenlabs.model")) {
-        esp_err_t err = muse_settings_set_elevenlabs_model(v);
-        if (err != ESP_OK) {
-            res = err == ESP_ERR_INVALID_ARG ? "error: invalid model" : "error: model not saved";
-        }
+        res = tts_ident_res(muse_settings_set_elevenlabs_model(v), "error: invalid model", "error: model not saved");
 #endif
 #if CONFIG_MUSE_CORES3_CAMERA
     } else if (!strcmp(cmd, "camera.countdown_ms")) {

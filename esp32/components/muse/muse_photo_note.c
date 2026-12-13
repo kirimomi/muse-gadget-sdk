@@ -153,12 +153,7 @@ const char *muse_photo_note_label(void)
     switch (atomic_load(&s_state)) {
     case PHOTO_TAKING:
 #if CONFIG_MUSE_CORES3_CAMERA
-        switch (cores3_camera_countdown()) {
-        case 3: return "TAKING A PHOTO 3";
-        case 2: return "TAKING A PHOTO 2";
-        case 1: return "TAKING A PHOTO 1";
-        default: return "TAKING A PHOTO";
-        }
+        return cores3_camera_countdown_hint(cores3_camera_countdown());
 #else
         return "TAKING A PHOTO";
 #endif

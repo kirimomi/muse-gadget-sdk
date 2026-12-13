@@ -313,6 +313,18 @@ int main(void) {
     assert(!camera_chat_upload_jpeg("gadget-1", "/9j/AA==", 8, 5000, err, sizeof(err)));
     assert(s_cancel_calls == 1);
 
+    /* 10. NO_SESSION status and NULL err buffer must not crash */
+    reset_mock();
+    s_reply_status = NOISE_CTRL_REQ_NO_SESSION;
+    s_reply_body = NULL;
+    err[0] = '\0';
+    assert(!camera_chat_upload_jpeg("gadget-1", "/9j/AA==", 8, 5000, err, sizeof(err)));
+    assert(strstr(err, "not connected") != NULL);
+    reset_mock();
+    s_reply_status = 500;
+    s_reply_body = "boom";
+    assert(!camera_chat_upload_jpeg("gadget-1", "/9j/AA==", 8, 5000, NULL, 0));
+
     printf("OK\n");
     return 0;
 }

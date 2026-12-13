@@ -304,6 +304,10 @@ int main(void) {
         ctrl = (ROOT / "main" / "noise_control.cpp").read_text()
         self.assertIn("CONFIG_MUSE_CORES3_CAMERA", ctrl)
 
+        ui = (MUSE / "muse_settings_ui.c").read_text()
+        self.assertIn("#if CONFIG_MUSE_CORES3_CAMERA\nstatic lv_obj_t *s_cam_cd_sl, *s_cam_cd_val;\n#endif", ui)
+        self.assertIn("#if CONFIG_MUSE_CORES3_CAMERA\nstatic void on_cam_cd(", ui)
+
     def test_camera_beep_and_shutter_audio(self) -> None:
         cc = shlex.split(os.environ.get("CC", "cc"))
         if not cc or shutil.which(cc[0]) is None:
@@ -524,6 +528,7 @@ typedef int esp_err_t;
 #define ESP_OK 0
 #define ESP_FAIL -1
 #define ESP_ERR_INVALID_ARG 0x102
+#define ESP_ERR_INVALID_STATE 0x103
 #define ESP_ERR_INVALID_SIZE 0x104
 #define ESP_ERR_NVS_NO_FREE_PAGES 0x110d
 #define ESP_ERR_NVS_NEW_VERSION_FOUND 0x1110

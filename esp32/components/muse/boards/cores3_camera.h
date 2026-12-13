@@ -29,6 +29,16 @@ void cores3_camera_register(i2c_master_bus_handle_t bus);
 bool cores3_camera_capture(char **jpeg_base64, const char **error);
 /* Active countdown number (3, 2, 1) while preparing a capture, or 0 otherwise. */
 int cores3_camera_countdown(void);
+/* Status hint label for a countdown step (3, 2, 1, or 0/default). */
+static inline const char *cores3_camera_countdown_hint(int step)
+{
+    switch (step) {
+    case 3: return "TAKING A PHOTO 3";
+    case 2: return "TAKING A PHOTO 2";
+    case 1: return "TAKING A PHOTO 1";
+    default: return "TAKING A PHOTO";
+    }
+}
 
 #ifdef __cplusplus
 }

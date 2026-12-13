@@ -320,9 +320,11 @@ static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
 #endif
+#if CONFIG_MUSE_CORES3_CAMERA
+static lv_obj_t *s_cam_cd_sl, *s_cam_cd_val;
+#endif
 #if CONFIG_MUSE_GEMINI_TTS
 static lv_obj_t *s_tts_provider, *s_tts_gain_sl, *s_tts_gain_val, *s_tts_key, *s_tts_voice;
-static lv_obj_t *s_cam_cd_sl, *s_cam_cd_val;
 static lv_obj_t *s_cartesia_key, *s_cartesia_voice, *s_elevenlabs_key, *s_elevenlabs_voice;
 static lv_obj_t *s_cartesia_voice_checks[8], *s_cartesia_voice_custom;
 static lv_obj_t *s_elevenlabs_voice_checks[8], *s_elevenlabs_voice_custom;
@@ -1945,12 +1947,16 @@ static void on_tts_gain(lv_event_t *e)
     }
 }
 
-static void on_cam_cd(lv_event_t *e)
+static void tick_bad_status(lv_obj_t *lbl, int64_t *bad_us, const char *ok_text)
 {
-    int ms = lv_slider_get_value(s_cam_cd_sl) * 100;
-    set_val(s_cam_cd_val, "%d ms", ms);
-    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
-        muse_settings_set_camera_countdown_ms(ms);
+    if (!lbl) {
+        return;
+    }
+    if (*bad_us && esp_timer_get_time() - *bad_us < 5000000) {
+        set_text(lbl, "Invalid");
+    } else {
+        *bad_us = 0;
+        set_text(lbl, ok_text);
     }
 }
 
@@ -2135,13 +2141,18 @@ static void tick_elevenlabs_voice(void)
             set_text(s_elevenlabs_voice_checks[i], sel ? LV_SYMBOL_OK : "");
         }
     }
-    if (s_elevenlabs_voice_custom) {
-        if (s_elevenlabs_voice_bad_us && esp_timer_get_time() - s_elevenlabs_voice_bad_us < 5000000) {
-            set_text(s_elevenlabs_voice_custom, "Invalid");
-        } else {
-            s_elevenlabs_voice_bad_us = 0;
-            set_text(s_elevenlabs_voice_custom, matched_preset ? "Preset" : voice);
-        }
+    tick_bad_status(s_elevenlabs_voice_custom, &s_elevenlabs_voice_bad_us,
+                    matched_preset ? "Preset" : voice);
+}
+#endif
+
+#if CONFIG_MUSE_CORES3_CAMERA
+static void on_cam_cd(lv_event_t *e)
+{
+    int ms = lv_slider_get_value(s_cam_cd_sl) * 100;
+    set_val(s_cam_cd_val, "%d ms", ms);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_camera_countdown_ms(ms);
     }
 }
 #endif
@@ -2334,6 +2345,18 @@ static void tick_sound(void)
         lv_slider_set_value(s_vol_sl, muse_settings_volume(), LV_ANIM_OFF);
         set_val(s_vol_val, "%d%%", muse_settings_volume());
     }
+#if CONFIG_MUSE_CORES3_CAMERA
+    if (s_cam_cd_sl && !lv_obj_has_state(s_cam_cd_sl, LV_STATE_PRESSED)) {
+        int ms = muse_settings_camera_countdown_ms();
+        int step = ms / 100;
+        if (step < 1) step = 1;
+        if (step > 10) step = 10;
+        if (lv_slider_get_value(s_cam_cd_sl) != step) {
+            lv_slider_set_value(s_cam_cd_sl, step, LV_ANIM_OFF);
+        }
+        if (s_cam_cd_val) set_val(s_cam_cd_val, "%d ms", ms);
+    }
+#endif
 #if CONFIG_MUSE_GEMINI_TTS
     if (s_tts_provider) {
         set_text(s_tts_provider, tts_provider_label(muse_settings_tts_provider()));
@@ -2344,45 +2367,22 @@ static void tick_sound(void)
         lv_slider_set_value(s_tts_gain_sl, db, LV_ANIM_OFF);
         set_val(s_tts_gain_val, "+%d dB", db);
     }
-    if (s_tts_key) {
-        if (s_tts_key_bad_us && esp_timer_get_time() - s_tts_key_bad_us < 5000000) {
-            set_text(s_tts_key, "Invalid");
-        } else {
-            s_tts_key_bad_us = 0;
-            set_text(s_tts_key, muse_settings_gemini_key_len() ? "Set" : "Not set");
-        }
-    }
+    tick_bad_status(s_tts_key, &s_tts_key_bad_us,
+                    muse_settings_gemini_key_len() ? "Set" : "Not set");
     if (s_tts_voice) {
-        if (s_tts_voice_bad_us && esp_timer_get_time() - s_tts_voice_bad_us < 5000000) {
-            set_text(s_tts_voice, "Invalid");
-        } else {
-            s_tts_voice_bad_us = 0;
-            char voice[MUSE_TTS_VOICE_MAX + 1];
-            muse_settings_tts_voice(voice);
-            set_text(s_tts_voice, voice[0] ? voice : "Default");
-        }
+        char voice[MUSE_TTS_VOICE_MAX + 1];
+        muse_settings_tts_voice(voice);
+        tick_bad_status(s_tts_voice, &s_tts_voice_bad_us, voice[0] ? voice : "Default");
     }
-    if (s_cartesia_key) {
-        if (s_cartesia_key_bad_us && esp_timer_get_time() - s_cartesia_key_bad_us < 5000000) {
-            set_text(s_cartesia_key, "Invalid");
-        } else {
-            s_cartesia_key_bad_us = 0;
-            set_text(s_cartesia_key, muse_settings_cartesia_key_len() ? "Set" : "Not set");
-        }
-    }
+    tick_bad_status(s_cartesia_key, &s_cartesia_key_bad_us,
+                    muse_settings_cartesia_key_len() ? "Set" : "Not set");
     if (s_cartesia_voice) {
         char voice[MUSE_CARTESIA_VOICE_MAX + 1];
         muse_settings_cartesia_voice(voice);
         set_text(s_cartesia_voice, muse_tts_cartesia_voice_display(voice));
     }
-    if (s_elevenlabs_key) {
-        if (s_elevenlabs_key_bad_us && esp_timer_get_time() - s_elevenlabs_key_bad_us < 5000000) {
-            set_text(s_elevenlabs_key, "Invalid");
-        } else {
-            s_elevenlabs_key_bad_us = 0;
-            set_text(s_elevenlabs_key, muse_settings_elevenlabs_key_len() ? "Set" : "Not set");
-        }
-    }
+    tick_bad_status(s_elevenlabs_key, &s_elevenlabs_key_bad_us,
+                    muse_settings_elevenlabs_key_len() ? "Set" : "Not set");
     if (s_elevenlabs_voice) {
         char voice[MUSE_ELEVENLABS_VOICE_MAX + 1];
         muse_settings_elevenlabs_voice(voice);

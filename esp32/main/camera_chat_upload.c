@@ -315,25 +315,27 @@ bool camera_chat_upload_jpeg(const char *node_id, const char *jpeg_base64, size_
     int elapsed_ms = (int)((esp_timer_get_time() - start_us) / 1000);
     (void)elapsed_ms;
     if (!ok) {
+        char reason[160];
         if (timed_out) {
-            set_err(err, err_cap, "chat photo upload timed out");
+            snprintf(reason, sizeof(reason), "chat photo upload timed out");
         } else if (send_res == 0) {
-            set_err(err, err_cap, "failed to send photo body to chat");
+            snprintf(reason, sizeof(reason), "failed to send photo body to chat");
         } else if (status == NOISE_CTRL_REQ_NO_SESSION) {
-            set_err(err, err_cap, "chat session not connected");
+            snprintf(reason, sizeof(reason), "chat session not connected");
         } else if (status < 0) {
-            set_err(err, err_cap, "chat session dropped during photo upload");
-        } else if (status > 0 && err && err_cap) {
+            snprintf(reason, sizeof(reason), "chat session dropped during photo upload");
+        } else if (status > 0) {
             if (body[0]) {
-                snprintf(err, err_cap, "chat rejected photo (HTTP %d: %.80s)", status, body);
+                snprintf(reason, sizeof(reason), "chat rejected photo (HTTP %d: %.80s)", status, body);
             } else {
-                snprintf(err, err_cap, "chat rejected photo (HTTP %d)", status);
+                snprintf(reason, sizeof(reason), "chat rejected photo (HTTP %d)", status);
             }
         } else {
-            set_err(err, err_cap, "chat photo upload failed");
+            snprintf(reason, sizeof(reason), "chat photo upload failed");
         }
+        set_err(err, err_cap, reason);
         ESP_LOGW(TAG, "POST /chat/stream photo failed: %s (status=%d, %u b64 bytes, %d ms)",
-                 err && err[0] ? err : "unknown", status, (unsigned)len, elapsed_ms);
+                 reason, status, (unsigned)len, elapsed_ms);
     } else {
         ESP_LOGI(TAG, "POST /chat/stream photo ok: HTTP %d (%u b64 bytes, %d ms)",
                  status, (unsigned)len, elapsed_ms);
