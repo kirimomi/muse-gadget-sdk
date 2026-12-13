@@ -141,8 +141,11 @@ static void frame_damage(const uint8_t *frame, size_t *dups, size_t *seams)
     int hr = (half % row == 0) ? (int)(half / row) : 0;   /* rows per bounce half */
     *dups = *seams = 0;
 
-    int *step = malloc(sizeof(int) * (size_t)s_h);
-    int *sorted = malloc(sizeof(int) * (size_t)s_h);
+    /* One PSRAM block for both arrays: this runs once per candidate frame (up
+     * to MAX_REJECTED times per shot) and small internal-heap allocations here
+     * fragment the DMA-capable memory the DVP driver needs at STREAMON. */
+    int *step = heap_caps_malloc(sizeof(int) * 2 * (size_t)s_h, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int *sorted = step ? step + s_h : NULL;
     for (int y = 1; y < s_h; y++) {
         const uint8_t *cur = frame + (size_t)y * row;
         int lag[3] = { 1, hr, 2 * hr };
@@ -170,7 +173,6 @@ static void frame_damage(const uint8_t *frame, size_t *dups, size_t *seams)
         }
     }
     free(step);
-    free(sorted);
 }
 
 /* The frame is written by the CPU (bounce buffer copy), so push dirty lines to
@@ -259,6 +261,9 @@ static void close_camera(void)
     if (s_fd >= 0) {
         close(s_fd);
         s_fd = -1;
+    }
+    for (int i = 0; i < BUFFERS; i++) {
+        s_buf[i] = NULL;   /* unmapped with the device; never reuse across captures */
     }
     /* Removing the SCCB device can fail while another I2C transaction (PMU,
      * touch, expander) holds the shared internal bus. */
@@ -489,6 +494,15 @@ static esp_err_t encode(const uint8_t *raw, size_t raw_len, uint8_t **jpeg, size
 
     jpeg_enc_close(enc);
     jpeg_free_align(aligned);
+    if (err == ESP_OK) {
+        /* The output buffer is sized for the worst case (>= 300 KB) but the
+         * JPEG is held until after base64 encoding: give the slack back so
+         * the next allocations are not fragmented by it. */
+        uint8_t *small = realloc(*jpeg, *len);
+        if (small) {
+            *jpeg = small;
+        }
+    }
     return err;
 }
 
@@ -553,6 +567,7 @@ static esp_err_t capture(camera_frame_t *out)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "capture failed: %s", esp_err_to_name(err));
         free(jpeg);
+        jpeg = NULL;
         return err;
     }
     *out = (camera_frame_t){ .jpeg = jpeg, .len = len, .width = s_w, .height = s_h, .priv = jpeg };
