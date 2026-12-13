@@ -128,7 +128,7 @@ int main(int argc, char **argv)
         /* Cartesia voice presets & resolver */
         assert(muse_tts_cartesia_voice_count() >= 5);
         const muse_tts_cartesia_voice_t *v0 = muse_tts_cartesia_voice_at(0);
-        assert(v0 && strcmp(v0->name, "Yumiko") == 0);
+        assert(v0 && strcmp(v0->name, "Aiko") == 0);
         assert(muse_tts_cartesia_voice_at(99) == NULL);
         assert(strcmp(muse_tts_cartesia_resolve_voice(""), v0->id) == 0);
         assert(strcmp(muse_tts_cartesia_resolve_voice(NULL), v0->id) == 0);
@@ -136,8 +136,8 @@ int main(int argc, char **argv)
         assert(strcmp(muse_tts_cartesia_resolve_voice("YUKI"), "59d4fd2f-f5eb-4410-8105-58db7661144f") == 0);
         assert(strcmp(muse_tts_cartesia_resolve_voice("11111111-2222-3333-4444-555555555555"),
                       "11111111-2222-3333-4444-555555555555") == 0);
-        assert(strcmp(muse_tts_cartesia_voice_display(""), "Yumiko") == 0);
-        assert(strcmp(muse_tts_cartesia_voice_display(v0->id), "Yumiko") == 0);
+        assert(strcmp(muse_tts_cartesia_voice_display(""), "Aiko") == 0);
+        assert(strcmp(muse_tts_cartesia_voice_display(v0->id), "Aiko") == 0);
         assert(strcmp(muse_tts_cartesia_voice_display("kenji"), "Kenji") == 0);
         assert(strcmp(muse_tts_cartesia_voice_display("11111111-2222-3333-4444-555555555555"),
                       "11111111-2222-3333-4444-555555555555") == 0);
@@ -171,11 +171,11 @@ int main(int argc, char **argv)
 
         /* Cartesia request & cancel builders edge checks */
         char creq[512];
-        assert(muse_tts_cartesia_build_request_n("", 0, "sonic-3.6", "Yumiko", "ja", "ctx-1", false, creq, sizeof(creq)) == 0);
-        assert(muse_tts_cartesia_build_request_n("hi", 2, "../bad", "Yumiko", "ja", "ctx-1", false, creq, sizeof(creq)) == 0);
+        assert(muse_tts_cartesia_build_request_n("", 0, "sonic-3.6", "Aiko", "ja", "ctx-1", false, creq, sizeof(creq)) == 0);
+        assert(muse_tts_cartesia_build_request_n("hi", 2, "../bad", "Aiko", "ja", "ctx-1", false, creq, sizeof(creq)) == 0);
         assert(muse_tts_cartesia_build_request_n("hi", 2, "sonic-3.6", "../bad", "ja", "ctx-1", false, creq, sizeof(creq)) == 0);
-        assert(muse_tts_cartesia_build_request_n("hi", 2, "sonic-3.6", "Yumiko", "ja", "", false, creq, sizeof(creq)) == 0);
-        assert(muse_tts_cartesia_build_request_n("hi", 2, "sonic-3.6", "Yumiko", "ja", "ctx-1", false, creq, 64) == 0);
+        assert(muse_tts_cartesia_build_request_n("hi", 2, "sonic-3.6", "Aiko", "ja", "", false, creq, sizeof(creq)) == 0);
+        assert(muse_tts_cartesia_build_request_n("hi", 2, "sonic-3.6", "Aiko", "ja", "ctx-1", false, creq, 64) == 0);
         size_t clen = muse_tts_cartesia_build_cancel("ctx-1", creq, sizeof(creq));
         assert(clen > 0 && strcmp(creq, "{\"context_id\":\"ctx-1\",\"cancel\":true}") == 0);
         assert(muse_tts_cartesia_build_cancel("../bad", creq, sizeof(creq)) == 0);
@@ -484,7 +484,7 @@ int main(void)
     assert(muse_settings_cartesia_key_len() == 0);
     muse_settings_cartesia_voice(cvoice);
     muse_settings_cartesia_model(cmodel);
-    assert(strcmp(cvoice, "Yumiko") == 0);
+    assert(strcmp(cvoice, "Aiko") == 0);
     assert(strcmp(cmodel, "sonic-3.6") == 0);
 
     /* Active provider determines tts_configured() */
@@ -529,7 +529,7 @@ int main(void)
     assert(!muse_settings_tts_configured());
     muse_settings_cartesia_voice(cvoice);
     muse_settings_cartesia_model(cmodel);
-    assert(strcmp(cvoice, "Yumiko") == 0);
+    assert(strcmp(cvoice, "Aiko") == 0);
     assert(strcmp(cmodel, "sonic-3.6") == 0);
 
     /* Clear via empty string */
@@ -539,7 +539,7 @@ int main(void)
     assert(muse_settings_set_cartesia_voice("Kenji") == ESP_OK);
     assert(muse_settings_set_cartesia_voice("") == ESP_OK);
     muse_settings_cartesia_voice(cvoice);
-    assert(strcmp(cvoice, "Yumiko") == 0);
+    assert(strcmp(cvoice, "Aiko") == 0);
     return 0;
 }
 """
@@ -999,7 +999,7 @@ static void esp_transport_destroy(esp_transport_handle_t t) { (void)t; }
 static atomic_int s_stub_provider = MUSE_TTS_PROVIDER_GEMINI;
 static atomic_uint_fast32_t s_stub_ckey_gen = 1;
 static char s_stub_ckey[MUSE_CARTESIA_KEY_MAX + 1];
-static char s_stub_cvoice[MUSE_CARTESIA_VOICE_MAX + 1] = "Yumiko";
+static char s_stub_cvoice[MUSE_CARTESIA_VOICE_MAX + 1] = "Aiko";
 static char s_stub_cmodel[MUSE_TTS_MODEL_MAX + 1] = "sonic-3.6";
 
 muse_tts_provider_t muse_settings_tts_provider(void) { return (muse_tts_provider_t)atomic_load(&s_stub_provider); }

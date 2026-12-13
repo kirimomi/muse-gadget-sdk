@@ -977,11 +977,11 @@ bool muse_tts_parser_finish(muse_tts_parser_t *p)
 /* ---- Cartesia Sonic WebSocket TTS helpers ---- */
 
 static const muse_tts_cartesia_voice_t CARTESIA_VOICES[] = {
-    { "Yumiko", "Yumiko (Female)", "2b568345-1d48-4047-b25f-7baccf842eb0" },
-    { "Yuki",   "Yuki (Calm F)",   "59d4fd2f-f5eb-4410-8105-58db7661144f" },
-    { "Kenji",  "Kenji (Calm M)",  "6b92f628-be90-497c-8f4c-3b035002df71" },
-    { "Daiki",  "Daiki (Male)",    "e8a863c6-22c7-4671-86ca-91cacffc038d" },
-    { "Story",  "Story (Youth)",   "44863732-e415-4084-8ba1-deabe34ce3d2" },
+    { "Aiko",   "Aiko (Female)",   "498e7f37-7fa3-4e2c-b8e2-8b6e9276f956" },
+    { "Yuzuki", "Yuzuki (Female)", "cb21b4af-0e46-44f7-9128-51be7f898311" },
+    { "Sakura", "Sakura (Female)", "579dc63a-1c19-4512-866a-1295dff18f0f" },
+    { "Yuto",   "Yuto (Male)",     "7ca2afba-a719-4f06-9af2-ea2b8e3cf14c" },
+    { "Naoki",  "Naoki (Male)",    "aa3ccc4a-cfd8-405c-acf5-1873a527b006" },
 };
 
 static bool ascii_ieq(const char *a, const char *b)

@@ -829,10 +829,10 @@ menu "Muse"
     config MUSE_CARTESIA_TTS_VOICE
         string "Default Cartesia Sonic Japanese voice"
         depends on MUSE_GEMINI_TTS
-        default "Yumiko"
+        default "Aiko"
         help
-            Default Cartesia Japanese voice preset name (Yumiko, Yuki, Kenji,
-            Daiki, Story) or Cartesia voice UUID unless overridden in Settings >
+            Default Cartesia Japanese voice preset name (Aiko, Yuzuki, Sakura,
+            Yuto, Naoki) or Cartesia voice UUID unless overridden in Settings >
             Sound or via tts.cartesia.voice=<VOICE>.
 
     config MUSE_REPLY_NOTIFY

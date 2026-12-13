@@ -42,7 +42,7 @@ extern "C" {
 #define MUSE_CARTESIA_API_VERSION "2026-08-14"
 #define MUSE_CARTESIA_SAMPLE_RATE 16000
 #define MUSE_CARTESIA_DEFAULT_MODEL "sonic-3.6"
-#define MUSE_CARTESIA_DEFAULT_VOICE "Yumiko"
+#define MUSE_CARTESIA_DEFAULT_VOICE "Aiko"
 
 /* Validates an API key: empty (clears) or 1..max_len printable non-space ASCII. */
 bool muse_tts_validate_key(const char *s, size_t max_len);
@@ -159,8 +159,8 @@ bool muse_tts_parser_finish(muse_tts_parser_t *p);
 /* ---- Cartesia Sonic WebSocket TTS helpers ---- */
 
 typedef struct {
-    const char *name;     /* short identifier saved in NVS / serial (e.g. "Yumiko") */
-    const char *label;    /* UI label (e.g. "Yumiko (Female)") */
+    const char *name;     /* short identifier saved in NVS / serial (e.g. "Aiko") */
+    const char *label;    /* UI label (e.g. "Aiko (Female)") */
     const char *id;       /* Cartesia voice UUID */
 } muse_tts_cartesia_voice_t;
 
