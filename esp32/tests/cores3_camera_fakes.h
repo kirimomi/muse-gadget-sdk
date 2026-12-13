@@ -61,6 +61,12 @@ int64_t esp_timer_get_time(void);
 #define pdMS_TO_TICKS(ms) ((uint32_t)(ms))
 void vTaskDelay(uint32_t ticks);
 
+typedef void *TaskHandle_t;
+typedef unsigned UBaseType_t;
+#define configMAX_PRIORITIES 25
+TaskHandle_t xTaskGetHandle(const char *name);
+void vTaskPrioritySet(TaskHandle_t task, UBaseType_t priority);
+
 typedef int gpio_num_t;
 #define GPIO_NUM_NC (-1)
 #define GPIO_NUM_15 15

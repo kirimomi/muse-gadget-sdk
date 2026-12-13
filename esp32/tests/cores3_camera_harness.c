@@ -160,13 +160,9 @@ int fake_close(int fd)
     return 0;
 }
 
-static int corrupt_frames_before_clean;
-static int clean_frames_seen;
-
-/* Smooth textured scanlines. A corrupt frame is what a late DVP copy task
- * leaves: a 24 row (whole bounce buffer) block repeated, or 12 row halves taken
- * from further down the frame, so the content jumps at half boundaries. */
-static void fill_frame(uint32_t idx, bool corrupt)
+/* The frames' content is not inspected by the driver any more: smooth
+ * textured scanlines are enough to tell the JPEG path got a frame. */
+static void fill_frame(uint32_t idx)
 {
     size_t row = (size_t)fmt_w * 2;
     for (int y = 0; y < fmt_h; y++) {
@@ -174,16 +170,29 @@ static void fill_frame(uint32_t idx, bool corrupt)
             buffers[idx][(size_t)y * row + x] = (uint8_t)((x >> 2) + (size_t)y * 2);
         }
     }
-    if (!corrupt) {
-        return;
-    }
-    if (corrupt_frames_before_clean % 2 == 0) {
-        memcpy(&buffers[idx][384 * row], &buffers[idx][360 * row], 24 * row);
-    } else {
-        for (int y = 60; y < 360; y += 24) {
-            memcpy(&buffers[idx][(size_t)y * row], &buffers[idx][(size_t)(y + 40) * row], 12 * row);
-        }
-    }
+}
+
+/* esp_video's DVP task: exists from STREAMON to STREAMOFF, created at the Wi-Fi
+ * task's priority (configMAX_PRIORITIES - 2). */
+#define DVP_DEFAULT_PRIO (configMAX_PRIORITIES - 2)
+static bool dvp_task_present = true;
+static int dvp_prio;
+static int dvp_boosts;
+static bool dvp_boosted_before_frames;
+static int dqbuf_since_streamon;
+
+TaskHandle_t xTaskGetHandle(const char *name)
+{
+    assert(strcmp(name, "dvp_task") == 0);
+    return (streaming && dvp_task_present) ? (TaskHandle_t)&dvp_prio : NULL;
+}
+
+void vTaskPrioritySet(TaskHandle_t task, UBaseType_t priority)
+{
+    assert(task == (TaskHandle_t)&dvp_prio && streaming);
+    dvp_prio = (int)priority;
+    dvp_boosts++;
+    dvp_boosted_before_frames = dqbuf_since_streamon == 0;
 }
 
 static size_t active_frame_bytes(void)
@@ -220,6 +229,8 @@ int fake_ioctl(int fd, unsigned long request, void *arg)
             return -1;
         }
         streaming = true;
+        dvp_prio = DVP_DEFAULT_PRIO;
+        dqbuf_since_streamon = 0;
         return 0;
     case VIDIOC_STREAMOFF:
         if (streamoff_fail) {
@@ -235,14 +246,9 @@ int fake_ioctl(int fd, unsigned long request, void *arg)
         dqbuf_calls++;
         now_us += 62500;   /* 16 fps */
         b->index = (uint32_t)(now_us / 62500) % 2;
+        dqbuf_since_streamon++;
         if (fmt_pix == V4L2_PIX_FMT_YUYV && fmt_h > 120) {
-            bool bad = corrupt_frames_before_clean > 0;
-            if (bad) {
-                corrupt_frames_before_clean--;
-            } else {
-                clean_frames_seen++;
-            }
-            fill_frame(b->index, bad);
+            fill_frame(b->index);
         }
         if (broken_frames_before_good > 0) {
             broken_frames_before_good--;
@@ -460,7 +466,7 @@ int main(void)
     fmt_pix = V4L2_PIX_FMT_YUYV;
 
     /* Normal 640x480 YUYV capture: 3-2-1 countdown (0.5s steps) + beeps + shutter,
-     * drops broken frames, settles >= 1.5s (AEC/AWB settle), steps quality 90->80->70. */
+     * skips driver-flagged frames, settles >= 1.5s (AEC/AWB settle), steps quality 90->80->70. */
     broken_frames_before_good = 4;
     jpeg_len_at_quality_ten = 20000;
     deinit_busy_retries = 3;   /* simulate shared I2C bus contention during deinit */
@@ -482,17 +488,23 @@ int main(void)
     assert(strncmp(b64, "/9", 2) == 0 && strlen(b64) == (140000 + 2) / 3 * 4);
     free(b64);
 
-    /* Frames with a repeated-scanline band are skipped for a clean one; a stream
-     * that never sends a clean frame still yields a photo. */
-    corrupt_frames_before_clean = 27;   /* a few past the 1.5 s settle (~24 frames) */
-    clean_frames_seen = 0;
+    /* The DVP copy task is raised above the Wi-Fi task before the first frame
+     * is read, and the photo is the first whole frame after the countdown: one
+     * ~62 ms frame past the 1.5 s settle, never a retry loop. */
+    dvp_boosts = 0;
+    dvp_prio = 0;
     assert(capture(&b64, &error));
-    assert(corrupt_frames_before_clean == 0 && clean_frames_seen >= 1);
+    assert(dvp_boosts == 1 && dvp_prio == configMAX_PRIORITIES - 1 && dvp_prio > DVP_DEFAULT_PRIO);
+    assert(dvp_boosted_before_frames);
+    assert(dqbuf_calls <= 1500000 / 62500 + 3);
     free(b64);
-    corrupt_frames_before_clean = 1000;
-    assert(capture(&b64, &error));
+
+    /* No DVP task to raise (driver renamed it): the capture still works. */
+    dvp_task_present = false;
+    dvp_boosts = 0;
+    assert(capture(&b64, &error) && dvp_boosts == 0);
     free(b64);
-    corrupt_frames_before_clean = 0;
+    dvp_task_present = true;
 
     /* Configurable countdown intervals: longer (1000 ms and max 3000 ms) and
      * shorter than SETTLE_US (200 ms and min 100 ms, still settling >= 1.5 s

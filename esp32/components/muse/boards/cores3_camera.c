@@ -57,7 +57,7 @@
 #define SETTLE_US          1500000  /* minimum auto exposure and white balance settle */
 #define COUNTDOWN_STEPS    3        /* 3, 2, 1 before shutter */
 #define FRAME_WAIT_S       2        /* a stream that stops sending frames */
-#define GRAB_HEADROOM_US   3000000  /* extra budget for a stream that sends broken frames */
+#define GRAB_HEADROOM_US   3000000  /* extra budget for frames the driver flags as broken */
 /* The JPEG has to fit in this: a 380 KB one, about 510 KB as base64, made
  * Muse time out. */
 #define JPEG_MAX_BYTES (150 * 1024)
@@ -66,21 +66,22 @@
 #define MAX_HEIGHT     480
 static const uint8_t QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20 };
 
-/* The DVP driver receives into a two-half internal bounce buffer and a task
- * copies each half (HALF_ROWS scanlines) into the frame buffer. When that task
- * runs late the halves are copied out of step: a 2-half (24 row) block shows up
- * twice, or rows of a later part of the frame land earlier. A single repeated
- * scanline is therefore not the signature; the repeat period is a whole half or
- * the whole bounce buffer, and the damage sits on the half boundaries. Such a
- * frame is dropped and the next one is used. */
-#ifndef CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE
-#define CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE 32768
-#endif
-#define DUP_ROWS_MAX       4   /* repeated textured scanlines tolerated per frame */
-#define SEAMS_MAX          1   /* half boundaries with a visible jump tolerated */
-#define SEAM_MIN_STEP      5   /* a jump counts above 2 x median row step + this */
-#define SAMPLE_STRIDE      8   /* bytes between compared samples along a row */
-#define MAX_REJECTED       24  /* then keep the frame rather than never shoot */
+/* Why a frame used to come out torn, from esp_cam_ctlr_dvp_cam.c (esp_video):
+ * the DVP controller receives into a two-half internal bounce buffer, and a
+ * task ("dvp_task") memcpy()s each half (about 15 KB, one half period of
+ * 1.5 ms at the GC0308's ~10 MB/s 640x480 YUYV stream) into the PSRAM frame
+ * buffer. The driver has no overrun check: a copy that starts or finishes more
+ * than one half late reads a half the DMA has already refilled, so a block of
+ * scanlines repeats or comes from further down the frame, and the frame is
+ * still handed over as good. The task is created at configMAX_PRIORITIES - 2
+ * (23), the priority of the Wi-Fi task: the GDMA interrupt wakes it but does
+ * not preempt an equal-priority task, so it waited for that task to block or
+ * for the next tick, several half periods at times. That scheduling delay is
+ * what this file removes (boost_dvp_task), instead of searching the pixels for
+ * damage afterwards. The remaining budget is the PSRAM write speed: the
+ * bounce buffer stays at CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE (a bigger one has
+ * to be one contiguous internal DMA block, which STREAMON could not get). */
+#define DVP_TASK_NAME "dvp_task"
 
 static const char *TAG = "cores3.camera";
 static i2c_master_bus_handle_t s_bus;
@@ -95,84 +96,17 @@ static jpeg_subsampling_t s_subsampling;
 static bool s_stuck;
 static atomic_int s_countdown;
 
-/* Bytes per DVP bounce half, as esp_cam_ctlr_dvp_cam.c sizes it: half the
- * configured buffer, reduced until it divides the frame size. */
-static size_t dvp_half_bytes(void)
+/* The DVP task is created at STREAMON at the Wi-Fi task's priority; raise it
+ * above everything but nothing else so the half-buffer copy preempts at once.
+ * It is deleted with the stream, so this is repeated for every capture. */
+static bool boost_dvp_task(void)
 {
-    size_t half = ((size_t)CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE / 2 + 3) & ~(size_t)3;
-    while (half > 4 && s_frame_bytes % half != 0) {
-        half -= 4;
+    TaskHandle_t task = xTaskGetHandle(DVP_TASK_NAME);
+    if (!task) {
+        return false;
     }
-    return half;
-}
-
-static int row_step(const uint8_t *a, const uint8_t *b, size_t row)
-{
-    unsigned sum = 0, n = 0;
-    for (size_t i = 0; i < row; i += SAMPLE_STRIDE, n++) {
-        sum += (unsigned)abs((int)a[i] - (int)b[i]);
-    }
-    return n ? (int)(sum * 16 / n) : 0;   /* x16 fixed point */
-}
-
-static int cmp_int(const void *x, const void *y)
-{
-    return *(const int *)x - *(const int *)y;
-}
-
-/* Does this scanline carry texture, i.e. is it not one flat colour? */
-static bool row_textured(const uint8_t *cur, size_t row)
-{
-    for (size_t i = 1; i < row; i++) {
-        if (cur[i] != cur[0]) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Scanlines that repeat one a half or a whole bounce buffer above, or that are
- * identical to the one above, are counted in *dups; half boundaries with a
- * jump in content (data from elsewhere) in *seams. */
-static void frame_damage(const uint8_t *frame, size_t *dups, size_t *seams)
-{
-    size_t row = s_frame_bytes / (size_t)s_h;
-    size_t half = dvp_half_bytes();
-    int hr = (half % row == 0) ? (int)(half / row) : 0;   /* rows per bounce half */
-    *dups = *seams = 0;
-
-    /* One PSRAM block for both arrays: this runs once per candidate frame (up
-     * to MAX_REJECTED times per shot) and small internal-heap allocations here
-     * fragment the DMA-capable memory the DVP driver needs at STREAMON. */
-    int *step = heap_caps_malloc(sizeof(int) * 2 * (size_t)s_h, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    int *sorted = step ? step + s_h : NULL;
-    for (int y = 1; y < s_h; y++) {
-        const uint8_t *cur = frame + (size_t)y * row;
-        int lag[3] = { 1, hr, 2 * hr };
-        for (int p = 0; p < 3; p++) {
-            if (lag[p] < 1 || lag[p] > y) {
-                continue;
-            }
-            if (memcmp(cur, cur - (size_t)lag[p] * row, row) == 0 && row_textured(cur, row)) {
-                (*dups)++;
-                break;
-            }
-        }
-    }
-    if (step && sorted && hr > 0) {
-        for (int y = 1; y < s_h; y++) {
-            step[y] = row_step(frame + (size_t)y * row, frame + (size_t)(y - 1) * row, row);
-            sorted[y - 1] = step[y];
-        }
-        qsort(sorted, (size_t)(s_h - 1), sizeof(int), cmp_int);
-        int limit = 2 * sorted[(s_h - 1) / 2] + SEAM_MIN_STEP * 16;
-        for (int y = hr; y < s_h; y += hr) {
-            if (step[y] > limit) {
-                (*seams)++;
-            }
-        }
-    }
-    free(step);
+    vTaskPrioritySet(task, configMAX_PRIORITIES - 1);
+    return true;
 }
 
 /* The frame is written by the CPU (bounce buffer copy), so push dirty lines to
@@ -388,7 +322,11 @@ static esp_err_t grab(struct v4l2_buffer *b)
     int64_t next_tick = until - total_us;
     int next_step = COUNTDOWN_STEPS;
 
-    int rejected = 0;
+    /* Frames the driver reports as incomplete (V4L2_BUF_FLAG_ERROR, short) are
+     * never delivered as good, so the first complete frame once the countdown
+     * is over is the photo: no pixel analysis, no retries, and the shutter
+     * lands one frame period (~62 ms) after the countdown at most. */
+    int flagged = 0;
     for (int frames = 1;; frames++) {
         int64_t now = esp_timer_get_time();
         if (next_step > 0 && now >= next_tick) {
@@ -408,19 +346,14 @@ static esp_err_t grab(struct v4l2_buffer *b)
             return ESP_FAIL;
         }
         bool whole = !(b->flags & V4L2_BUF_FLAG_ERROR) && b->bytesused >= s_frame_bytes;
-        if (whole && next_step == 0 && esp_timer_get_time() >= until) {
+        if (!whole) {
+            flagged++;
+        } else if (next_step == 0 && esp_timer_get_time() >= until) {
             sync_frame(s_buf[b->index]);
-            size_t dups, seams;
-            frame_damage(s_buf[b->index], &dups, &seams);
-            if ((dups <= DUP_ROWS_MAX && seams <= SEAMS_MAX) || rejected >= MAX_REJECTED) {
-                atomic_store(&s_countdown, 0);
-                ESP_LOGI(TAG, "kept frame %d (%u bytes, %u repeated rows, %u seams, %d dropped)", frames,
-                         (unsigned)b->bytesused, (unsigned)dups, (unsigned)seams, rejected);
-                return ESP_OK;
-            }
-            rejected++;
-            ESP_LOGW(TAG, "frame %d has %u repeated rows, %u seams, trying the next", frames,
-                     (unsigned)dups, (unsigned)seams);
+            atomic_store(&s_countdown, 0);
+            ESP_LOGI(TAG, "kept frame %d (%u bytes, %d flagged by the driver)", frames,
+                     (unsigned)b->bytesused, flagged);
+            return ESP_OK;
         }
         if (ioctl(s_fd, VIDIOC_QBUF, b) != 0) {
             atomic_store(&s_countdown, 0);
@@ -524,6 +457,10 @@ static esp_err_t capture(camera_frame_t *out)
         errno = 0;
         if (ioctl(s_fd, VIDIOC_STREAMON, &type) == 0) {
             streaming = true;
+            /* The DVP task exists now: it must outrank the Wi-Fi task. */
+            if (!boost_dvp_task()) {
+                ESP_LOGW(TAG, "no %s to raise: frames may tear", DVP_TASK_NAME);
+            }
         } else {
             int e = errno;
             err = e == ENOMEM ? ESP_ERR_NO_MEM : ESP_FAIL;
