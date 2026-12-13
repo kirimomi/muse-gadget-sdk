@@ -66,13 +66,21 @@
 #define MAX_HEIGHT     480
 static const uint8_t QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20 };
 
-/* The DVP driver copies each half of its internal bounce buffer into the frame
- * buffer from a task. When that task runs late (PSRAM/flash cache contention,
- * Wi-Fi, LCD, audio), a half is copied twice or skipped and the frame carries
- * bands of one scanline repeated. A real scene never repeats a textured
- * scanline byte for byte, so such a frame is dropped and the next one is used. */
+/* The DVP driver receives into a two-half internal bounce buffer and a task
+ * copies each half (HALF_ROWS scanlines) into the frame buffer. When that task
+ * runs late the halves are copied out of step: a 2-half (24 row) block shows up
+ * twice, or rows of a later part of the frame land earlier. A single repeated
+ * scanline is therefore not the signature; the repeat period is a whole half or
+ * the whole bounce buffer, and the damage sits on the half boundaries. Such a
+ * frame is dropped and the next one is used. */
+#ifndef CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE
+#define CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE 32768
+#endif
 #define DUP_ROWS_MAX       4   /* repeated textured scanlines tolerated per frame */
-#define MAX_REJECTED       8   /* then keep the frame rather than never shoot */
+#define SEAMS_MAX          1   /* half boundaries with a visible jump tolerated */
+#define SEAM_MIN_STEP      5   /* a jump counts above 2 x median row step + this */
+#define SAMPLE_STRIDE      8   /* bytes between compared samples along a row */
+#define MAX_REJECTED       24  /* then keep the frame rather than never shoot */
 
 static const char *TAG = "cores3.camera";
 static i2c_master_bus_handle_t s_bus;
@@ -87,23 +95,82 @@ static jpeg_subsampling_t s_subsampling;
 static bool s_stuck;
 static atomic_int s_countdown;
 
-/* Scanlines identical to the one above them that are not a flat colour. */
-static size_t duplicated_rows(const uint8_t *frame)
+/* Bytes per DVP bounce half, as esp_cam_ctlr_dvp_cam.c sizes it: half the
+ * configured buffer, reduced until it divides the frame size. */
+static size_t dvp_half_bytes(void)
 {
-    size_t row = s_frame_bytes / (size_t)s_h, dups = 0;
+    size_t half = ((size_t)CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE / 2 + 3) & ~(size_t)3;
+    while (half > 4 && s_frame_bytes % half != 0) {
+        half -= 4;
+    }
+    return half;
+}
+
+static int row_step(const uint8_t *a, const uint8_t *b, size_t row)
+{
+    unsigned sum = 0, n = 0;
+    for (size_t i = 0; i < row; i += SAMPLE_STRIDE, n++) {
+        sum += (unsigned)abs((int)a[i] - (int)b[i]);
+    }
+    return n ? (int)(sum * 16 / n) : 0;   /* x16 fixed point */
+}
+
+static int cmp_int(const void *x, const void *y)
+{
+    return *(const int *)x - *(const int *)y;
+}
+
+/* Does this scanline carry texture, i.e. is it not one flat colour? */
+static bool row_textured(const uint8_t *cur, size_t row)
+{
+    for (size_t i = 1; i < row; i++) {
+        if (cur[i] != cur[0]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Scanlines that repeat one a half or a whole bounce buffer above, or that are
+ * identical to the one above, are counted in *dups; half boundaries with a
+ * jump in content (data from elsewhere) in *seams. */
+static void frame_damage(const uint8_t *frame, size_t *dups, size_t *seams)
+{
+    size_t row = s_frame_bytes / (size_t)s_h;
+    size_t half = dvp_half_bytes();
+    int hr = (half % row == 0) ? (int)(half / row) : 0;   /* rows per bounce half */
+    *dups = *seams = 0;
+
+    int *step = malloc(sizeof(int) * (size_t)s_h);
+    int *sorted = malloc(sizeof(int) * (size_t)s_h);
     for (int y = 1; y < s_h; y++) {
         const uint8_t *cur = frame + (size_t)y * row;
-        if (memcmp(cur, cur - row, row) != 0) {
-            continue;
-        }
-        for (size_t i = 1; i < row; i++) {
-            if (cur[i] != cur[0]) {
-                dups++;
+        int lag[3] = { 1, hr, 2 * hr };
+        for (int p = 0; p < 3; p++) {
+            if (lag[p] < 1 || lag[p] > y) {
+                continue;
+            }
+            if (memcmp(cur, cur - (size_t)lag[p] * row, row) == 0 && row_textured(cur, row)) {
+                (*dups)++;
                 break;
             }
         }
     }
-    return dups;
+    if (step && sorted && hr > 0) {
+        for (int y = 1; y < s_h; y++) {
+            step[y] = row_step(frame + (size_t)y * row, frame + (size_t)(y - 1) * row, row);
+            sorted[y - 1] = step[y];
+        }
+        qsort(sorted, (size_t)(s_h - 1), sizeof(int), cmp_int);
+        int limit = 2 * sorted[(s_h - 1) / 2] + SEAM_MIN_STEP * 16;
+        for (int y = hr; y < s_h; y += hr) {
+            if (step[y] > limit) {
+                (*seams)++;
+            }
+        }
+    }
+    free(step);
+    free(sorted);
 }
 
 /* The frame is written by the CPU (bounce buffer copy), so push dirty lines to
@@ -338,15 +405,17 @@ static esp_err_t grab(struct v4l2_buffer *b)
         bool whole = !(b->flags & V4L2_BUF_FLAG_ERROR) && b->bytesused >= s_frame_bytes;
         if (whole && next_step == 0 && esp_timer_get_time() >= until) {
             sync_frame(s_buf[b->index]);
-            size_t dups = duplicated_rows(s_buf[b->index]);
-            if (dups <= DUP_ROWS_MAX || rejected >= MAX_REJECTED) {
+            size_t dups, seams;
+            frame_damage(s_buf[b->index], &dups, &seams);
+            if ((dups <= DUP_ROWS_MAX && seams <= SEAMS_MAX) || rejected >= MAX_REJECTED) {
                 atomic_store(&s_countdown, 0);
-                ESP_LOGI(TAG, "kept frame %d (%u bytes, %u repeated rows, %d dropped)", frames,
-                         (unsigned)b->bytesused, (unsigned)dups, rejected);
+                ESP_LOGI(TAG, "kept frame %d (%u bytes, %u repeated rows, %u seams, %d dropped)", frames,
+                         (unsigned)b->bytesused, (unsigned)dups, (unsigned)seams, rejected);
                 return ESP_OK;
             }
             rejected++;
-            ESP_LOGW(TAG, "frame %d has %u repeated rows, trying the next", frames, (unsigned)dups);
+            ESP_LOGW(TAG, "frame %d has %u repeated rows, %u seams, trying the next", frames,
+                     (unsigned)dups, (unsigned)seams);
         }
         if (ioctl(s_fd, VIDIOC_QBUF, b) != 0) {
             atomic_store(&s_countdown, 0);

@@ -163,17 +163,26 @@ int fake_close(int fd)
 static int corrupt_frames_before_clean;
 static int clean_frames_seen;
 
-/* Textured scanlines; a corrupt frame repeats one scanline over a band. */
+/* Smooth textured scanlines. A corrupt frame is what a late DVP copy task
+ * leaves: a 24 row (whole bounce buffer) block repeated, or 12 row halves taken
+ * from further down the frame, so the content jumps at half boundaries. */
 static void fill_frame(uint32_t idx, bool corrupt)
 {
     size_t row = (size_t)fmt_w * 2;
     for (int y = 0; y < fmt_h; y++) {
         for (size_t x = 0; x < row; x++) {
-            buffers[idx][(size_t)y * row + x] = (uint8_t)(x * 7 + y * 13 + (x ^ y));
+            buffers[idx][(size_t)y * row + x] = (uint8_t)((x >> 2) + (size_t)y * 2);
         }
     }
-    for (int y = 101; corrupt && y < 117; y++) {
-        memcpy(&buffers[idx][(size_t)y * row], &buffers[idx][100 * row], row);
+    if (!corrupt) {
+        return;
+    }
+    if (corrupt_frames_before_clean % 2 == 0) {
+        memcpy(&buffers[idx][384 * row], &buffers[idx][360 * row], 24 * row);
+    } else {
+        for (int y = 60; y < 360; y += 24) {
+            memcpy(&buffers[idx][(size_t)y * row], &buffers[idx][(size_t)(y + 40) * row], 12 * row);
+        }
     }
 }
 
