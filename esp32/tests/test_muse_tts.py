@@ -490,7 +490,37 @@ int main(int argc, char **argv)
         if (ok) {
             ok = muse_tts_parser_finish(&p);
         }
-        printf("ok=%d rate=%d total=%zu err=%s\n", ok ? 1 : 0, p.sample_rate, sink.len, p.err_status);
+        printf("ok=%d rate=%d total=%zu err=%s has_err=%d\n",
+               ok ? 1 : 0, p.sample_rate, sink.len, p.err_status, p.has_error ? 1 : 0);
+        for (size_t i = 0; i < sink.len && i < sink.cap; i++) {
+            printf("%d%c", sink.samples[i], (i + 1 == sink.len) ? '\n' : ',');
+        }
+        free(sink.samples);
+        free(in);
+        return 0;
+    }
+
+    if (argc == 2 && strcmp(argv[1], "parse_incremental") == 0) {
+        size_t in_len = 0;
+        uint8_t *in = read_stdin_all(&in_len);
+        /* Input is an unclosed SSE inlineData.data string carrying > MUSE_TTS_PCM_BATCH samples.
+         * Verify decoded PCM is delivered immediately during feed() before the closing quote. */
+        sink_t sink = {
+            .samples = (int16_t *)malloc(4096 * sizeof(int16_t)),
+            .len = 0,
+            .cap = 4096,
+            .last_rate = 0,
+            .abort_after = 0,
+        };
+        assert(sink.samples);
+
+        muse_tts_parser_t p;
+        muse_tts_parser_init(&p, on_pcm, &sink);
+        assert(muse_tts_parser_feed(&p, in, in_len));
+        /* Must have already flushed at least one MUSE_TTS_PCM_BATCH without finish() or closing quote */
+        assert(sink.len >= MUSE_TTS_PCM_BATCH);
+        assert(sink.last_rate == 24000);
+        printf("emitted=%zu rate=%d\n", sink.len, sink.last_rate);
         for (size_t i = 0; i < sink.len && i < sink.cap; i++) {
             printf("%d%c", sink.samples[i], (i + 1 == sink.len) ? '\n' : ',');
         }
@@ -1398,6 +1428,7 @@ typedef struct {
     int status;
     char body[4096];
     size_t body_len;
+    size_t gate_at;             /* pause mid-body at this offset until s_sse_gate_open */
     bool fail_open_once;        /* simulate stale keep-alive open failure */
     bool fail_headers_zero_once;/* simulate server closing idle keep-alive (status 0) */
     bool block_on_read;         /* return -ESP_ERR_HTTP_EAGAIN repeatedly until cancelled */
@@ -1414,8 +1445,14 @@ static int s_open_calls;
 static int s_close_calls;
 static int s_clear_calls;
 static char s_req_bodies[8][2048];
+static char s_http_last_url[256];
+static char s_http_last_content_type[64];
+static char s_http_last_accept[64];
+static char s_http_last_api_key[128];
 static bool s_gate_open;
 static bool s_chunk1_entered;
+static bool s_sse_gate_open;
+static bool s_sse_gate_entered;
 
 struct mock_http_client {
     bool connected;
@@ -1430,12 +1467,29 @@ typedef struct mock_http_client *esp_http_client_handle_t;
 
 static esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *cfg) {
     assert(cfg->keep_alive_enable);
+    assert(cfg->url != NULL);
+    pthread_mutex_lock(&s_mock_mu);
+    snprintf(s_http_last_url, sizeof(s_http_last_url), "%s", cfg->url);
+    s_http_last_content_type[0] = '\0';
+    s_http_last_accept[0] = '\0';
+    s_http_last_api_key[0] = '\0';
+    pthread_mutex_unlock(&s_mock_mu);
     struct mock_http_client *c = (struct mock_http_client *)calloc(1, sizeof(*c));
     c->cur_resp = -1;
     return c;
 }
 static esp_err_t esp_http_client_set_header(esp_http_client_handle_t c, const char *k, const char *v) {
-    (void)c; (void)k; (void)v; return ESP_OK;
+    (void)c;
+    pthread_mutex_lock(&s_mock_mu);
+    if (strcmp(k, "Content-Type") == 0) {
+        snprintf(s_http_last_content_type, sizeof(s_http_last_content_type), "%s", v);
+    } else if (strcmp(k, "Accept") == 0) {
+        snprintf(s_http_last_accept, sizeof(s_http_last_accept), "%s", v);
+    } else if (strcmp(k, "x-goog-api-key") == 0) {
+        snprintf(s_http_last_api_key, sizeof(s_http_last_api_key), "%s", v);
+    }
+    pthread_mutex_unlock(&s_mock_mu);
+    return ESP_OK;
 }
 static esp_err_t esp_http_client_set_timeout_ms(esp_http_client_handle_t c, int ms) { (void)c; (void)ms; return ESP_OK; }
 static esp_err_t esp_http_client_clear_response_buffer(esp_http_client_handle_t c) {
@@ -1524,12 +1578,21 @@ static int esp_http_client_read(esp_http_client_handle_t c, char *buf, int len) 
         vTaskDelay(10);
         return -ESP_ERR_HTTP_EAGAIN;
     }
+    if (r->gate_at > 0 && c->rx_off == r->gate_at && !s_sse_gate_open) {
+        s_sse_gate_entered = true;
+        pthread_cond_broadcast(&s_mock_cv);
+        pthread_mutex_unlock(&s_mock_mu);
+        vTaskDelay(5);
+        return -ESP_ERR_HTTP_EAGAIN;
+    }
     if (c->rx_off >= r->body_len) {
         c->eof_complete = r->complete;
         pthread_mutex_unlock(&s_mock_mu);
         return 0;
     }
-    size_t rem = r->body_len - c->rx_off;
+    size_t limit = (r->gate_at > 0 && c->rx_off < r->gate_at && !s_sse_gate_open)
+                   ? r->gate_at : r->body_len;
+    size_t rem = limit - c->rx_off;
     size_t take = (size_t)len < rem ? (size_t)len : rem;
     memcpy(buf, r->body + c->rx_off, take);
     c->rx_off += take;
@@ -1555,6 +1618,8 @@ static void reset_mock(int count) {
     s_clear_calls = 0;
     s_gate_open = false;
     s_chunk1_entered = false;
+    s_sse_gate_open = false;
+    s_sse_gate_entered = false;
     pthread_mutex_unlock(&s_mock_mu);
 }
 
@@ -2039,6 +2104,115 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* ---- Test 22: Intra-response Gemini SSE streaming (SSE event #1 plays while #2/#3 are gated) ---- */
+    atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_GEMINI);
+    atomic_store(&s_stub_gain_db, 0);
+    reset_mock(1);
+    {
+        mock_resp_t *r = &s_resps[0];
+        r->status = 200;
+        r->complete = true;
+        int n1 = snprintf(
+            r->body, sizeof(r->body),
+            ": keep-alive \"ping\" {ignored}\r\n"
+            "event: message\r\n"
+            "id: 1\r\n"
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":"
+            "{\"mimeType\":\"audio/L16;codec=pcm;rate=24000\",\"data\":\"%s\"}}]}}]}\r\n\r\n",
+            b64_0);
+        assert(n1 > 0 && (size_t)n1 < sizeof(r->body));
+        r->gate_at = (size_t)n1;
+        int n2 = snprintf(
+            r->body + n1, sizeof(r->body) - (size_t)n1,
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":"
+            "{\"mimeType\":\"audio/L16;codec=pcm;rate=24000\",\"data\":\"%s\"}}]}}]}\r\n\r\n"
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":"
+            "{\"mimeType\":\"audio/L16;codec=pcm;rate=24000\",\"data\":\"%s\"}}]}}]}\r\n\r\n"
+            "data: [DONE]\r\n\r\n",
+            b64_1, b64_2);
+        assert(n2 > 0 && (size_t)(n1 + n2) < sizeof(r->body));
+        r->body_len = (size_t)(n1 + n2);
+    }
+
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t sse_read0 = 0;
+    for (int iter = 0; iter < 1000 && sse_read0 < chunk_samples; iter++) {
+        int rate = 0;
+        size_t got = muse_tts_read_pcm(buf + sse_read0, chunk_samples - sse_read0, &rate);
+        if (got > 0) {
+            assert(rate == 24000);
+            sse_read0 += got;
+        } else {
+            vTaskDelay(2);
+        }
+    }
+    /* SSE event #1's PCM is already decoded & readable while SSE events #2/#3 are still blocked! */
+    assert(sse_read0 == chunk_samples);
+    assert(buf[0] == 100 && buf[chunk_samples - 1] == (int16_t)(100 + chunk_samples - 1));
+    assert(muse_tts_status() == MUSE_TTS_RUNNING);
+
+    pthread_mutex_lock(&s_mock_mu);
+    while (!s_sse_gate_entered) {
+        pthread_cond_wait(&s_mock_cv, &s_mock_mu);
+    }
+    assert(strcmp(s_http_last_url,
+                  "https://generativelanguage.googleapis.com/v1beta/models/"
+                  "gemini-3.8-flash-lite-tts:streamGenerateContent?alt=sse") == 0);
+    assert(strcmp(s_http_last_content_type, "application/json") == 0);
+    assert(strcmp(s_http_last_accept, "text/event-stream") == 0);
+    assert(strcmp(s_http_last_api_key, "dummy-" "gemini-" "key") == 0);
+    s_sse_gate_open = true;
+    pthread_cond_broadcast(&s_mock_cv);
+    pthread_mutex_unlock(&s_mock_mu);
+
+    size_t sse_read_rest = drain_until_done(buf + sse_read0, 1024 - sse_read0, &st);
+    assert(st == MUSE_TTS_DONE_OK);
+    assert(sse_read0 + sse_read_rest == chunk_samples * 3);
+    assert(buf[chunk_samples] == 200);
+    assert(buf[chunk_samples * 2] == 300);
+    assert(s_req_count == 1);
+
+    /* ---- Test 23: HTTP 200 mid-stream SSE error stops cleanly and reports DONE_ERROR ---- */
+    reset_mock(3);
+    {
+        mock_resp_t *r = &s_resps[0];
+        r->status = 200;
+        r->complete = true;
+        int n = snprintf(
+            r->body, sizeof(r->body),
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":"
+            "{\"mimeType\":\"audio/L16;rate=24000\",\"data\":\"%s\"}}]}}]}\r\n\r\n"
+            "data: {\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"backend error\"}}\r\n\r\n",
+            b64_0);
+        assert(n > 0 && (size_t)n < sizeof(r->body));
+        r->body_len = (size_t)n;
+    }
+    set_sse_pcm_resp(1, b64_1);
+    set_sse_pcm_resp(2, b64_2);
+
+    assert(muse_tts_start(reply, reply_len));
+    size_t got23 = drain_until_done(buf, 1024, &st);
+    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(got23 == chunk_samples);  /* audio before error still played */
+    assert(s_req_count == 1);        /* did not request subsequent sentence chunks */
+
+    /* ---- Test 24: HTTP 200 SSE error without status field -> DONE_ERROR, 0 samples ---- */
+    reset_mock(1);
+    {
+        mock_resp_t *r = &s_resps[0];
+        r->status = 200;
+        r->complete = true;
+        int n = snprintf(
+            r->body, sizeof(r->body),
+            "data: {\"error\":{\"code\":429,\"message\":\"quota exceeded\"}}\r\n\r\n");
+        assert(n > 0 && (size_t)n < sizeof(r->body));
+        r->body_len = (size_t)n;
+    }
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    size_t got24 = drain_until_done(buf, 1024, &st);
+    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(got24 == 0);
+
     return 0;
 }
 """
@@ -2189,6 +2363,13 @@ int main(void) {
         samples = [int(x) for x in lines[1].split(",") if x] if len(lines) > 1 and lines[1] else []
         return hdr["ok"] == "1", int(hdr["rate"]), samples, hdr["err"]
 
+    def run_parse_hdr(self, payload: bytes, step: int = 0) -> tuple[dict[str, str], list[int]]:
+        proc = subprocess.run([str(self.core_exe), "parse", str(step)], input=payload, capture_output=True, check=True)
+        lines = proc.stdout.decode().splitlines()
+        hdr = dict(item.split("=", 1) for item in lines[0].split(" "))
+        samples = [int(x) for x in lines[1].split(",") if x] if len(lines) > 1 and lines[1] else []
+        return hdr, samples
+
     def test_validators_and_url(self) -> None:
         subprocess.run([str(self.core_exe), "selftest"], check=True)
 
@@ -2273,10 +2454,64 @@ int main(void) {
                 "status": "INVALID_ARGUMENT",
             }
         }).encode("utf-8")
-        ok, _, got, err = self.run_parse(payload, step=1)
-        self.assertTrue(ok)
+        hdr, got = self.run_parse_hdr(payload, step=1)
+        self.assertEqual(hdr["ok"], "1")
         self.assertEqual(got, [])
-        self.assertEqual(err, "INVALID_ARGUMENT")
+        self.assertEqual(hdr["err"], "INVALID_ARGUMENT")
+        self.assertEqual(hdr["has_err"], "1")
+
+        # SSE error without status field still sets has_err=1
+        sse_err = b'data: {"error":{"code":429,"message":"quota exceeded"}}\r\n\r\n'
+        hdr2, got2 = self.run_parse_hdr(sse_err, step=1)
+        self.assertEqual(hdr2["ok"], "1")
+        self.assertEqual(got2, [])
+        self.assertEqual(hdr2["err"], "")
+        self.assertEqual(hdr2["has_err"], "1")
+
+    def test_sse_comments_metadata_and_incremental_decode(self) -> None:
+        # SSE comments with quotes/unbalanced braces, event/id/retry metadata,
+        # LF/CRLF/CR terminators, data:{...} without space, odd-byte split, and [DONE]
+        samples = [((i * 193) % 65536) - 32768 for i in range(400)]
+        raw = struct.pack(f"<{len(samples)}h", *samples)
+        c1 = base64.b64encode(raw[:199]).decode("ascii")
+        c2 = base64.b64encode(raw[199:501]).decode("ascii")
+        c3 = base64.b64encode(raw[501:]).decode("ascii")
+        sse = (
+            ': keep-alive "unclosed {brace\r\n'
+            'event: message "quoted"\n'
+            'id: {42}\r'
+            'retry: 3000\r\n'
+            'data:{"candidates":[{"content":{"parts":[{"inlineData":'
+            '{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"' + c1 + '"}}]}}]}\n\n'
+            ': midpoint comment\n'
+            'data: {"candidates":[{"content":{"parts":[{"inlineData":'
+            '{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"' + c2 + '"}}]}}]}\r\n\r\n'
+            'data: {"candidates":[{"content":{"parts":[{"inlineData":'
+            '{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"' + c3 + '"}}]}}]}\r\n\r\n'
+            'data: [DONE]\r\n\r\n'
+        ).encode("utf-8")
+
+        for step in (0, 31, 1):
+            hdr, got = self.run_parse_hdr(sse, step=step)
+            self.assertEqual(hdr["ok"], "1", f"step={step}")
+            self.assertEqual(hdr["rate"], "24000")
+            self.assertEqual(hdr["has_err"], "0")
+            self.assertEqual(got, samples)
+
+        # Incremental base64 decoding: >256 samples delivered BEFORE closing quote of inlineData.data
+        big_samples = [((i * 97) % 65536) - 32768 for i in range(600)]
+        big_b64 = base64.b64encode(struct.pack(f"<{len(big_samples)}h", *big_samples)).decode("ascii")
+        unclosed = (
+            'data: {"candidates":[{"content":{"parts":[{"inlineData":'
+            '{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"' + big_b64
+        ).encode("utf-8")
+        proc = subprocess.run([str(self.core_exe), "parse_incremental"], input=unclosed, capture_output=True, check=True)
+        lines = proc.stdout.decode().splitlines()
+        inc_hdr = dict(item.split("=", 1) for item in lines[0].split(" "))
+        emitted = [int(x) for x in lines[1].split(",") if x]
+        self.assertGreaterEqual(int(inc_hdr["emitted"]), 256)
+        self.assertEqual(int(inc_hdr["rate"]), 24000)
+        self.assertEqual(emitted, big_samples[:len(emitted)])
 
     def test_settings_persistence_and_owner_wipe(self) -> None:
         subprocess.run([str(self.settings_exe)], check=True)

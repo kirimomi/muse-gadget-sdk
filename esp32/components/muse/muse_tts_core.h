@@ -72,7 +72,7 @@ bool muse_tts_validate_ident(const char *s, size_t max_len);
 /* Builds the Gemini streamGenerateContent SSE endpoint URL for `model`. */
 bool muse_tts_build_url(const char *model, char *out, size_t cap);
 
-/* Builds the Gemini generateContent JSON request body for `text` and optional `voice`.
+/* Builds the Gemini streamGenerateContent JSON request body for `text` and optional `voice`.
  * Preserves UTF-8 text verbatim while escaping JSON control/quote/backslash characters.
  * Returns the length written (excluding NUL), or 0 if invalid or it doesn't fit cap. */
 size_t muse_tts_build_request(const char *text, const char *voice, char *out, size_t cap);
@@ -125,9 +125,11 @@ typedef struct {
     /* JSON / SSE scanner state */
     uint8_t state;
     bool esc;
+    bool sse_line_start;
     bool expect_val;
     bool expect_inline_obj;
     bool expect_error_obj;
+    bool has_error;
     uint8_t cur_key;
     uint16_t depth;
     uint16_t inline_depth;

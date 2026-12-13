@@ -46,6 +46,7 @@ static const char *TAG = "muse_tts";
 #define TTS_TEXT_MAX 1024                 /* matches CAPTION_TEXT in muse_chat_session.cpp */
 #define TTS_REQ_MAX (TTS_TEXT_MAX * 4 + 512)
 #define TTS_RX_BUF 1024
+#define TTS_SSE_RX_SLICE 512              /* <= TTS_RX_BUF: low-latency SSE read slice (~8 ms @ 24 kHz) */
 #if defined(CONFIG_MUSE_HATCH_COMPACT_BUFFERS) && CONFIG_MUSE_HATCH_COMPACT_BUFFERS
 #define TTS_PCM_BUF_BYTES (64 * 1024)     /* ~1.36 s of 24 kHz / ~2.0 s of 16 kHz mono PCM16 */
 #else
@@ -54,7 +55,7 @@ static const char *TAG = "muse_tts";
 #define TTS_PCM_BUF_FALLBACK_BYTES (16 * 1024)
 #define TTS_TASK_STACK (16 * 1024)
 #define TTS_CONNECT_TIMEOUT_MS 15000
-#define TTS_READ_SLICE_MS 250
+#define TTS_READ_SLICE_MS 50
 #define TTS_STALL_TIMEOUT_US (25LL * 1000000LL)
 #define TTS_TOTAL_TIMEOUT_US (120LL * 1000000LL)
 #define CARTESIA_WS_HDR_MAX 4096
@@ -238,10 +239,16 @@ static bool run_gemini_tts_chunk(esp_http_client_handle_t client, uint32_t gen,
             ESP_LOGW(TAG, "Gemini TTS stream stalled");
             break;
         }
-        int n = esp_http_client_read(client, (char *)rx_buf, TTS_RX_BUF);
+        int n = esp_http_client_read(client, (char *)rx_buf, TTS_SSE_RX_SLICE);
         if (n > 0) {
             if (!muse_tts_parser_feed(parser, rx_buf, (size_t)n)) {
                 break;
+            }
+            if (parser->has_error && parser->depth == 0) {
+                ESP_LOGW(TAG, "Gemini TTS SSE error (%s)",
+                         parser->err_status[0] ? parser->err_status : "error");
+                close_http_conn(client, conn_open);
+                return false;
             }
             /* Update after feeding so playback backpressure in on_pcm() never
              * counts toward the network stall timeout. */
@@ -264,6 +271,12 @@ static bool run_gemini_tts_chunk(esp_http_client_handle_t client, uint32_t gen,
         return false;
     }
     if (!muse_tts_parser_finish(parser)) {
+        close_http_conn(client, conn_open);
+        return false;
+    }
+    if (parser->has_error) {
+        ESP_LOGW(TAG, "Gemini TTS SSE error (%s)",
+                 parser->err_status[0] ? parser->err_status : "error");
         close_http_conn(client, conn_open);
         return false;
     }
@@ -348,6 +361,7 @@ static bool run_gemini_tts(uint32_t gen, const char *text)
         goto cleanup;
     }
     if (esp_http_client_set_header(client, "Content-Type", "application/json") != ESP_OK ||
+        esp_http_client_set_header(client, "Accept", "text/event-stream") != ESP_OK ||
         esp_http_client_set_header(client, "x-goog-api-key", api_key) != ESP_OK) {
         ESP_LOGW(TAG, "Gemini TTS header setup failed");
         goto cleanup;

@@ -28,6 +28,7 @@ enum {
     J_STR_DATA,
     J_STR_ERR_STATUS,
     J_STR_SKIP,
+    J_SSE_SKIP_LINE,
 };
 
 enum {
@@ -778,6 +779,7 @@ void muse_tts_parser_init(muse_tts_parser_t *p, muse_tts_pcm_cb_t cb, void *ctx)
     memset(p, 0, sizeof(*p));
     p->cb = cb;
     p->cb_ctx = ctx;
+    p->sse_line_start = true;
     p->sample_rate = MUSE_TTS_DEFAULT_RATE;
     p->channels = 1;
 }
@@ -790,7 +792,30 @@ bool muse_tts_parser_feed(muse_tts_parser_t *p, const uint8_t *data, size_t len)
     for (size_t i = 0; i < len; i++) {
         uint8_t c = data[i];
         switch (p->state) {
+        case J_SSE_SKIP_LINE:
+            if (c == '\n' || c == '\r') {
+                p->state = J_SCAN;
+                p->sse_line_start = true;
+            }
+            break;
+
         case J_SCAN:
+            if (p->depth == 0) {
+                if (c == '\n' || c == '\r') {
+                    p->sse_line_start = true;
+                    break;
+                }
+                if (p->sse_line_start) {
+                    if (c == ':' || c == 'e' || c == 'i' || c == 'r') {
+                        p->sse_line_start = false;
+                        p->state = J_SSE_SKIP_LINE;
+                        break;
+                    }
+                    if (c != ' ' && c != '\t') {
+                        p->sse_line_start = false;
+                    }
+                }
+            }
             if (c == '"') {
                 p->esc = false;
                 if (p->expect_val) {
@@ -834,7 +859,10 @@ bool muse_tts_parser_feed(muse_tts_parser_t *p, const uint8_t *data, size_t len)
             } else if (c == '}') {
                 if (p->depth > 0) {
                     if (p->depth == p->inline_depth) p->inline_depth = 0;
-                    if (p->depth == p->error_depth) p->error_depth = 0;
+                    if (p->depth == p->error_depth) {
+                        p->error_depth = 0;
+                        p->has_error = true;
+                    }
                     p->depth--;
                 }
                 p->expect_val = false;
@@ -863,7 +891,7 @@ bool muse_tts_parser_feed(muse_tts_parser_t *p, const uint8_t *data, size_t len)
                     p->key_buf[p->key_len] = '\0';
                     if (strcmp(p->key_buf, "inlineData") == 0) {
                         p->expect_inline_obj = true;
-                    } else if (strcmp(p->key_buf, "error") == 0) {
+                    } else if (p->depth == 1 && strcmp(p->key_buf, "error") == 0) {
                         p->expect_error_obj = true;
                     } else if (p->inline_depth && p->depth == p->inline_depth) {
                         if (strcmp(p->key_buf, "mimeType") == 0) {
@@ -946,6 +974,7 @@ bool muse_tts_parser_feed(muse_tts_parser_t *p, const uint8_t *data, size_t len)
                 p->esc = true;
             } else if (c == '"') {
                 p->err_status[p->err_len] = '\0';
+                p->has_error = true;
                 p->state = J_SCAN;
             } else if ((size_t)p->err_len + 1u < sizeof(p->err_status)) {
                 p->err_status[p->err_len++] = (char)c;
