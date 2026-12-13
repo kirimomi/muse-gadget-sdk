@@ -132,13 +132,13 @@ int main(int argc, char **argv)
         assert(muse_tts_cartesia_voice_at(99) == NULL);
         assert(strcmp(muse_tts_cartesia_resolve_voice(""), v0->id) == 0);
         assert(strcmp(muse_tts_cartesia_resolve_voice(NULL), v0->id) == 0);
-        assert(strcmp(muse_tts_cartesia_resolve_voice("yumiko"), v0->id) == 0);
-        assert(strcmp(muse_tts_cartesia_resolve_voice("YUKI"), "59d4fd2f-f5eb-4410-8105-58db7661144f") == 0);
+        assert(strcmp(muse_tts_cartesia_resolve_voice("aiko"), v0->id) == 0);
+        assert(strcmp(muse_tts_cartesia_resolve_voice("YUZUKI"), "cb21b4af-0e46-44f7-9128-51be7f898311") == 0);
         assert(strcmp(muse_tts_cartesia_resolve_voice("11111111-2222-3333-4444-555555555555"),
                       "11111111-2222-3333-4444-555555555555") == 0);
         assert(strcmp(muse_tts_cartesia_voice_display(""), "Aiko") == 0);
         assert(strcmp(muse_tts_cartesia_voice_display(v0->id), "Aiko") == 0);
-        assert(strcmp(muse_tts_cartesia_voice_display("kenji"), "Kenji") == 0);
+        assert(strcmp(muse_tts_cartesia_voice_display("naoki"), "Naoki") == 0);
         assert(strcmp(muse_tts_cartesia_voice_display("11111111-2222-3333-4444-555555555555"),
                       "11111111-2222-3333-4444-555555555555") == 0);
 
@@ -506,7 +506,7 @@ int main(void)
     assert(muse_settings_set_cartesia_key(dummy_ckey) == ESP_OK);
     assert(muse_settings_cartesia_key_gen() != gen0);
     assert(muse_settings_tts_configured());
-    assert(muse_settings_set_cartesia_voice("59d4fd2f-f5eb-4410-8105-58db7661144f") == ESP_OK);
+    assert(muse_settings_set_cartesia_voice("cb21b4af-0e46-44f7-9128-51be7f898311") == ESP_OK);
     assert(muse_settings_set_cartesia_model("sonic-3") == ESP_OK);
 
     memset(&s, 0, sizeof(s));
@@ -517,7 +517,7 @@ int main(void)
     muse_settings_cartesia_voice(cvoice);
     muse_settings_cartesia_model(cmodel);
     assert(strcmp(ckey, dummy_ckey) == 0);
-    assert(strcmp(cvoice, "59d4fd2f-f5eb-4410-8105-58db7661144f") == 0);
+    assert(strcmp(cvoice, "cb21b4af-0e46-44f7-9128-51be7f898311") == 0);
     assert(strcmp(cmodel, "sonic-3") == 0);
 
     /* Owner wipe clears Cartesia key & resets provider/voice/model */
@@ -536,7 +536,7 @@ int main(void)
     assert(muse_settings_set_cartesia_key(dummy_ckey) == ESP_OK);
     assert(muse_settings_set_cartesia_key("") == ESP_OK);
     assert(muse_settings_cartesia_key_len() == 0);
-    assert(muse_settings_set_cartesia_voice("Kenji") == ESP_OK);
+    assert(muse_settings_set_cartesia_voice("Naoki") == ESP_OK);
     assert(muse_settings_set_cartesia_voice("") == ESP_OK);
     muse_settings_cartesia_voice(cvoice);
     assert(strcmp(cvoice, "Aiko") == 0);
@@ -1431,7 +1431,7 @@ int main(int argc, char **argv) {
     assert(strstr(s_ws_req_bodies[0], "\"sample_rate\":16000") != NULL);
     assert(strstr(s_ws_req_bodies[0], "\"encoding\":\"pcm_s16le\"") != NULL);
     assert(strstr(s_ws_req_bodies[0], "\"language\":\"ja\"") != NULL);
-    assert(strstr(s_ws_req_bodies[0], "2b568345-1d48-4047-b25f-7baccf842eb0") != NULL);
+    assert(strstr(s_ws_req_bodies[0], "498e7f37-7fa3-4e2c-b8e2-8b6e9276f956") != NULL);
 
     /* ---- Test 8: Persistent WS reused on second reply (0 extra connects) ---- */
     reset_ws_mock();
@@ -1773,14 +1773,14 @@ int main(void) {
     def test_cartesia_request_json_japanese_presets_and_custom_uuid(self) -> None:
         text = 'こんにちは、"Cartesia"！\n改行と\\バックスラッシュ\tタブ'
         proc = subprocess.run(
-            [str(self.core_exe), "cartesia_request", text, "sonic-3.6", "Yuki", "ja", "ctx-123", "0"],
+            [str(self.core_exe), "cartesia_request", text, "sonic-3.6", "Yuzuki", "ja", "ctx-123", "0"],
             capture_output=True,
             check=True,
         )
         body = json.loads(proc.stdout.decode("utf-8"))
         self.assertEqual(body["model_id"], "sonic-3.6")
         self.assertEqual(body["transcript"], text)
-        self.assertEqual(body["voice"], {"mode": "id", "id": "59d4fd2f-f5eb-4410-8105-58db7661144f"})
+        self.assertEqual(body["voice"], {"mode": "id", "id": "cb21b4af-0e46-44f7-9128-51be7f898311"})
         self.assertEqual(body["output_format"], {"container": "raw", "encoding": "pcm_s16le", "sample_rate": 16000})
         self.assertEqual(body["language"], "ja")
         self.assertEqual(body["context_id"], "ctx-123")
