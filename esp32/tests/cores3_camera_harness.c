@@ -184,7 +184,7 @@ int fake_ioctl(int fd, unsigned long request, void *arg)
         }
         return 0;
     case VIDIOC_QUERYBUF:
-        assert(b->index < 2);
+        assert(b->index < 4);
         b->length = (uint32_t)active_frame_bytes();
         b->m.offset = b->index;
         return 0;
@@ -228,7 +228,7 @@ void *fake_mmap(void *addr, size_t len, int prot, int flags, int fd, long offset
     (void)addr;
     (void)prot;
     (void)flags;
-    assert(fd == FD && len == active_frame_bytes() && offset >= 0 && offset < 2);
+    assert(fd == FD && len == active_frame_bytes() && offset >= 0 && offset < 4);
     return buffers[offset] + (unaligned_mmap ? 4 : 0);
 }
 

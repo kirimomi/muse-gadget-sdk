@@ -52,7 +52,7 @@
 #include "muse_settings.h"
 #include "muse_state.h"
 
-#define BUFFERS            2
+#define BUFFERS            4
 #define WAKE_MS            100      /* AXP2101 rails + AW9523B enable + GC0308 settle (matches bsp_camera.c) */
 #define SETTLE_US          1500000  /* minimum auto exposure and white balance settle */
 #define COUNTDOWN_STEPS    3        /* 3, 2, 1 before shutter */
