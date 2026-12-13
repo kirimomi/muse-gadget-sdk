@@ -97,7 +97,14 @@ typedef struct fake_i2c_bus *i2c_master_bus_handle_t;
 #define BSP_CAMERA_D5             (GPIO_NUM_16)
 #define BSP_CAMERA_D6             (GPIO_NUM_48)
 #define BSP_CAMERA_D7             (GPIO_NUM_47)
+#define BSP_CAMERA_VFLIP          (0)
+#define BSP_CAMERA_HFLIP          (0)
 #define BSP_CAMERA_XCLK_CLOCK_MHZ (20)
+
+typedef struct lv_indev lv_indev_t;
+lv_indev_t *bsp_display_get_input_dev(void);
+bool bsp_display_lock(uint32_t timeout_ms);
+void bsp_display_unlock(void);
 
 typedef enum {
     BSP_FEATURE_SD,
@@ -132,7 +139,13 @@ esp_err_t esp_video_deinit(void);
 enum {
     VIDIOC_G_FMT = 1, VIDIOC_S_FMT, VIDIOC_REQBUFS, VIDIOC_QUERYBUF, VIDIOC_QBUF,
     VIDIOC_DQBUF, VIDIOC_STREAMON, VIDIOC_STREAMOFF, VIDIOC_S_DQBUF_TIMEOUT,
+    VIDIOC_S_EXT_CTRLS,
 };
+#define V4L2_CTRL_CLASS_USER        0x00980000
+#define V4L2_CID_HFLIP              (V4L2_CTRL_CLASS_USER | 0x914)
+#define V4L2_CID_VFLIP              (V4L2_CTRL_CLASS_USER | 0x915)
+struct v4l2_ext_control { uint32_t id; int32_t value; };
+struct v4l2_ext_controls { uint32_t ctrl_class, count; struct v4l2_ext_control *controls; };
 #define V4L2_BUF_TYPE_VIDEO_CAPTURE 1
 #define V4L2_MEMORY_MMAP            1
 #define V4L2_PIX_FMT_YUYV           0x56595559

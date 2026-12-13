@@ -67,18 +67,23 @@ CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
 
 # Built-in GC0308 camera over 8-bit DVP for camera.capture and Photo with voice notes.
-# The ESP32-S3 DVP driver (esp_cam_sensor) allocates a contiguous internal DMA bounce
-# buffer at VIDIOC_STREAMON, copied to the frame buffer by a task half by half; a
-# larger bounce buffer gives that task more slack (frames it still garbles are
-# dropped in cores3_camera.c).
+# CoreS3 has Quad PSRAM (80 MHz) shared with XIP code/rodata, stacks, Wi-Fi/BLE and LVGL,
+# and a fixed 20 MHz oscillator on the GC0308 module. At VGA (640x480 YUYV 16 fps, ~10 MB/s
+# active), the internal DMA bounce half-buffer (~1.4 ms) overruns under Quad PSRAM bus
+# contention even with dvp_task at top priority. QVGA (320x240 YUYV 20 fps subsample,
+# 153.6 KB/frame, ~3.1 MB/s) matches Espressif's m5stack_core_s3 BSP and M5Stack's CoreS3
+# camera defaults, cuts PSRAM bandwidth by >3x and frame buffers by 4x, and lets a 16 KB
+# internal DMA bounce buffer (two 7,680 B halves, 12 rows, ~2.25 ms/half) avoid the 32 KB
+# contiguous internal DMA OOM (video->ops->start=0x101) with ample copy headroom.
 # Disable the unused SPI camera driver so it doesn't pull SPI_SLAVE_ISR_IN_IRAM.
 CONFIG_MUSE_CORES3_CAMERA=y
 CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=y
 CONFIG_CAM_CTRL_DVP_ENABLE=y
-CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=32768
+CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=16384
 CONFIG_CAM_CTRL_DVP_LOG_ENABLE=n
 CONFIG_CAM_CTRL_SPI_ENABLE=n
 CONFIG_CAMERA_GC0308=y
 CONFIG_CAMERA_GC0308_AUTO_DETECT_DVP_INTERFACE_SENSOR=y
-CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS=y
-CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_YUV422_YUYV_640X480_16FPS=y
+CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS=n
+CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_320X240_20FPS=y
+CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_YUV422_YUYV_320X240_20FPS=y

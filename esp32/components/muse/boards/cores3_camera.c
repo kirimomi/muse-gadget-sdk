@@ -58,29 +58,28 @@
 #define COUNTDOWN_STEPS    3        /* 3, 2, 1 before shutter */
 #define FRAME_WAIT_S       2        /* a stream that stops sending frames */
 #define GRAB_HEADROOM_US   3000000  /* extra budget for frames the driver flags as broken */
+#define DISPLAY_LOCK_MS    200      /* bounded LVGL pause while grabbing the final frame */
 /* The JPEG has to fit in this: a 380 KB one, about 510 KB as base64, made
  * Muse time out. */
 #define JPEG_MAX_BYTES (150 * 1024)
-#define JPEG_MIN_BUF   JPEG_MAX_BYTES
+#define JPEG_MIN_BUF   (2 * JPEG_MAX_BYTES)  /* headroom so oversized high-Q encodes step down cleanly */
 #define MAX_WIDTH      640
 #define MAX_HEIGHT     480
 static const uint8_t QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20 };
 
-/* Why a frame used to come out torn, from esp_cam_ctlr_dvp_cam.c (esp_video):
- * the DVP controller receives into a two-half internal bounce buffer, and a
- * task ("dvp_task") memcpy()s each half (about 15 KB, one half period of
- * 1.5 ms at the GC0308's ~10 MB/s 640x480 YUYV stream) into the PSRAM frame
- * buffer. The driver has no overrun check: a copy that starts or finishes more
- * than one half late reads a half the DMA has already refilled, so a block of
- * scanlines repeats or comes from further down the frame, and the frame is
- * still handed over as good. The task is created at configMAX_PRIORITIES - 2
- * (23), the priority of the Wi-Fi task: the GDMA interrupt wakes it but does
- * not preempt an equal-priority task, so it waited for that task to block or
- * for the next tick, several half periods at times. That scheduling delay is
- * what this file removes (boost_dvp_task), instead of searching the pixels for
- * damage afterwards. The remaining budget is the PSRAM write speed: the
- * bounce buffer stays at CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE (a bigger one has
- * to be one contiguous internal DMA block, which STREAMON could not get). */
+/* Why frames used to tear on CoreS3, from esp_cam_ctlr_dvp_cam.c (esp_video):
+ * the ESP32-S3 DVP controller receives into a two-half internal SRAM bounce
+ * buffer, and "dvp_task" memcpy()s each half into the PSRAM frame buffer with
+ * no overrun check. CoreS3 has Quad PSRAM (80 MHz) shared with XIP code/rodata,
+ * stacks, Wi-Fi/BLE and LVGL, and a fixed 20 MHz oscillator on the GC0308.
+ * Three layers keep the copy inside its half-buffer budget:
+ *   1. QVGA (320x240 YUYV 20 fps, sdkconfig) cuts PSRAM bandwidth from ~10 MB/s
+ *      to ~3.1 MB/s and lets a 16 KB internal DMA bounce buffer (two 7,680 B
+ *      halves, ~2.25 ms/half) avoid 32 KB contiguous internal DMA OOMs.
+ *   2. boost_dvp_task() raises "dvp_task" above the Wi-Fi task (23 -> 24) so
+ *      GDMA half-buffer events preempt immediately.
+ *   3. lock_display() pauses LVGL only for the ~100 ms final frame grab (after
+ *      the 3-2-1 countdown) so LCD/UI rendering does not contend on Quad PSRAM. */
 #define DVP_TASK_NAME "dvp_task"
 
 static const char *TAG = "cores3.camera";
@@ -107,6 +106,45 @@ static bool boost_dvp_task(void)
     }
     vTaskPrioritySet(task, configMAX_PRIORITIES - 1);
     return true;
+}
+
+/* Pause LVGL while grabbing the kept frame so UI rendering and SPI LCD DMA do
+ * not contend with DVP copies on Quad PSRAM. Safe when the display has not
+ * started (bsp_display_get_input_dev() == NULL) or if the lock times out. */
+static bool lock_display(void)
+{
+    if (!bsp_display_get_input_dev()) {
+        return false;
+    }
+    return bsp_display_lock(DISPLAY_LOCK_MS);
+}
+
+static void unlock_display(bool *locked)
+{
+    if (*locked) {
+        bsp_display_unlock();
+        *locked = false;
+    }
+}
+
+/* esp_cam_sensor's GC0308 320x240 subsample table enables H-mirror (0x14=0x11),
+ * unlike its 640x480 table (0x14=0x10). Normalize to the BSP orientation so
+ * captures are never unexpectedly mirrored. */
+static void apply_orientation(void)
+{
+    struct v4l2_ext_control ctrls[2] = {
+        { .id = V4L2_CID_HFLIP, .value = BSP_CAMERA_HFLIP },
+        { .id = V4L2_CID_VFLIP, .value = BSP_CAMERA_VFLIP },
+    };
+    struct v4l2_ext_controls cs = {
+        .ctrl_class = V4L2_CTRL_CLASS_USER,
+        .count = 2,
+        .controls = ctrls,
+    };
+    if (ioctl(s_fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
+        ESP_LOGW(TAG, "camera orientation control failed (hflip=%d, vflip=%d)",
+                 BSP_CAMERA_HFLIP, BSP_CAMERA_VFLIP);
+    }
 }
 
 /* The frame is written by the CPU (bounce buffer copy), so push dirty lines to
@@ -268,6 +306,7 @@ static esp_err_t open_camera(void)
     s_w = (int)fmt.fmt.pix.width;
     s_h = (int)fmt.fmt.pix.height;
     s_frame_bytes = (size_t)s_w * (size_t)s_h * bpp;
+    apply_orientation();
 
     struct v4l2_requestbuffers req = {
         .count = BUFFERS, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP,
@@ -296,12 +335,12 @@ fail:
 }
 
 /* Verify the stream produces frames, count down 3-2-1 with screen hint and beep
- * while draining frames so GC0308 AEC/AWB settle (>= SETTLE_US), then keep the
- * first whole frame once the countdown ends. */
-static esp_err_t grab(struct v4l2_buffer *b)
+ * while draining frames so GC0308 AEC/AWB settle (>= SETTLE_US), then quiet
+ * LVGL and keep the next fresh complete frame once the countdown ends. */
+static esp_err_t grab(struct v4l2_buffer *b, bool *display_locked)
 {
     /* Confirm the sensor is streaming before announcing the countdown. This also
-     * gives the voice task one frame period (~62 ms) to reopen codecs if waking
+     * gives the voice task one frame period (~50 ms) to reopen codecs if waking
      * from battery sleep. */
     if (ioctl(s_fd, VIDIOC_DQBUF, b) != 0) {
         return ESP_ERR_TIMEOUT;
@@ -323,10 +362,12 @@ static esp_err_t grab(struct v4l2_buffer *b)
     int next_step = COUNTDOWN_STEPS;
 
     /* Frames the driver reports as incomplete (V4L2_BUF_FLAG_ERROR, short) are
-     * never delivered as good, so the first complete frame once the countdown
-     * is over is the photo: no pixel analysis, no retries, and the shutter
-     * lands one frame period (~62 ms) after the countdown at most. */
+     * never delivered as good. Once the countdown finishes, lock the display
+     * and discard the one in-flight frame that started while LVGL was still
+     * drawing, then keep the next complete frame captured on a quiet bus. */
     int flagged = 0;
+    bool quiet_started = false;
+    int quiet_discarded = 0;
     for (int frames = 1;; frames++) {
         int64_t now = esp_timer_get_time();
         if (next_step > 0 && now >= next_tick) {
@@ -337,6 +378,10 @@ static esp_err_t grab(struct v4l2_buffer *b)
                 until = next_tick;
             }
         }
+        if (!quiet_started && next_step == 0 && esp_timer_get_time() >= until) {
+            quiet_started = true;
+            *display_locked = lock_display();
+        }
         if (ioctl(s_fd, VIDIOC_DQBUF, b) != 0 || esp_timer_get_time() - start > grab_limit_us) {
             atomic_store(&s_countdown, 0);
             return ESP_ERR_TIMEOUT;
@@ -346,9 +391,14 @@ static esp_err_t grab(struct v4l2_buffer *b)
             return ESP_FAIL;
         }
         bool whole = !(b->flags & V4L2_BUF_FLAG_ERROR) && b->bytesused >= s_frame_bytes;
-        if (!whole) {
+        if (quiet_started && *display_locked && quiet_discarded == 0) {
+            quiet_discarded++;
+            if (!whole) {
+                flagged++;
+            }
+        } else if (!whole) {
             flagged++;
-        } else if (next_step == 0 && esp_timer_get_time() >= until) {
+        } else if (quiet_started) {
             sync_frame(s_buf[b->index]);
             atomic_store(&s_countdown, 0);
             ESP_LOGI(TAG, "kept frame %d (%u bytes, %d flagged by the driver)", frames,
@@ -479,11 +529,13 @@ static esp_err_t capture(camera_frame_t *out)
          * countdown so the subject can see it and audio wakes if resting. */
         muse_state_set_asleep(false);
         struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP };
-        err = grab(&b);
+        bool display_locked = false;
+        err = grab(&b, &display_locked);
         if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0 && ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {
             s_stuck = true;
             err = ESP_ERR_INVALID_RESPONSE;
         }
+        unlock_display(&display_locked);
         /* Play the shutter click at capture time, then encode from the mmap'd
          * buffer before teardown. */
         if (err == ESP_OK) {

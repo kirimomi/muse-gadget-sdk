@@ -27,18 +27,24 @@
 
 #define MAX_W 640
 #define MAX_H 480
+#define QVGA_W 320
+#define QVGA_H 240
 #define FD    9
 
 static struct fake_i2c_bus { int unused; } s_shared_bus;
 static i2c_master_bus_handle_t expected_bus = &s_shared_bus;
+static struct lv_indev { int unused; } s_touch_indev;
 
 static bool power_on, video_live, streaming, sensor = true, frames = true;
-static bool video_init_fail, streamoff_fail, unaligned_mmap;
+static bool video_init_fail, streamoff_fail, unaligned_mmap, ext_ctrls_fail;
+static bool display_ready = true, display_lock_ok = true, display_locked;
+static int display_locks, display_unlocks, dqbuf_while_locked;
+static int orientation_calls, last_hflip = -1, last_vflip = -1;
 static int reqbufs_errno, streamon_errno;
 static int deinit_busy_retries;
 static int power_ons, power_offs, video_inits, video_deinits, opens, closes;
 static int encoders_live, aligned_live, aligned_allocs;
-static uint32_t fmt_w = MAX_W, fmt_h = MAX_H, fmt_pix = V4L2_PIX_FMT_YUYV;
+static uint32_t fmt_w = QVGA_W, fmt_h = QVGA_H, fmt_pix = V4L2_PIX_FMT_YUYV;
 static int broken_frames_before_good;
 static int dqbuf_fail_after;
 static int dqbuf_calls;
@@ -92,6 +98,29 @@ int64_t esp_timer_get_time(void)
 void vTaskDelay(uint32_t ticks)
 {
     now_us += (int64_t)ticks * 1000;
+}
+
+lv_indev_t *bsp_display_get_input_dev(void)
+{
+    return display_ready ? &s_touch_indev : NULL;
+}
+
+bool bsp_display_lock(uint32_t timeout_ms)
+{
+    assert(display_ready && !display_locked && timeout_ms > 0);
+    if (!display_lock_ok) {
+        return false;
+    }
+    display_locked = true;
+    display_locks++;
+    return true;
+}
+
+void bsp_display_unlock(void)
+{
+    assert(display_locked);
+    display_locked = false;
+    display_unlocks++;
 }
 
 esp_err_t bsp_feature_enable(bsp_feature_t feature, bool enable)
@@ -212,6 +241,22 @@ int fake_ioctl(int fd, unsigned long request, void *arg)
         f->fmt.pix.height = fmt_h;
         f->fmt.pix.pixelformat = fmt_pix;
         return 0;
+    case VIDIOC_S_EXT_CTRLS: {
+        struct v4l2_ext_controls *cs = arg;
+        assert(cs && cs->ctrl_class == V4L2_CTRL_CLASS_USER && cs->controls);
+        orientation_calls++;
+        if (ext_ctrls_fail) {
+            return -1;
+        }
+        for (uint32_t i = 0; i < cs->count; i++) {
+            if (cs->controls[i].id == V4L2_CID_HFLIP) {
+                last_hflip = cs->controls[i].value;
+            } else if (cs->controls[i].id == V4L2_CID_VFLIP) {
+                last_vflip = cs->controls[i].value;
+            }
+        }
+        return 0;
+    }
     case VIDIOC_REQBUFS:
         if (reqbufs_errno) {
             errno = reqbufs_errno;
@@ -244,8 +289,12 @@ int fake_ioctl(int fd, unsigned long request, void *arg)
             return -1;
         }
         dqbuf_calls++;
-        now_us += 62500;   /* 16 fps */
-        b->index = (uint32_t)(now_us / 62500) % 2;
+        if (display_locked) {
+            dqbuf_while_locked++;
+        }
+        int64_t frame_us = (fmt_w <= QVGA_W && fmt_h <= QVGA_H) ? 50000 : 62500;
+        now_us += frame_us;
+        b->index = (uint32_t)(now_us / frame_us) % 2;
         dqbuf_since_streamon++;
         if (fmt_pix == V4L2_PIX_FMT_YUYV && fmt_h > 120) {
             fill_frame(b->index);
@@ -275,8 +324,8 @@ void *fake_mmap(void *addr, size_t len, int prot, int flags, int fd, long offset
 
 jpeg_error_t jpeg_enc_open(jpeg_enc_config_t *info, jpeg_enc_handle_t *jpeg_enc)
 {
-    /* Stream must already be stopped and shutter played before encoding runs. */
-    assert(info && jpeg_enc && !streaming && !info->task_enable);
+    /* Stream must already be stopped, display unlocked, and shutter played before encoding runs. */
+    assert(info && jpeg_enc && !streaming && !display_locked && !info->task_enable);
     assert(info->width == (int)fmt_w && info->height == (int)fmt_h);
     assert(info->rotate == JPEG_ROTATE_0D);
     shutter_before_encode = (shutters == 1);
@@ -371,7 +420,7 @@ void muse_state_set_asleep(bool asleep)
 
 void muse_state_set_hint(const char *text)
 {
-    assert(video_live && power_on && !screen_asleep);
+    assert(video_live && power_on && !screen_asleep && !display_locked);
     assert(cues < (int)(sizeof(hint_log) / sizeof(hint_log[0])));
     snprintf(hint_log[cues], sizeof(hint_log[cues]), "%s", text);
     hint_countdown[cues] = cores3_camera_countdown();
@@ -381,7 +430,7 @@ void muse_state_set_hint(const char *text)
 
 void muse_audio_camera_beep(void)
 {
-    assert(video_live && power_on && streaming && !screen_asleep);
+    assert(video_live && power_on && streaming && !screen_asleep && !display_locked);
     assert(beeps < (int)(sizeof(beep_times) / sizeof(beep_times[0])));
     beep_countdown[beeps] = cores3_camera_countdown();
     beep_times[beeps] = now_us;
@@ -391,7 +440,7 @@ void muse_audio_camera_beep(void)
 
 void muse_audio_camera_shutter(void)
 {
-    assert(video_live && power_on && !streaming && !screen_asleep);
+    assert(video_live && power_on && !streaming && !screen_asleep && !display_locked);
     assert(cores3_camera_countdown() == 0);
     shutter_time = now_us;
     shutters++;
@@ -406,6 +455,12 @@ static void reset_cues(void)
     shutter_time = 0;
     shutter_before_encode = false;
     dqbuf_calls = 0;
+    display_locks = 0;
+    display_unlocks = 0;
+    dqbuf_while_locked = 0;
+    orientation_calls = 0;
+    last_hflip = -1;
+    last_vflip = -1;
     memset(hint_log, 0, sizeof(hint_log));
     memset(hint_countdown, 0, sizeof(hint_countdown));
     memset(hint_times, 0, sizeof(hint_times));
@@ -419,7 +474,8 @@ static bool capture(char **b64, const char **error)
     screen_asleep = true;
     reset_cues();
     bool ok = cores3_camera_capture(b64, error);
-    assert(!power_on && !video_live && !streaming);
+    assert(!power_on && !video_live && !streaming && !display_locked);
+    assert(display_locks == display_unlocks);
     assert(cores3_camera_countdown() == 0);
     assert(opens == closes && encoders_live == 0 && aligned_live == 0);
     assert(ok == (*b64 != NULL) && ok == (*error == NULL));
@@ -465,14 +521,18 @@ int main(void)
     assert(cues == 0 && beeps == 0 && shutters == 0);
     fmt_pix = V4L2_PIX_FMT_YUYV;
 
-    /* Normal 640x480 YUYV capture: 3-2-1 countdown (0.5s steps) + beeps + shutter,
-     * skips driver-flagged frames, settles >= 1.5s (AEC/AWB settle), steps quality 90->80->70. */
+    /* Normal 320x240 QVGA YUYV capture: normalizes HFLIP/VFLIP to BSP defaults,
+     * runs 3-2-1 countdown (0.5s steps) + beeps + shutter, pauses LVGL only for
+     * the final quiet frame grab, skips driver-flagged frames, settles >= 1.5s,
+     * and steps quality 90->80->70. */
     broken_frames_before_good = 4;
     jpeg_len_at_quality_ten = 20000;
     deinit_busy_retries = 3;   /* simulate shared I2C bus contention during deinit */
     int64_t start = now_us;
     assert(capture(&b64, &error));
     assert(now_us - start >= 1600000);   /* 100ms wake + >=1500ms countdown */
+    assert(orientation_calls == 1 && last_hflip == BSP_CAMERA_HFLIP && last_vflip == BSP_CAMERA_VFLIP);
+    assert(display_locks == 1 && display_unlocks == 1 && dqbuf_while_locked == 2);
     assert(last_quality == 70 && last_src_type == JPEG_PIXEL_FORMAT_YCbYCr && last_subsampling == JPEG_SUBSAMPLE_420);
     assert(deinit_busy_retries == 0 && !screen_asleep);
     assert(cues == 4 && beeps == 3 && shutters == 1 && shutter_before_encode);
@@ -489,15 +549,33 @@ int main(void)
     free(b64);
 
     /* The DVP copy task is raised above the Wi-Fi task before the first frame
-     * is read, and the photo is the first whole frame after the countdown: one
-     * ~62 ms frame past the 1.5 s settle, never a retry loop. */
+     * is read, and after the countdown one in-flight frame is discarded while
+     * LVGL is paused before keeping the next clean frame (no retry loop). */
     dvp_boosts = 0;
     dvp_prio = 0;
     assert(capture(&b64, &error));
     assert(dvp_boosts == 1 && dvp_prio == configMAX_PRIORITIES - 1 && dvp_prio > DVP_DEFAULT_PRIO);
     assert(dvp_boosted_before_frames);
-    assert(dqbuf_calls <= 1500000 / 62500 + 3);
+    assert(dqbuf_while_locked == 2);
+    assert(dqbuf_calls <= 1500000 / 50000 + 4);
     free(b64);
+
+    /* Orientation ioctl unsupported, display not started, or display lock timed
+     * out: capture still proceeds cleanly without leaking a display lock. */
+    ext_ctrls_fail = true;
+    assert(capture(&b64, &error) && orientation_calls == 1);
+    free(b64);
+    ext_ctrls_fail = false;
+
+    display_ready = false;
+    assert(capture(&b64, &error) && display_locks == 0 && dqbuf_while_locked == 0);
+    free(b64);
+    display_ready = true;
+
+    display_lock_ok = false;
+    assert(capture(&b64, &error) && display_locks == 0 && dqbuf_while_locked == 0);
+    free(b64);
+    display_lock_ok = true;
 
     /* No DVP task to raise (driver renamed it): the capture still works. */
     dvp_task_present = false;
@@ -574,7 +652,7 @@ int main(void)
     free(b64);
     unaligned_mmap = false;
 
-    /* Alternate formats: UYVY, RGB565X (BE), and GRAY (320x240). */
+    /* Alternate formats & VGA 640x480 support: UYVY, RGB565X (BE), GRAY, and VGA YUYV. */
     fmt_pix = V4L2_PIX_FMT_UYVY;
     assert(capture(&b64, &error));
     assert(last_src_type == JPEG_PIXEL_FORMAT_CbYCrY && last_subsampling == JPEG_SUBSAMPLE_420);
@@ -585,8 +663,8 @@ int main(void)
     assert(last_src_type == JPEG_PIXEL_FORMAT_RGB565_BE && last_subsampling == JPEG_SUBSAMPLE_420);
     free(b64);
 
-    fmt_w = 320;
-    fmt_h = 240;
+    fmt_w = QVGA_W;
+    fmt_h = QVGA_H;
     fmt_pix = V4L2_PIX_FMT_GREY;
     assert(capture(&b64, &error));
     assert(last_src_type == JPEG_PIXEL_FORMAT_GRAY && last_subsampling == JPEG_SUBSAMPLE_GRAY);
@@ -594,6 +672,13 @@ int main(void)
 
     fmt_w = MAX_W;
     fmt_h = MAX_H;
+    fmt_pix = V4L2_PIX_FMT_YUYV;
+    assert(capture(&b64, &error));
+    assert(last_src_type == JPEG_PIXEL_FORMAT_YCbYCr && last_subsampling == JPEG_SUBSAMPLE_420);
+    free(b64);
+
+    fmt_w = QVGA_W;
+    fmt_h = QVGA_H;
     fmt_pix = V4L2_PIX_FMT_YUYV;
 
     /* Over 150 KB even at quality 20: countdown & shutter ran, no "PHOTO TAKEN" cue. */
@@ -629,11 +714,21 @@ int main(void)
     assert(cues == 1 && beeps == 1 && shutters == 0 && cores3_camera_countdown() == 0);
     dqbuf_fail_after = 0;
 
-    /* Stuck stream (VIDIOC_STREAMOFF fails twice): no shutter, powers off sensor, keeps buffers, refuses further captures. */
+    /* Stream drops after display lock is acquired (final quiet grab): unlocks display cleanly. */
+    assert(capture(&b64, &error) && display_locks == 1 && dqbuf_while_locked == 2);
+    int fail_during_quiet = dqbuf_calls - 1;
+    free(b64);
+    dqbuf_fail_after = fail_during_quiet;
+    assert(!capture(&b64, &error) && strcmp(error, "camera sent no frame") == 0);
+    assert(display_locks == 1 && display_unlocks == 1 && !display_locked && shutters == 0);
+    dqbuf_fail_after = 0;
+
+    /* Stuck stream (VIDIOC_STREAMOFF fails twice): unlocks display, no shutter, powers off sensor, keeps buffers, refuses further captures. */
     streamoff_fail = true;
     reset_cues();
     assert(!cores3_camera_capture(&b64, &error) && strcmp(error, "camera stuck: restart the device") == 0);
-    assert(!power_on && video_live && streaming && shutters == 0 && cues == 3 && cores3_camera_countdown() == 0);
+    assert(!power_on && video_live && streaming && !display_locked && display_locks == display_unlocks);
+    assert(shutters == 0 && cues == 3 && cores3_camera_countdown() == 0);
     reset_cues();
     assert(!cores3_camera_capture(&b64, &error) && strcmp(error, "camera stuck: restart the device") == 0);
     assert(cues == 0 && beeps == 0 && shutters == 0);
