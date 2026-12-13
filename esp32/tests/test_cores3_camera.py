@@ -277,9 +277,9 @@ int main(void) {
         self.assertIn("CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y", cores3_cfg)
         self.assertIn("CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024", cores3_cfg)
         self.assertIn("CONFIG_CAMERA_GC0308=y", cores3_cfg)
-        self.assertIn("CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS=n", cores3_cfg)
-        self.assertIn("CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_320X240_20FPS=y", cores3_cfg)
-        self.assertIn("CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_YUV422_YUYV_320X240_20FPS=y", cores3_cfg)
+        self.assertIn("CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS=y", cores3_cfg)
+        self.assertIn("CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_320X240_20FPS=n", cores3_cfg)
+        self.assertIn("CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_YUV422_YUYV_640X480_16FPS=y", cores3_cfg)
 
         lite_cfg = (ROOT / "devices" / "sdkconfig.muse-m5stack-cores3lite").read_text()
         self.assertNotIn("CONFIG_MUSE_CORES3_CAMERA=y", lite_cfg)

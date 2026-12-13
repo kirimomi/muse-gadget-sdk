@@ -65,6 +65,14 @@
 #define JPEG_MIN_BUF   (2 * JPEG_MAX_BYTES)  /* headroom so oversized high-Q encodes step down cleanly */
 #define MAX_WIDTH      640
 #define MAX_HEIGHT     480
+#define GC0308_SCCB_ADDR       0x21
+#define GC0308_REG_PAGE_SELECT 0xfe
+#define GC0308_REG_CLK_DIV     0x28
+/* Divide the fixed 20 MHz MCLK by 4 with 50% duty (bits[6:4]=3 -> /4,
+ * bits[2:0]=2 -> 2:2), lowering VGA YUYV from ~16 fps (~10 MB/s) to ~4 fps
+ * (~2.5 MB/s) so the 16 KB internal DMA bounce buffer (~3.1 ms/half) stays
+ * comfortably within Quad PSRAM copy headroom. */
+#define GC0308_VGA_CLK_DIV_VAL 0x32
 static const uint8_t QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20 };
 
 /* Why frames used to tear on CoreS3, from esp_cam_ctlr_dvp_cam.c (esp_video):
@@ -144,6 +152,37 @@ static void apply_orientation(void)
     if (ioctl(s_fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
         ESP_LOGW(TAG, "camera orientation control failed (hflip=%d, vflip=%d)",
                  BSP_CAMERA_HFLIP, BSP_CAMERA_VFLIP);
+    }
+}
+
+static void apply_vga_pclk_div(void)
+{
+    if (s_w <= 320 || s_h <= 240) {
+        return;
+    }
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = GC0308_SCCB_ADDR,
+        .scl_speed_hz = 100000,
+    };
+    i2c_master_dev_handle_t dev = NULL;
+    esp_err_t err = i2c_master_bus_add_device(s_bus, &dev_cfg, &dev);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "GC0308 clock divider add_device failed: %s", esp_err_to_name(err));
+        return;
+    }
+    const uint8_t page0[2] = { GC0308_REG_PAGE_SELECT, 0x00 };
+    const uint8_t clk_div[2] = { GC0308_REG_CLK_DIV, GC0308_VGA_CLK_DIV_VAL };
+    err = i2c_master_transmit(dev, page0, sizeof(page0), 100);
+    if (err == ESP_OK) {
+        err = i2c_master_transmit(dev, clk_div, sizeof(clk_div), 100);
+    }
+    (void)i2c_master_bus_rm_device(dev);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "GC0308 clock divider write (0x28=0x%02x) failed: %s",
+                 GC0308_VGA_CLK_DIV_VAL, esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "GC0308 VGA clock divider set (0x28=0x%02x, ~4 fps)", GC0308_VGA_CLK_DIV_VAL);
     }
 }
 
@@ -307,6 +346,7 @@ static esp_err_t open_camera(void)
     s_h = (int)fmt.fmt.pix.height;
     s_frame_bytes = (size_t)s_w * (size_t)s_h * bpp;
     apply_orientation();
+    apply_vga_pclk_div();
 
     struct v4l2_requestbuffers req = {
         .count = BUFFERS, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP,

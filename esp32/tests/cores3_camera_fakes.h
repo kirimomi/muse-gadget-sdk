@@ -82,6 +82,17 @@ typedef int gpio_num_t;
 #define GPIO_NUM_48 48
 
 typedef struct fake_i2c_bus *i2c_master_bus_handle_t;
+typedef struct fake_i2c_dev *i2c_master_dev_handle_t;
+typedef enum { I2C_ADDR_BIT_LEN_7 = 0 } i2c_addr_bit_len_t;
+typedef struct {
+    i2c_addr_bit_len_t dev_addr_length;
+    uint16_t device_address;
+    uint32_t scl_speed_hz;
+} i2c_device_config_t;
+esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus, const i2c_device_config_t *cfg,
+                                    i2c_master_dev_handle_t *out_dev);
+esp_err_t i2c_master_transmit(i2c_master_dev_handle_t dev, const uint8_t *buf, size_t len, int timeout_ms);
+esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t dev);
 
 /* m5stack_core_s3 BSP camera definitions (matches espressif/m5stack_core_s3 4.1.0) */
 #define BSP_CAMERA_GPIO_XCLK      (GPIO_NUM_NC)

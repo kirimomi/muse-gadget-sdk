@@ -78,6 +78,38 @@ const char *esp_err_to_name(esp_err_t err)
     return "err";
 }
 
+static int s_i2c_clk_div_writes;
+static uint8_t s_i2c_clk_div_val;
+static int s_i2c_dev_dummy;
+
+esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus, const i2c_device_config_t *cfg,
+                                    i2c_master_dev_handle_t *out_dev)
+{
+    (void)bus;
+    if (!cfg || !out_dev || cfg->device_address != 0x21) {
+        return ESP_FAIL;
+    }
+    *out_dev = (i2c_master_dev_handle_t)&s_i2c_dev_dummy;
+    return ESP_OK;
+}
+
+esp_err_t i2c_master_transmit(i2c_master_dev_handle_t dev, const uint8_t *buf, size_t len, int timeout_ms)
+{
+    (void)dev;
+    (void)timeout_ms;
+    if (len == 2 && buf[0] == 0x28) {
+        s_i2c_clk_div_writes++;
+        s_i2c_clk_div_val = buf[1];
+    }
+    return ESP_OK;
+}
+
+esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t dev)
+{
+    (void)dev;
+    return ESP_OK;
+}
+
 size_t heap_caps_get_free_size(uint32_t caps)
 {
     (void)caps;
