@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include "bsp/m5stack_core_s3.h"
+#include "esp_cache.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_jpeg_enc.h"
@@ -420,6 +421,12 @@ static esp_err_t capture(camera_frame_t *out)
          * buffer before teardown. */
         if (err == ESP_OK) {
             muse_audio_camera_shutter();
+            /* DMA wrote the frame behind the CPU cache; drop stale lines
+             * before reading or bands of the previous frame show through. */
+            (void)esp_cache_msync(s_buf[b.index], s_frame_bytes,
+                                  ESP_CACHE_MSYNC_FLAG_DIR_M2C |
+                                  ESP_CACHE_MSYNC_FLAG_INVALIDATE |
+                                  ESP_CACHE_MSYNC_FLAG_UNALIGNED);
             err = encode(s_buf[b.index], s_frame_bytes, &jpeg, &len);
         }
         if (err == ESP_OK) {

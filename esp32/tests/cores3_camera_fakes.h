@@ -230,3 +230,8 @@ void muse_audio_camera_shutter(void);
 #define MUSE_CAMERA_COUNTDOWN_MAX_MS     3000
 #define MUSE_CAMERA_COUNTDOWN_DEFAULT_MS 500
 int muse_settings_camera_countdown_ms(void);
+
+#define ESP_CACHE_MSYNC_FLAG_INVALIDATE 1
+#define ESP_CACHE_MSYNC_FLAG_UNALIGNED 2
+#define ESP_CACHE_MSYNC_FLAG_DIR_M2C 8
+static inline int esp_cache_msync(void *a, size_t n, int f) { (void)a; (void)n; (void)f; return 0; }

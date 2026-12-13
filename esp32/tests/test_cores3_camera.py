@@ -46,6 +46,7 @@ ENV = {
 HEADERS = (
     "bsp/m5stack_core_s3.h",
     "driver/i2c_master.h",
+    "esp_cache.h",
     "esp_check.h",
     "esp_err.h",
     "esp_heap_caps.h",
