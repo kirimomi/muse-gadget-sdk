@@ -67,12 +67,19 @@
 #define MAX_HEIGHT     480
 #define GC0308_SCCB_ADDR       0x21
 #define GC0308_REG_PAGE_SELECT 0xfe
-#define GC0308_REG_CLK_DIV     0x28
-/* Divide the fixed 20 MHz MCLK by 4 with 50% duty (bits[6:4]=3 -> /4,
- * bits[2:0]=2 -> 2:2), lowering VGA YUYV from ~16 fps (~10 MB/s) to ~4 fps
- * (~2.5 MB/s) so the 16 KB internal DMA bounce buffer (~3.1 ms/half) stays
- * comfortably within Quad PSRAM copy headroom. */
-#define GC0308_VGA_CLK_DIV_VAL 0x32
+#define GC0308_REG_HB_LOW      0x01
+#define GC0308_REG_HV_HIGH     0x0f
+#define GC0308_REG_CISCTL_M1   0x14
+/* GC0308 P0:0x14 bits[5:4] select the Bayer CFA sequence; CoreS3's GC0308
+ * needs CFA_sequence=01 (0x10) with HFLIP=0/VFLIP=0, otherwise green and R/B
+ * swap and frames turn vivid magenta. */
+#define GC0308_CFA_NORMAL_VAL  0x10
+/* Stretch horizontal blanking (HB = 0x400 = 1024 dummy pixels, keeping VB[11:8]=1)
+ * ONLY for the final kept VGA frame so AEC/AWB and the 3-2-1 countdown run at
+ * full ~16 fps (~62 ms/frame) and the kept 640x480 frame has ~1.07 ms/half
+ * DMA headroom with zero banding. */
+#define GC0308_VGA_HV_HIGH_VAL 0x14
+#define GC0308_VGA_HB_LOW_VAL  0x00
 static const uint8_t QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20 };
 
 /* Why frames used to tear on CoreS3, from esp_cam_ctlr_dvp_cam.c (esp_video):
@@ -155,7 +162,7 @@ static void apply_orientation(void)
     }
 }
 
-static void apply_vga_pclk_div(void)
+static void apply_vga_cfa(void)
 {
     if (s_w <= 320 || s_h <= 240) {
         return;
@@ -168,21 +175,56 @@ static void apply_vga_pclk_div(void)
     i2c_master_dev_handle_t dev = NULL;
     esp_err_t err = i2c_master_bus_add_device(s_bus, &dev_cfg, &dev);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "GC0308 clock divider add_device failed: %s", esp_err_to_name(err));
+        ESP_LOGW(TAG, "GC0308 CFA add_device failed: %s", esp_err_to_name(err));
         return;
     }
     const uint8_t page0[2] = { GC0308_REG_PAGE_SELECT, 0x00 };
-    const uint8_t clk_div[2] = { GC0308_REG_CLK_DIV, GC0308_VGA_CLK_DIV_VAL };
+    const uint8_t cfa[2] = {
+        GC0308_REG_CISCTL_M1,
+        (uint8_t)(GC0308_CFA_NORMAL_VAL | (BSP_CAMERA_VFLIP ? 0x02 : 0) | (BSP_CAMERA_HFLIP ? 0x01 : 0))
+    };
     err = i2c_master_transmit(dev, page0, sizeof(page0), 100);
     if (err == ESP_OK) {
-        err = i2c_master_transmit(dev, clk_div, sizeof(clk_div), 100);
+        err = i2c_master_transmit(dev, cfa, sizeof(cfa), 100);
     }
     (void)i2c_master_bus_rm_device(dev);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "GC0308 clock divider write (0x28=0x%02x) failed: %s",
-                 GC0308_VGA_CLK_DIV_VAL, esp_err_to_name(err));
+        ESP_LOGW(TAG, "GC0308 CFA write failed: %s", esp_err_to_name(err));
+    }
+}
+
+static void apply_vga_hblank(void)
+{
+    if (s_w <= 320 || s_h <= 240) {
+        return;
+    }
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = GC0308_SCCB_ADDR,
+        .scl_speed_hz = 100000,
+    };
+    i2c_master_dev_handle_t dev = NULL;
+    esp_err_t err = i2c_master_bus_add_device(s_bus, &dev_cfg, &dev);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "GC0308 hblank add_device failed: %s", esp_err_to_name(err));
+        return;
+    }
+    const uint8_t page0[2] = { GC0308_REG_PAGE_SELECT, 0x00 };
+    const uint8_t hv_hi[2] = { GC0308_REG_HV_HIGH, GC0308_VGA_HV_HIGH_VAL };
+    const uint8_t hb_lo[2] = { GC0308_REG_HB_LOW, GC0308_VGA_HB_LOW_VAL };
+    err = i2c_master_transmit(dev, page0, sizeof(page0), 100);
+    if (err == ESP_OK) {
+        err = i2c_master_transmit(dev, hv_hi, sizeof(hv_hi), 100);
+    }
+    if (err == ESP_OK) {
+        err = i2c_master_transmit(dev, hb_lo, sizeof(hb_lo), 100);
+    }
+    (void)i2c_master_bus_rm_device(dev);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "GC0308 hblank write failed: %s", esp_err_to_name(err));
     } else {
-        ESP_LOGI(TAG, "GC0308 VGA clock divider set (0x28=0x%02x, ~4 fps)", GC0308_VGA_CLK_DIV_VAL);
+        ESP_LOGI(TAG, "GC0308 VGA hblank set (0x0f=0x%02x, 0x01=0x%02x)",
+                 GC0308_VGA_HV_HIGH_VAL, GC0308_VGA_HB_LOW_VAL);
     }
 }
 
@@ -346,7 +388,7 @@ static esp_err_t open_camera(void)
     s_h = (int)fmt.fmt.pix.height;
     s_frame_bytes = (size_t)s_w * (size_t)s_h * bpp;
     apply_orientation();
-    apply_vga_pclk_div();
+    apply_vga_cfa();
 
     struct v4l2_requestbuffers req = {
         .count = BUFFERS, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP,
@@ -420,6 +462,7 @@ static esp_err_t grab(struct v4l2_buffer *b, bool *display_locked)
         }
         if (!quiet_started && next_step == 0 && esp_timer_get_time() >= until) {
             quiet_started = true;
+            apply_vga_hblank();
             *display_locked = lock_display();
         }
         if (ioctl(s_fd, VIDIOC_DQBUF, b) != 0 || esp_timer_get_time() - start > grab_limit_us) {
