@@ -266,6 +266,8 @@ int main(void) {
 
     def test_sdk_and_board_wiring(self) -> None:
         cores3_cfg = (ROOT / "devices" / "sdkconfig.muse-m5stack-cores3").read_text()
+        self.assertIn("CONFIG_MUSE_CJK_FONT=y", cores3_cfg)
+        self.assertIn("CONFIG_MUSE_CJK_FONT_NOTO_JP=y", cores3_cfg)
         self.assertIn("CONFIG_MUSE_CORES3_CAMERA=y", cores3_cfg)
         self.assertIn("CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=y", cores3_cfg)
         self.assertIn("CONFIG_CAM_CTRL_DVP_ENABLE=y", cores3_cfg)
