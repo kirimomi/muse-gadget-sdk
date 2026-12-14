@@ -582,6 +582,17 @@ menu "Muse"
             rarer characters and Korean show as boxes. Takes about 910 KB of
             flash, against about 1.2 MB.
 
+    config MUSE_CJK_FONT_NOTO_JP
+        bool "Draw Japanese captions with Noto Sans CJK JP instead of Unifont"
+        depends on MUSE_CJK_FONT
+        default n
+        help
+            Anti-aliased Noto Sans CJK JP Regular at 16 px (4 bpp) in place of
+            Unifont's 1-bit bitmaps or Noto Sans SC, using authentic Japanese
+            kanji glyphs (e.g. JIS X 0208 Level 1 & 2 plus Joyo BMP additions,
+            kana, fullwidth forms, and common Japanese punctuation/symbols).
+            Takes precedence over MUSE_CJK_FONT_NOTO when both are enabled.
+
     config MUSE_LATIN_FONT
         bool "Show Vietnamese and other accented letters in captions"
         depends on MUSE_ENABLED && !MUSE_UI_FREEINK
