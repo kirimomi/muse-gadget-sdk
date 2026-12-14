@@ -36,7 +36,10 @@
 #include "muse_passcode.h"
 #include "muse_subs_core.h"
 
-#if CONFIG_MUSE_CJK_FONT_NOTO
+#if CONFIG_MUSE_CJK_FONT_NOTO_JP
+LV_FONT_DECLARE(muse_font_cjk_noto_jp_16)
+#define CJK_FONT muse_font_cjk_noto_jp_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO
 LV_FONT_DECLARE(muse_font_cjk_noto_16)
 #define CJK_FONT muse_font_cjk_noto_16
 #elif CONFIG_MUSE_CJK_FONT
