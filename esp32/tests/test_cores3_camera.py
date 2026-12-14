@@ -310,6 +310,11 @@ int main(void) {
         self.assertIn("#if CONFIG_MUSE_CORES3_CAMERA\nstatic lv_obj_t *s_cam_cd_sl, *s_cam_cd_val;\n#endif", ui)
         self.assertIn("#if CONFIG_MUSE_CORES3_CAMERA\nstatic void on_cam_cd(", ui)
 
+        for fname in ("muse_ui.c", "muse_lang.c", "muse_subs.c"):
+            src = (MUSE / fname).read_text()
+            self.assertIn("#if CONFIG_MUSE_CJK_FONT_NOTO_JP", src, fname)
+            self.assertIn("LV_FONT_DECLARE(muse_font_cjk_noto_jp_16)", src, fname)
+
     def test_camera_beep_and_shutter_audio(self) -> None:
         cc = shlex.split(os.environ.get("CC", "cc"))
         if not cc or shutil.which(cc[0]) is None:

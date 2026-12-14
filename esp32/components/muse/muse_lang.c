@@ -625,7 +625,10 @@ const lv_font_t *muse_lang_montserrat(const lv_font_t *font)
 LV_FONT_DECLARE(muse_font_latin_16)
 #endif
 
-#if CONFIG_MUSE_CJK_FONT_NOTO
+#if CONFIG_MUSE_CJK_FONT_NOTO_JP
+LV_FONT_DECLARE(muse_font_cjk_noto_jp_16)
+#define LABEL_CJK_FONT muse_font_cjk_noto_jp_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO
 LV_FONT_DECLARE(muse_font_cjk_noto_16)
 #define LABEL_CJK_FONT muse_font_cjk_noto_16
 #elif CONFIG_MUSE_CJK_FONT
