@@ -1290,7 +1290,12 @@ int main(void)
             (out / "board_fakes.h").write_text(board_fakes)
             for name in board_headers:
                 (out / name).parent.mkdir(parents=True, exist_ok=True)
-                (out / name).write_text('#include "board_fakes.h"\n')
+                if name == "bsp/display.h":
+                    # espressif/m5stack_core_s3's bsp/display.h omits #include "esp_err.h",
+                    # so bsp/esp-bsp.h (or esp_err.h) must be included before it.
+                    (out / name).write_text("esp_err_t bsp_display_brightness_set(int pct);\n")
+                else:
+                    (out / name).write_text('#include "board_fakes.h"\n')
             harness_path = out / "board_harness.c"
             harness_path.write_text(board_harness)
             binary = out / "board_harness"

@@ -23,8 +23,8 @@
  * There is no user button besides PWR, which only the PMU sees: it is talk,
  * read from the PMU's key IRQ latches. The touchscreen runs the menus.
  */
+#include "bsp/esp-bsp.h"    /* first: the BSP's display.h doesn't include esp_err.h itself */
 #include "bsp/display.h"
-#include "bsp/esp-bsp.h"
 #include "bsp/touch.h"
 #include "esp_check.h"
 #include "esp_lcd_panel_ops.h"
