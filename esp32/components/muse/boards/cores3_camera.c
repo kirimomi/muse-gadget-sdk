@@ -40,6 +40,7 @@
 #include "esp_heap_caps.h"
 #include "esp_jpeg_enc.h"
 #include "esp_log.h"
+#include "esp_lv_adapter.h"
 #include "esp_timer.h"
 #include "esp_video_device.h"
 #include "esp_video_init.h"
@@ -125,19 +126,16 @@ static bool boost_dvp_task(void)
 
 /* Pause LVGL while grabbing the kept frame so UI rendering and SPI LCD DMA do
  * not contend with DVP copies on Quad PSRAM. Safe when the display has not
- * started (bsp_display_get_input_dev() == NULL) or if the lock times out. */
+ * started (esp_lv_adapter_lock returns ESP_ERR_INVALID_STATE) or times out. */
 static bool lock_display(void)
 {
-    if (!bsp_display_get_input_dev()) {
-        return false;
-    }
-    return bsp_display_lock(DISPLAY_LOCK_MS);
+    return esp_lv_adapter_lock(DISPLAY_LOCK_MS) == ESP_OK;
 }
 
 static void unlock_display(bool *locked)
 {
     if (*locked) {
-        bsp_display_unlock();
+        esp_lv_adapter_unlock();
         *locked = false;
     }
 }

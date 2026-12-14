@@ -113,10 +113,8 @@ esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t dev);
 #define BSP_CAMERA_HFLIP          (0)
 #define BSP_CAMERA_XCLK_CLOCK_MHZ (20)
 
-typedef struct lv_indev lv_indev_t;
-lv_indev_t *bsp_display_get_input_dev(void);
-bool bsp_display_lock(uint32_t timeout_ms);
-void bsp_display_unlock(void);
+esp_err_t esp_lv_adapter_lock(int32_t timeout_ms);
+void esp_lv_adapter_unlock(void);
 
 typedef enum {
     BSP_FEATURE_SD,

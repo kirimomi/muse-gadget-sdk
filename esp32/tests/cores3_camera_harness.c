@@ -33,7 +33,6 @@
 
 static struct fake_i2c_bus { int unused; } s_shared_bus;
 static i2c_master_bus_handle_t expected_bus = &s_shared_bus;
-static struct lv_indev { int unused; } s_touch_indev;
 
 static bool power_on, video_live, streaming, sensor = true, frames = true;
 static bool video_init_fail, streamoff_fail, unaligned_mmap, ext_ctrls_fail;
@@ -132,23 +131,21 @@ void vTaskDelay(uint32_t ticks)
     now_us += (int64_t)ticks * 1000;
 }
 
-lv_indev_t *bsp_display_get_input_dev(void)
+esp_err_t esp_lv_adapter_lock(int32_t timeout_ms)
 {
-    return display_ready ? &s_touch_indev : NULL;
-}
-
-bool bsp_display_lock(uint32_t timeout_ms)
-{
-    assert(display_ready && !display_locked && timeout_ms > 0);
+    assert(!display_locked && timeout_ms > 0);
+    if (!display_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!display_lock_ok) {
-        return false;
+        return ESP_ERR_TIMEOUT;
     }
     display_locked = true;
     display_locks++;
-    return true;
+    return ESP_OK;
 }
 
-void bsp_display_unlock(void)
+void esp_lv_adapter_unlock(void)
 {
     assert(display_locked);
     display_locked = false;

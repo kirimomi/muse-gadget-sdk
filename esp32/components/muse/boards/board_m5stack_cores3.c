@@ -23,14 +23,19 @@
  * There is no user button besides PWR, which only the PMU sees: it is talk,
  * read from the PMU's key IRQ latches. The touchscreen runs the menus.
  */
+#include "bsp/display.h"
 #include "bsp/esp-bsp.h"
+#include "bsp/touch.h"
 #include "esp_check.h"
+#include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "esp_lv_adapter.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include "muse_board.h"
 #include "muse_audio.h"
+#include "muse_lvgl_hold.h"   /* every pause bounded (muse_lvgl_hold.h) */
 #include "muse_mem.h"
 #include "muse_pmu.h"
 #if CONFIG_MUSE_CORES3_CAMERA
@@ -40,6 +45,8 @@
 #define PMU_KEY_EVERY 2         /* poll the PMU over I2C every 20 ms */
 
 static const char *TAG = "board";
+static esp_lcd_panel_handle_t s_panel;
+static esp_lcd_touch_handle_t s_tp;
 static esp_codec_dev_handle_t s_spk, s_mic;
 static bool s_pmu;
 
@@ -66,35 +73,91 @@ static esp_err_t init(void)
 static lv_display_t *display_start(lv_indev_t **touch)
 {
     /* Two 6.4 KB internal DMA buffers, not the BSP's default full-height one.
-     * Its LVGL port supplies byte swapping and the panel/touch orientation. */
-    bsp_display_cfg_t cfg = {
-        .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
-        .buffer_size = BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT,
-        .double_buffer = true,
-        .flags = { .buff_dma = true, .buff_spiram = false },
+     * Running LVGL through esp_lv_adapter lets display_pause() stop the worker
+     * and tick timer cleanly for tickless light sleep, while keeping the BSP's
+     * panel (ILI9342C/E auto-detect) and touch init. */
+    esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
+    adapter_cfg.task_core_id = MUSE_UI_CORE;
+    adapter_cfg.task_priority = MUSE_UI_PRIORITY;
+    /* The 8 KB default is tight when settings lists Wi-Fi scan results; keep
+     * the 10 KB stack this board already runs with. */
+    adapter_cfg.task_stack_size = 10240;
+    if (esp_lv_adapter_init(&adapter_cfg) != ESP_OK) {
+        return NULL;
+    }
+
+    esp_lcd_panel_io_handle_t io = NULL;
+    const bsp_display_config_t panel_cfg = {
+        .max_transfer_sz = BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT * sizeof(uint16_t),
     };
-    cfg.lvgl_port_cfg.task_affinity = MUSE_UI_CORE;
-    cfg.lvgl_port_cfg.task_priority = MUSE_UI_PRIORITY;
-    /* The port's 7168-byte default overflows when settings lists Wi-Fi scan
-     * results (taskLVGL stack overflow, reboot loop). */
-    cfg.lvgl_port_cfg.task_stack = 10240;
-    lv_display_t *disp = bsp_display_start_with_config(&cfg);
+    if (bsp_display_new(&panel_cfg, &s_panel, &io) != ESP_OK) {
+        return NULL;
+    }
+    if (esp_lcd_panel_disp_on_off(s_panel, true) != ESP_OK) {
+        return NULL;
+    }
+
+    /* esp_lv_adapter byte-swaps RGB565 for ESP_LV_ADAPTER_PANEL_IF_OTHER. */
+    const esp_lv_adapter_display_config_t disp_cfg = {
+        .panel = s_panel,
+        .panel_io = io,
+        .profile = {
+            .interface = ESP_LV_ADAPTER_PANEL_IF_OTHER,
+            .rotation = ESP_LV_ADAPTER_ROTATE_0,
+            .hor_res = BSP_LCD_H_RES,
+            .ver_res = BSP_LCD_V_RES,
+            .buffer_height = CONFIG_BSP_LCD_DRAW_BUF_HEIGHT,
+            .use_psram = false,
+            .require_double_buffer = true,
+        },
+        .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
+    };
+    lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
     if (!disp) {
         return NULL;
     }
-    *touch = bsp_display_get_input_dev();
-    return *touch ? disp : NULL;
+
+    if (bsp_touch_new(NULL, &s_tp) != ESP_OK) {
+        return NULL;
+    }
+    const esp_lv_adapter_touch_config_t tp_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    *touch = esp_lv_adapter_register_touch(&tp_cfg);
+    if (!*touch || esp_lv_adapter_start() != ESP_OK) {
+        return NULL;
+    }
+    return disp;
 }
 
 static bool display_lock(int timeout_ms)
 {
-    /* Muse uses -1 for forever; esp_lvgl_port uses 0. */
-    return bsp_display_lock(timeout_ms < 0 ? 0 : (uint32_t)timeout_ms);
+    return esp_lv_adapter_lock(timeout_ms) == ESP_OK;
 }
 
 static void set_brightness(int pct)
 {
     bsp_display_brightness_set(pct);
+}
+
+static void panel_sleep(bool sleep)
+{
+    if (s_panel) {
+        esp_lcd_panel_disp_sleep(s_panel, sleep);   /* SLPIN/SLPOUT; GRAM is kept */
+    }
+}
+
+/*
+ * Screen off: LVGL stops through the shared holder, so nothing polls the
+ * FT6336U over I2C and it drops into its own monitor mode. Putting it into
+ * hibernate (0xA5 = 3) would need a hardware reset to wake, which is wired
+ * through the expander and loses driver state.
+ */
+static void display_pause(bool pause)
+{
+    if (pause) {
+        muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, true);   /* bounded, shared with video */
+    } else {
+        muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, false);
+    }
 }
 
 static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
@@ -150,10 +213,8 @@ static esp_err_t power_off(void)
 {
     ESP_RETURN_ON_FALSE(s_pmu, ESP_ERR_INVALID_STATE, TAG, "no PMU");
     ESP_RETURN_ON_ERROR(bsp_display_backlight_off(), TAG, "backlight off");
-    bsp_display_lock(0);
-    esp_err_t err = lvgl_port_stop();
-    bsp_display_unlock();
-    ESP_RETURN_ON_ERROR(err, TAG, "display stop");
+    muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, true);
+    panel_sleep(true);
     if (s_spk) {
         esp_codec_dev_close(s_spk);
     }
@@ -161,7 +222,11 @@ static esp_err_t power_off(void)
         esp_codec_dev_close(s_mic);
     }
     /* PWR turns it back on. */
-    return muse_pmu_power_off();
+    esp_err_t err = muse_pmu_power_off();
+    /* If the PMU didn't cut power, leave the UI able to report the failure. */
+    panel_sleep(false);
+    muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, false);
+    return err;
 }
 
 /* SAFE mode (muse_board_t.safe_display_off): the backlight off on the AXP2101. */
@@ -192,8 +257,10 @@ static const muse_board_t s_board = {
     .init = init,
     .display_start = display_start,
     .display_lock = display_lock,
-    .display_unlock = bsp_display_unlock,
+    .display_unlock = esp_lv_adapter_unlock,
     .set_brightness = set_brightness,
+    .panel_sleep = panel_sleep,
+    .display_pause = display_pause,
     .safe_display_off = safe_display_off,
     .audio_init = audio_init,
     .mic_slot = -1,
