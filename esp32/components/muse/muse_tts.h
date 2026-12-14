@@ -69,6 +69,11 @@ size_t muse_tts_spoken_bytes(void);
 /* Immediately cancels any active TTS request. */
 void muse_tts_cancel(void);
 
+/* Closes any idle persistent TTS connection (e.g. Cartesia WebSocket) on the
+ * worker task so light sleep / Wi-Fi nap don't keep polling a dead socket.
+ * Thread-safe; no-op while a job is active or no worker exists. */
+void muse_tts_close_idle(void);
+
 #ifdef __cplusplus
 }
 #endif

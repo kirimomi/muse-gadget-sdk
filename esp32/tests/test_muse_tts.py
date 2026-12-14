@@ -642,8 +642,10 @@ int main(void)
     /* Pre-init safety: getters return defaults and setters fail cleanly when s_lock is NULL. */
     assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_GEMINI);
     assert(muse_settings_tts_gain_db() == MUSE_TTS_GAIN_DEFAULT);
+    assert(muse_settings_cartesia_idle_s() == MUSE_CARTESIA_IDLE_DEFAULT_S);
     assert(!muse_settings_tts_configured());
     assert(muse_settings_set_tts_gain_db(3) == ESP_ERR_INVALID_STATE);
+    assert(muse_settings_set_cartesia_idle_s(30) == ESP_ERR_INVALID_STATE);
     assert(muse_settings_set_gemini_key("test-key") == ESP_ERR_INVALID_STATE);
 
     assert(muse_settings_init() == ESP_OK);
@@ -875,6 +877,68 @@ int main(void)
     assert(find_kv(MUSE_SETTINGS_KEY_GEMINI_KEY) != NULL &&
            strcmp(find_kv(MUSE_SETTINGS_KEY_GEMINI_KEY)->val, "good-key-1") == 0);
     s_fail_commit = false;
+
+    /* ---- Cartesia WS idle keepalive (0..600 s, default 60 s, NVS persistence & owner wipe) ---- */
+    assert(muse_settings_cartesia_idle_s() == MUSE_CARTESIA_IDLE_DEFAULT_S);
+    assert(muse_settings_cartesia_idle_s() == 60);
+    assert(muse_settings_set_cartesia_idle_s(-1) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_cartesia_idle_s(601) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_cartesia_idle_s(9999) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_cartesia_idle_s() == 60);
+
+    /* Explicit 0 s (immediate close) persists across NVS reload */
+    assert(muse_settings_set_cartesia_idle_s(0) == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 0);
+    assert(find_kv(MUSE_SETTINGS_KEY_CARTESIA_IDLE_S) != NULL);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 0);
+
+    /* 300 s and 600 s persist across NVS reload */
+    assert(muse_settings_set_cartesia_idle_s(300) == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 300);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 300);
+
+    assert(muse_settings_set_cartesia_idle_s(600) == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 600);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 600);
+
+    /* Setting back to default (60 s) erases NVS key and reloads cleanly as 60 s */
+    assert(muse_settings_set_cartesia_idle_s(60) == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 60);
+    assert(find_kv(MUSE_SETTINGS_KEY_CARTESIA_IDLE_S) == NULL);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 60);
+
+    /* Out-of-range NVS entry falls back safely to default 60 s */
+    assert(nvs_set_u16(1, MUSE_SETTINGS_KEY_CARTESIA_IDLE_S, 9999) == ESP_OK);
+    memset(&s, 0, sizeof(s));
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 60);
+
+    /* Owner wipe resets idle keepalive back to default 60 s */
+    assert(muse_settings_set_cartesia_idle_s(180) == ESP_OK);
+    assert(muse_settings_cartesia_idle_s() == 180);
+    muse_settings_forget_owner();
+    assert(muse_settings_cartesia_idle_s() == 60);
+
+    /* NVS commit failure rolls back cartesia_idle_s */
+    assert(muse_settings_set_cartesia_idle_s(120) == ESP_OK);
+    s_fail_commit = true;
+    assert(muse_settings_set_cartesia_idle_s(30) == ESP_FAIL);
+    assert(muse_settings_cartesia_idle_s() == 120);
+    assert(find_kv(MUSE_SETTINGS_KEY_CARTESIA_IDLE_S) != NULL &&
+           find_kv(MUSE_SETTINGS_KEY_CARTESIA_IDLE_S)->u16 == 120);
+    assert(muse_settings_set_cartesia_idle_s(60) == ESP_FAIL);
+    assert(muse_settings_cartesia_idle_s() == 120);
+    assert(find_kv(MUSE_SETTINGS_KEY_CARTESIA_IDLE_S) != NULL &&
+           find_kv(MUSE_SETTINGS_KEY_CARTESIA_IDLE_S)->u16 == 120);
+    s_fail_commit = false;
     return 0;
 }
 """
@@ -915,10 +979,11 @@ static void *heap_caps_malloc_prefer(size_t n, size_t cnt, ...) { (void)cnt; ret
 static esp_err_t esp_crt_bundle_attach(void *conf) { (void)conf; return ESP_OK; }
 static void mbedtls_platform_zeroize(void *buf, size_t len) { memset(buf, 0, len); }
 
+static atomic_int_fast64_t s_time_offset_us;
 static int64_t esp_timer_get_time(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
+    return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL + (int64_t)atomic_load(&s_time_offset_us);
 }
 
 typedef int BaseType_t;
@@ -1396,6 +1461,7 @@ static void esp_transport_destroy(esp_transport_handle_t t) { (void)t; }
 #include "muse_settings.h"
 static atomic_int s_stub_provider = MUSE_TTS_PROVIDER_GEMINI;
 static atomic_int s_stub_gain_db = MUSE_TTS_GAIN_DEFAULT;
+static atomic_int s_stub_cartesia_idle_s = MUSE_CARTESIA_IDLE_DEFAULT_S;
 static atomic_uint_fast32_t s_stub_ckey_gen = 1;
 static char s_stub_ckey[MUSE_CARTESIA_KEY_MAX + 1];
 static char s_stub_cvoice[MUSE_CARTESIA_VOICE_MAX + 1] = "Aiko";
@@ -1423,6 +1489,7 @@ size_t muse_settings_cartesia_key_len(void) {
 uint32_t muse_settings_cartesia_key_gen(void) { return (uint32_t)atomic_load(&s_stub_ckey_gen); }
 void muse_settings_cartesia_voice(char out[MUSE_CARTESIA_VOICE_MAX + 1]) { strcpy(out, s_stub_cvoice); }
 void muse_settings_cartesia_model(char out[MUSE_TTS_MODEL_MAX + 1]) { strcpy(out, s_stub_cmodel); }
+int muse_settings_cartesia_idle_s(void) { return atomic_load(&s_stub_cartesia_idle_s); }
 void muse_settings_elevenlabs_key(char out[MUSE_ELEVENLABS_KEY_MAX + 1]) {
     pthread_mutex_lock(&s_ws_mu);
     strcpy(out, s_stub_ekey);
@@ -2240,6 +2307,85 @@ int main(int argc, char **argv) {
     assert(st == MUSE_TTS_DONE_ERROR);
     assert(got24 == 0);
 
+    /* ---- Test 25: Cartesia WS default 60 s idle keepalive keeps before 60 s and closes at >= 60 s ---- */
+    atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_CARTESIA);
+    atomic_store(&s_stub_cartesia_idle_s, MUSE_CARTESIA_IDLE_DEFAULT_S);
+    atomic_store(&s_time_offset_us, 0);
+    pthread_mutex_lock(&s_ws_mu);
+    snprintf(s_ws_chunk_b64[0], sizeof(s_ws_chunk_b64[0]), "%s", b64_0);
+    s_ws_script_n = 1;
+    pthread_mutex_unlock(&s_ws_mu);
+    reset_ws_mock();
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    int conn25 = s_ws_connect_calls;
+    int dest25 = s_ws_destroy_calls;
+
+    /* Advance 50 s (< 60 s) and let one idle poll tick run: connection stays open and is reused */
+    atomic_fetch_add(&s_time_offset_us, 50LL * 1000000LL);
+    vTaskDelay(650);
+    assert(s_ws_destroy_calls == dest25);
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    assert(s_ws_connect_calls == conn25);
+
+    /* Advance 61 s (>= 60 s): idle tick closes the WebSocket */
+    atomic_fetch_add(&s_time_offset_us, 61LL * 1000000LL);
+    for (int i = 0; i < 40 && s_ws_destroy_calls == dest25; i++) {
+        vTaskDelay(50);
+    }
+    assert(s_ws_destroy_calls == dest25 + 1);
+
+    /* ---- Test 26: Custom Cartesia WS idle keepalive (300 s) holds past 60 s and closes at 300 s ---- */
+    atomic_store(&s_stub_cartesia_idle_s, 300);
+    reset_ws_mock();
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    int dest26 = s_ws_destroy_calls;
+    atomic_fetch_add(&s_time_offset_us, 120LL * 1000000LL);
+    vTaskDelay(650);
+    assert(s_ws_destroy_calls == dest26);
+    atomic_fetch_add(&s_time_offset_us, 185LL * 1000000LL);
+    for (int i = 0; i < 40 && s_ws_destroy_calls == dest26; i++) {
+        vTaskDelay(50);
+    }
+    assert(s_ws_destroy_calls == dest26 + 1);
+
+    /* ---- Test 27: idle_s == 0 closes Cartesia WS immediately after reply (no 500 ms idle wait) ---- */
+    atomic_store(&s_stub_cartesia_idle_s, 0);
+    reset_ws_mock();
+    int conn27 = s_ws_connect_calls;
+    int dest27 = s_ws_destroy_calls;
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    for (int i = 0; i < 20 && s_ws_destroy_calls == dest27; i++) {
+        vTaskDelay(10);
+    }
+    assert(s_ws_connect_calls == conn27 + 1);
+    assert(s_ws_destroy_calls == dest27 + 1);
+    /* Next reply opens a fresh connection and closes it again */
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    for (int i = 0; i < 20 && s_ws_destroy_calls == dest27 + 1; i++) {
+        vTaskDelay(10);
+    }
+    assert(s_ws_connect_calls == conn27 + 2);
+    assert(s_ws_destroy_calls == dest27 + 2);
+
+    /* ---- Test 28: muse_tts_close_idle() (screen-off / rest) closes immediately before timeout ---- */
+    atomic_store(&s_stub_cartesia_idle_s, 300);
+    reset_ws_mock();
+    int dest28 = s_ws_destroy_calls;
+    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    vTaskDelay(20);
+    assert(s_ws_destroy_calls == dest28);
+    muse_tts_close_idle();
+    for (int i = 0; i < 20 && s_ws_destroy_calls == dest28; i++) {
+        vTaskDelay(10);
+    }
+    assert(s_ws_destroy_calls == dest28 + 1);
+
     return 0;
 }
 """
@@ -2305,9 +2451,11 @@ int main(void) {
     assert(!muse_ble_gate_is_provisioning("tts.model"));
     assert(!muse_ble_gate_is_provisioning("tts.cartesia.voice"));
     assert(!muse_ble_gate_is_provisioning("tts.cartesia.model"));
+    assert(!muse_ble_gate_is_provisioning("tts.cartesia.idle_s"));
     assert(!muse_ble_gate_is_provisioning("tts.elevenlabs.voice"));
     assert(!muse_ble_gate_is_provisioning("tts.elevenlabs.model"));
     assert(muse_ble_gate_allows("tts.gain", true, false, 5000000, 0));
+    assert(muse_ble_gate_allows("tts.cartesia.idle_s", true, false, 5000000, 0));
     assert(!muse_ble_gate_allows("tts.key", true, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.key", false, false, 5000000, 0));
     assert(muse_ble_gate_allows("tts.key", true, false, 5000000, 10000000));
@@ -2936,6 +3084,9 @@ typedef int esp_err_t;
 #define MUSE_TTS_GAIN_MIN 0
 #define MUSE_TTS_GAIN_MAX 12
 #define MUSE_TTS_GAIN_DEFAULT 6
+#define MUSE_CARTESIA_IDLE_MIN_S 0
+#define MUSE_CARTESIA_IDLE_MAX_S 600
+#define MUSE_CARTESIA_IDLE_DEFAULT_S 60
 #define MUSE_VOL_BY_PHONE 1
 #define MUSE_BIG_CAPS 0
 #define ESP_LOGI(tag, fmt, ...) ((void)(tag), (void)snprintf(NULL, 0, fmt, __VA_ARGS__))
@@ -3001,6 +3152,8 @@ typedef enum {
 static muse_tts_provider_t s_prov = MUSE_TTS_PROVIDER_CARTESIA;
 static int s_gain_db = MUSE_TTS_GAIN_DEFAULT;
 static esp_err_t s_gain_save_err = ESP_OK;
+static int s_cartesia_idle_s = MUSE_CARTESIA_IDLE_DEFAULT_S;
+static esp_err_t s_idle_save_err = ESP_OK;
 static bool muse_settings_tts_configured(void) { return true; }
 static muse_tts_provider_t muse_settings_tts_provider(void) { return s_prov; }
 static const char *muse_settings_tts_provider_name(muse_tts_provider_t p) {
@@ -3020,6 +3173,12 @@ static esp_err_t muse_settings_set_tts_model(const char *v) { (void)v; return ES
 static esp_err_t muse_settings_set_cartesia_key(const char *v) { (void)v; return ESP_OK; }
 static esp_err_t muse_settings_set_cartesia_voice(const char *v) { (void)v; return ESP_OK; }
 static esp_err_t muse_settings_set_cartesia_model(const char *v) { (void)v; return ESP_OK; }
+static int muse_settings_cartesia_idle_s(void) { return s_cartesia_idle_s; }
+static esp_err_t muse_settings_set_cartesia_idle_s(int secs) {
+    if (s_idle_save_err != ESP_OK) return s_idle_save_err;
+    s_cartesia_idle_s = secs;
+    return ESP_OK;
+}
 static esp_err_t muse_settings_set_elevenlabs_key(const char *v) { (void)v; return ESP_OK; }
 static esp_err_t muse_settings_set_elevenlabs_voice(const char *v) { (void)v; return ESP_OK; }
 static esp_err_t muse_settings_set_elevenlabs_model(const char *v) { (void)v; return ESP_OK; }
@@ -3066,6 +3225,41 @@ int main(void) {
     send("tts.gain=6", MUSE_LINE_WIRED);
     assert(strcmp(s_last, "tts.gain: error: gain not saved") == 0);
     assert(s_gain_db == 12);
+
+    /* ---- Cartesia WS idle keepalive command & status JSON ---- */
+    build_status(status, sizeof(status));
+    assert(strstr(status, "\"cartesia_idle_s\":60") != NULL);
+
+    send("tts.cartesia.idle_s=0", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "tts.cartesia.idle_s: ok") == 0 && s_cartesia_idle_s == 0);
+    build_status(status, sizeof(status));
+    assert(strstr(status, "\"cartesia_idle_s\":0") != NULL);
+
+    send("tts.cartesia.idle_s=300", MUSE_LINE_WIRELESS);
+    assert(strcmp(s_last, "tts.cartesia.idle_s: ok") == 0 && s_cartesia_idle_s == 300);
+    build_status(status, sizeof(status));
+    assert(strstr(status, "\"cartesia_idle_s\":300") != NULL);
+
+    send("tts.cartesia.idle_s=600", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "tts.cartesia.idle_s: ok") == 0 && s_cartesia_idle_s == 600);
+
+    const char *bad_idle[] = {
+        "tts.cartesia.idle_s=-1", "tts.cartesia.idle_s=601", "tts.cartesia.idle_s=abc",
+        "tts.cartesia.idle_s=", "tts.cartesia.idle_s",
+    };
+    for (size_t i = 0; i < sizeof(bad_idle) / sizeof(bad_idle[0]); i++) {
+        send(bad_idle[i], MUSE_LINE_WIRED);
+        assert(strcmp(s_last, "tts.cartesia.idle_s: error: use 0..600") == 0);
+        assert(s_cartesia_idle_s == 600);
+        send(bad_idle[i], MUSE_LINE_WIRELESS);
+        assert(strcmp(s_last, "tts.cartesia.idle_s: error: use 0..600") == 0);
+        assert(s_cartesia_idle_s == 600);
+    }
+
+    s_idle_save_err = ESP_FAIL;
+    send("tts.cartesia.idle_s=60", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "tts.cartesia.idle_s: error: idle_s not saved") == 0);
+    assert(s_cartesia_idle_s == 600);
     return 0;
 }
 """
@@ -3092,6 +3286,74 @@ int main(void) {
         gain_samples = [0, 1000, -1000, 10000, -10000, 20000, 32767, -32768]
         b64_gain = base64.b64encode(struct.pack(f"<{len(gain_samples)}h", *gain_samples)).decode("ascii")
         subprocess.run([str(self.worker_exe), b64_0, b64_1, b64_2, str(n), b64_gain], check=True)
+
+    def test_screen_off_and_settings_ui_cartesia_idle(self) -> None:
+        ui_src = (MUSE / "muse_ui.c").read_text()
+        sleep_fn = ui_src[ui_src.index("static bool update_sleep(void)"):ui_src.index("static bool update_sleep(void)") + 1200]
+        self.assertIn("muse_tts_close_idle();", sleep_fn)
+
+        settings_ui_src = (MUSE / "muse_settings_ui.c").read_text()
+        self.assertIn('"Cartesia idle"', settings_ui_src)
+        self.assertIn("muse_settings_cartesia_idle_s()", settings_ui_src)
+        self.assertIn("muse_settings_set_cartesia_idle_s(", settings_ui_src)
+
+        start = settings_ui_src.index("static const int CARTESIA_IDLE_CHOICES[]")
+        end = settings_ui_src.index("\nstatic void on_elevenlabs_key_done(", start)
+        ui_block = settings_ui_src[start:end]
+
+        harness = r"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+typedef int lv_event_t;
+typedef int esp_err_t;
+#define ESP_OK 0
+static int s_idle = 60;
+static int s_ticks = 0;
+static int muse_settings_cartesia_idle_s(void) { return s_idle; }
+static esp_err_t muse_settings_set_cartesia_idle_s(int v) { s_idle = v; return ESP_OK; }
+static void tick_sound(void) { s_ticks++; }
+""" + ui_block + r"""
+int main(void) {
+    char buf[16];
+    assert(strcmp(cartesia_idle_label(0, buf, sizeof(buf)), "Off") == 0);
+    assert(strcmp(cartesia_idle_label(30, buf, sizeof(buf)), "30 s") == 0);
+    assert(strcmp(cartesia_idle_label(60, buf, sizeof(buf)), "1 min") == 0);
+    assert(strcmp(cartesia_idle_label(120, buf, sizeof(buf)), "2 min") == 0);
+    assert(strcmp(cartesia_idle_label(300, buf, sizeof(buf)), "5 min") == 0);
+    assert(strcmp(cartesia_idle_label(45, buf, sizeof(buf)), "45 s") == 0);
+    assert(strcmp(cartesia_idle_label(600, buf, sizeof(buf)), "600 s") == 0);
+
+    /* Cycle from default 60 -> 120 -> 300 -> 0 -> 30 -> 60 */
+    const int expected[] = { 120, 300, 0, 30, 60 };
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        on_cartesia_idle(NULL);
+        assert(s_idle == expected[i]);
+    }
+    assert(s_ticks == 5);
+
+    /* Custom values advance to the next higher preset or wrap to 0 */
+    s_idle = 45;
+    on_cartesia_idle(NULL);
+    assert(s_idle == 60);
+    s_idle = 600;
+    on_cartesia_idle(NULL);
+    assert(s_idle == 0);
+    return 0;
+}
+"""
+        d = Path(self.tmp.name)
+        src = d / "ui_idle_harness.c"
+        exe = d / "ui_idle_harness"
+        src.write_text(harness)
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        san = sanitizer_flags("-fno-sanitize-recover=all")
+        subprocess.run(
+            cc + ["-std=c11", "-Wall", "-Wextra", "-Werror", *san, str(src), "-o", str(exe)],
+            check=True,
+        )
+        subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

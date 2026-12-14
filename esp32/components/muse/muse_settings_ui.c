@@ -325,7 +325,7 @@ static lv_obj_t *s_cam_cd_sl, *s_cam_cd_val;
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
 static lv_obj_t *s_tts_provider, *s_tts_gain_sl, *s_tts_gain_val, *s_tts_key, *s_tts_voice;
-static lv_obj_t *s_cartesia_key, *s_cartesia_voice, *s_elevenlabs_key, *s_elevenlabs_voice;
+static lv_obj_t *s_cartesia_key, *s_cartesia_voice, *s_cartesia_idle, *s_elevenlabs_key, *s_elevenlabs_voice;
 static lv_obj_t *s_cartesia_voice_checks[8], *s_cartesia_voice_custom;
 static lv_obj_t *s_elevenlabs_voice_checks[8], *s_elevenlabs_voice_custom;
 static int64_t s_tts_key_bad_us, s_tts_voice_bad_us;
@@ -347,6 +347,7 @@ static int s_sleep_shown = -1;
 static const char *const CHARGED_NAMES[] = { "Always", "Never" };
 static lv_obj_t *s_chg_checks[2], *s_chg_rows[2];
 static int s_chg_shown = -1;
+static lv_obj_t *s_sleep_wifi_sw, *s_sleep_audio_sw;
 
 /* Battery page. */
 static lv_obj_t *s_batt_status, *s_batt_level, *s_batt_drain, *s_batt_full, *s_batt_off, *s_batt_slept, *s_batt_wakes,
@@ -2067,6 +2068,36 @@ static void tick_cartesia_voice(void)
     }
 }
 
+static const int CARTESIA_IDLE_CHOICES[] = { 0, 30, 60, 120, 300 };
+static const char *const CARTESIA_IDLE_LABELS[] = { "Off", "30 s", "1 min", "2 min", "5 min" };
+#define CARTESIA_IDLE_COUNT (int)(sizeof(CARTESIA_IDLE_CHOICES) / sizeof(CARTESIA_IDLE_CHOICES[0]))
+
+static const char *cartesia_idle_label(int secs, char *buf, size_t cap)
+{
+    for (int i = 0; i < CARTESIA_IDLE_COUNT; i++) {
+        if (CARTESIA_IDLE_CHOICES[i] == secs) {
+            return CARTESIA_IDLE_LABELS[i];
+        }
+    }
+    snprintf(buf, cap, "%d s", secs);
+    return buf;
+}
+
+static void on_cartesia_idle(lv_event_t *e)
+{
+    (void)e;
+    int cur = muse_settings_cartesia_idle_s();
+    int next = CARTESIA_IDLE_CHOICES[0];
+    for (int i = 0; i < CARTESIA_IDLE_COUNT; i++) {
+        if (CARTESIA_IDLE_CHOICES[i] > cur) {
+            next = CARTESIA_IDLE_CHOICES[i];
+            break;
+        }
+    }
+    muse_settings_set_cartesia_idle_s(next);
+    tick_sound();
+}
+
 static void on_elevenlabs_key_done(const char *text)
 {
     s_elevenlabs_key_bad_us = muse_settings_set_elevenlabs_key(text) == ESP_OK ? 0 : esp_timer_get_time();
@@ -2304,9 +2335,10 @@ static void build_sound_page(lv_obj_t *tile)
         row(list, NULL, "Gemini voice", &s_tts_voice, on_tts_voice, NULL);
         row(list, NULL, "Cartesia key", &s_cartesia_key, on_cartesia_key, NULL);
         row(list, NULL, "Cartesia voice", &s_cartesia_voice, on_nav, (void *)&CARTESIA_VOICE);
+        row(list, NULL, "Cartesia idle", &s_cartesia_idle, on_cartesia_idle, NULL);
         row(list, NULL, "ElevenLabs key", &s_elevenlabs_key, on_elevenlabs_key, NULL);
         row(list, NULL, "ElevenLabs voice", &s_elevenlabs_voice, on_nav, (void *)&ELEVENLABS_VOICE);
-        note(list, "Choose Gemini, Cartesia Sonic, or ElevenLabs Flash TTS. Set keys here or over USB (>tts.provider=..., >tts.gain=0..12, >tts.key=..., >tts.cartesia.key=..., >tts.elevenlabs.key=...). Clear the key to show text only.");
+        note(list, "Choose Gemini, Cartesia Sonic, or ElevenLabs Flash TTS. Set keys here or over USB (>tts.provider=..., >tts.gain=0..12, >tts.key=..., >tts.cartesia.key=..., >tts.cartesia.idle_s=0..600, >tts.elevenlabs.key=...). Clear the key to show text only.");
     }
 #endif
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
@@ -2381,6 +2413,10 @@ static void tick_sound(void)
         muse_settings_cartesia_voice(voice);
         set_text(s_cartesia_voice, muse_tts_cartesia_voice_display(voice));
     }
+    if (s_cartesia_idle) {
+        char idle_buf[16];
+        set_text(s_cartesia_idle, cartesia_idle_label(muse_settings_cartesia_idle_s(), idle_buf, sizeof(idle_buf)));
+    }
     tick_bad_status(s_elevenlabs_key, &s_elevenlabs_key_bad_us,
                     muse_settings_elevenlabs_key_len() ? "Set" : "Not set");
     if (s_elevenlabs_voice) {
@@ -2425,6 +2461,16 @@ static void on_sleep_now(lv_event_t *e)
     muse_state_set_asleep(true);
 }
 
+static void on_sleep_wifi_sw(lv_event_t *e)
+{
+    muse_settings_set_sleep_wifi_off(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
+static void on_sleep_audio_sw(lv_event_t *e)
+{
+    muse_settings_set_sleep_audio_off(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
 #if CONFIG_MUSE_MOTION_GESTURES
 static void on_lift_sw(lv_event_t *e)
 {
@@ -2442,6 +2488,7 @@ static void build_sleep_page(lv_obj_t *tile)
     lv_obj_t *list;
     s_sleep = page(tile, "Display", true, &list);
     s_sleep_shown = -1;
+    s_sleep_wifi_sw = s_sleep_audio_sw = NULL;
     if (!muse_board->epaper) {
         s_bright_sl = slider(list, "Brightness", 10, 100, muse_settings_brightness(), &s_bright_val, on_bright);
         set_val(s_bright_val, "%d%%", muse_settings_brightness());
@@ -2466,6 +2513,15 @@ static void build_sleep_page(lv_obj_t *tile)
                        : "Never keeps a lit screen on while USB is in and the battery is at 90% or more.");
     }
     note(list, "On USB the screen times out as on battery. Tap the screen, press a button or plug in USB to wake.");
+    if (muse_board->display_pause || !screen_only()) {
+        note(list, "When screen sleeps");
+        if (muse_board->display_pause) {
+            s_sleep_wifi_sw = switch_row(list, "Disconnect Wi-Fi", muse_settings_sleep_wifi_off(), on_sleep_wifi_sw);
+        }
+        if (!screen_only()) {
+            s_sleep_audio_sw = switch_row(list, "Audio power off", muse_settings_sleep_audio_off(), on_sleep_audio_sw);
+        }
+    }
 #if CONFIG_MUSE_MOTION_GESTURES
     switch_row(list, "Lift to wake", muse_settings_lift_wake(), on_lift_sw);
     switch_row(list, "Face-down quiet", muse_settings_face_down_quiet(), on_face_quiet_sw);
@@ -2498,6 +2554,18 @@ static void tick_sleep(void)
         }
     }
     s_sleep_shown = cur;
+    if (s_sleep_wifi_sw) {
+        bool off = muse_settings_sleep_wifi_off();
+        if (off != lv_obj_has_state(s_sleep_wifi_sw, LV_STATE_CHECKED)) {
+            lv_obj_set_state(s_sleep_wifi_sw, LV_STATE_CHECKED, off);
+        }
+    }
+    if (s_sleep_audio_sw) {
+        bool off = muse_settings_sleep_audio_off();
+        if (off != lv_obj_has_state(s_sleep_audio_sw, LV_STATE_CHECKED)) {
+            lv_obj_set_state(s_sleep_audio_sw, LV_STATE_CHECKED, off);
+        }
+    }
     if (muse_board->charged == MUSE_CHARGED_NONE || !s_chg_checks[0]) {
         return;
     }

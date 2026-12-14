@@ -44,6 +44,26 @@ esp_err_t muse_pmu_init(i2c_master_bus_handle_t bus, bool key_irqs);
  * in bit 8. Turns nothing on. */
 esp_err_t muse_pmu_keep_rails(uint8_t dcdc, uint16_t ldo);
 
+/* AXP2101 LDO bit masks for muse_pmu_keep_rails(), muse_pmu_set_ldo() and
+ * muse_pmu_set_ldo_mv(). */
+#define MUSE_PMU_LDO_ALDO1   (1u << 0)
+#define MUSE_PMU_LDO_ALDO2   (1u << 1)
+#define MUSE_PMU_LDO_ALDO3   (1u << 2)
+#define MUSE_PMU_LDO_ALDO4   (1u << 3)
+#define MUSE_PMU_LDO_BLDO1   (1u << 4)
+#define MUSE_PMU_LDO_BLDO2   (1u << 5)
+#define MUSE_PMU_LDO_CPUSLDO (1u << 6)
+#define MUSE_PMU_LDO_DLDO1   (1u << 7)
+#define MUSE_PMU_LDO_DLDO2   (1u << 8)
+
+/* Turns the LDOs selected by mask (MUSE_PMU_LDO_*) on or off without touching
+ * any other rail. */
+esp_err_t muse_pmu_set_ldo(uint16_t mask, bool on);
+
+/* Sets one LDO's output voltage in mV (500..3500 mV in 100 mV steps; DLDO1 up
+ * to 3400 mV; CPUSLDO and DLDO2 are not supported). Does not change enable bits. */
+esp_err_t muse_pmu_set_ldo_mv(uint16_t ldo, int mv);
+
 /* Whether holding PWR powers the board off: past the 10 s hold-off, and after
  * 16 s where the PMU has that on. Boards that talk on PWR turn it on
  * after muse_pmu_init(), off while PWR is held (a talk can outlast both) and on

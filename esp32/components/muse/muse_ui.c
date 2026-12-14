@@ -95,6 +95,9 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #endif
 #include "muse_settings.h"
 #include "muse_settings_ui.h"
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts.h"
+#endif
 #include "muse_vol_show.h"
 #include "muse_ring_clip.h"
 #include "muse_state.h"
@@ -3048,6 +3051,9 @@ static bool update_sleep(void)
         if (muse_board->panel_sleep) {
             muse_board->panel_sleep(true);
         }
+#if CONFIG_MUSE_GEMINI_TTS
+        muse_tts_close_idle();
+#endif
         lv_obj_set_style_bg_opa(s_cover, LV_OPA_COVER, 0);
         lv_obj_remove_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
         s_dark = true;

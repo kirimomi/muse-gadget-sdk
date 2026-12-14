@@ -42,6 +42,9 @@
 #include "muse_photo_note.h"
 #endif
 #include "muse_settings.h"
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts.h"
+#endif
 #include "muse_motion.h"
 #include "muse_state.h"
 #include "muse_wakeword_glue.h"
@@ -1347,8 +1350,19 @@ static void set_resting(bool rest)
         return;
     }
     s_resting = rest;
-    AT(rest ? "codecs off (rest)" : "codecs on (awake)");
-    muse_audio_power(!rest);
+    bool audio_off = rest && muse_settings_sleep_audio_off();
+    if (audio_off) {
+        AT("codecs off (rest)");
+        muse_audio_power(false);
+    } else if (!rest) {
+        AT("codecs on (awake)");
+        muse_audio_power(true);
+    }
+#if CONFIG_MUSE_GEMINI_TTS
+    if (rest) {
+        muse_tts_close_idle();
+    }
+#endif
     AT("voice session rest");
     muse_hatch_set_resting(rest);
     if (rest) {
@@ -1364,7 +1378,9 @@ static void set_resting(bool rest)
     } else {
         pre_reset();
     }
-    ESP_LOGI(TAG, "%s", rest ? "resting: codecs off, Wi-Fi modem sleep" : "awake: codecs on");
+    ESP_LOGI(TAG, "%s", rest ? (audio_off ? "resting: codecs off, Wi-Fi modem sleep"
+                                          : "resting: codecs kept on, Wi-Fi modem sleep")
+                             : "awake: codecs on");
 }
 
 #if NOTE_TOGGLE

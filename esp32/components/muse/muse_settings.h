@@ -132,6 +132,11 @@ void muse_settings_set_face_down_quiet(bool on);
  * Always (the default), the normal timeout; false = Never, a lit screen held
  * on while on USB with the battery charged. Saved on the gadget only. */
 bool muse_settings_sleep_when_charged(void);
+/* Display > When screen sleeps: whether sleeping on battery disconnects Wi-Fi
+ * (via WIFI_NAP) and powers down the audio codecs/rails. Both default true
+ * and are saved in NVS on the gadget only. */
+bool muse_settings_sleep_wifi_off(void);
+bool muse_settings_sleep_audio_off(void);
 /* The size of reply text on screen, from Extra small to Extra large. Until
  * it's chosen, the screen's own default (muse_settings_set_text_size_default). */
 enum { MUSE_TEXT_XSMALL, MUSE_TEXT_SMALL, MUSE_TEXT_MEDIUM, MUSE_TEXT_LARGE, MUSE_TEXT_XLARGE, MUSE_TEXT_SIZES };
@@ -202,6 +207,8 @@ void muse_settings_set_mic_gain(int db);
 void muse_settings_set_brightness(int pct);
 void muse_settings_set_sleep_s(int secs);
 void muse_settings_set_sleep_when_charged(bool always);
+void muse_settings_set_sleep_wifi_off(bool off);
+void muse_settings_set_sleep_audio_off(bool off);
 muse_talk_mode_t muse_settings_talk_mode(void);
 void muse_settings_set_talk_mode(muse_talk_mode_t mode);
 /* The vibration motor's buzz at the talk threshold; a client's
@@ -245,6 +252,11 @@ esp_err_t muse_settings_set_hatch_token(const char *token, bool append);
 #define MUSE_TTS_GAIN_MAX 12
 #define MUSE_TTS_GAIN_DEFAULT 6
 #endif
+#ifndef MUSE_CARTESIA_IDLE_MIN_S
+#define MUSE_CARTESIA_IDLE_MIN_S 0
+#define MUSE_CARTESIA_IDLE_MAX_S 600
+#define MUSE_CARTESIA_IDLE_DEFAULT_S 60
+#endif
 
 typedef enum {
     MUSE_TTS_PROVIDER_GEMINI = 0,
@@ -278,6 +290,8 @@ void muse_settings_cartesia_voice(char out[MUSE_CARTESIA_VOICE_MAX + 1]);
 esp_err_t muse_settings_set_cartesia_voice(const char *voice);
 void muse_settings_cartesia_model(char out[MUSE_TTS_MODEL_MAX + 1]);
 esp_err_t muse_settings_set_cartesia_model(const char *model);
+int muse_settings_cartesia_idle_s(void); /* seconds, 0 = close immediately */
+esp_err_t muse_settings_set_cartesia_idle_s(int secs);
 
 void muse_settings_elevenlabs_key(char out[MUSE_ELEVENLABS_KEY_MAX + 1]);
 size_t muse_settings_elevenlabs_key_len(void);

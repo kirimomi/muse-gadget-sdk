@@ -111,7 +111,7 @@ static int build_status(char *out, size_t len)
                     "\"hatch\":{\"host\":\"%s\",\"vm\":\"%s\",\"token\":%s,\"state\":\"%s\"},"
                     "\"link\":{\"paired\":%s,\"state\":\"%s\"},"
 #if CONFIG_MUSE_GEMINI_TTS
-                    "\"tts\":%s,\"tts_provider\":\"%s\",\"tts_gain\":%d,"
+                    "\"tts\":%s,\"tts_provider\":\"%s\",\"tts_gain\":%d,\"cartesia_idle_s\":%d,"
 #endif
 #if CONFIG_MUSE_CORES3_CAMERA
                     "\"camera_countdown_ms\":%d,"
@@ -125,6 +125,7 @@ static int build_status(char *out, size_t len)
                     muse_settings_tts_configured() ? "true" : "false",
                     muse_settings_tts_provider_name(muse_settings_tts_provider()),
                     muse_settings_tts_gain_db(),
+                    muse_settings_cartesia_idle_s(),
 #endif
 #if CONFIG_MUSE_CORES3_CAMERA
                     muse_settings_camera_countdown_ms(),
@@ -407,6 +408,12 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         res = tts_ident_res(muse_settings_set_cartesia_voice(v), "error: invalid voice", "error: voice not saved");
     } else if (!strcmp(cmd, "tts.cartesia.model")) {
         res = tts_ident_res(muse_settings_set_cartesia_model(v), "error: invalid model", "error: model not saved");
+    } else if (!strcmp(cmd, "tts.cartesia.idle_s")) {
+        if (!parse_int(v, MUSE_CARTESIA_IDLE_MIN_S, MUSE_CARTESIA_IDLE_MAX_S, &n)) {
+            res = "error: use 0..600";
+        } else if (muse_settings_set_cartesia_idle_s(n) != ESP_OK) {
+            res = "error: idle_s not saved";
+        }
     } else if (!strcmp(cmd, "tts.elevenlabs.key")) {
         res = tts_key_res(muse_settings_set_elevenlabs_key(v), v);
     } else if (!strcmp(cmd, "tts.elevenlabs.voice")) {

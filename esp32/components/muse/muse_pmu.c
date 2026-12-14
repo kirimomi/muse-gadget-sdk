@@ -44,6 +44,13 @@ static const char *TAG = "muse_pmu";
 #define REG_DCDC_ONOFF 0x80     /* bits[4:0] = DCDC5..1 */
 #define REG_LDO_ONOFF0 0x90     /* ALDO1-4, BLDO1-2, CPUSLDO, DLDO1 from bit0 */
 #define REG_LDO_ONOFF1 0x91     /* bit0 = DLDO2 */
+#define REG_ALDO1_VOL 0x92      /* ALDO1..4 = 0x92..0x95, BLDO1..2 = 0x96..0x97, DLDO1 = 0x99 */
+#define REG_ALDO2_VOL 0x93
+#define REG_ALDO3_VOL 0x94
+#define REG_ALDO4_VOL 0x95
+#define REG_BLDO1_VOL 0x96
+#define REG_BLDO2_VOL 0x97
+#define REG_DLDO1_VOL 0x99
 #define REG_BAT_DETECT 0x68     /* bit0 = battery detection: REG_STATUS1 bit3 */
 #define REG_BAT_PERCENT 0xA4
 
@@ -175,6 +182,52 @@ esp_err_t muse_pmu_keep_rails(uint8_t dcdc, uint16_t ldo)
     ESP_LOGI(TAG, "rails: DCDC %02x -> %02x, LDO %02x %02x -> %02x %02x", dc & 0x1F, dc_new & 0x1F, ldo0,
              ldo1 & 0x01, ldo0_new, ldo1_new & 0x01);
     return ESP_OK;
+}
+
+esp_err_t muse_pmu_set_ldo(uint16_t mask, bool on)
+{
+    ESP_RETURN_ON_FALSE(s_dev, ESP_ERR_INVALID_STATE, TAG, "no PMU");
+    ESP_RETURN_ON_FALSE((mask & ~0x1FFu) == 0, ESP_ERR_INVALID_ARG, TAG, "invalid ldo mask 0x%x", mask);
+    if (mask & 0xFFu) {
+        uint8_t ldo0;
+        ESP_RETURN_ON_ERROR(rd(REG_LDO_ONOFF0, &ldo0), TAG, "read ldo0");
+        uint8_t bits = (uint8_t)(mask & 0xFFu);
+        uint8_t ldo0_new = on ? (ldo0 | bits) : (ldo0 & (uint8_t)~bits);
+        if (ldo0_new != ldo0) {
+            ESP_RETURN_ON_ERROR(wr(REG_LDO_ONOFF0, ldo0_new), TAG, "write ldo0");
+        }
+    }
+    if (mask & 0x100u) {
+        uint8_t ldo1;
+        ESP_RETURN_ON_ERROR(rd(REG_LDO_ONOFF1, &ldo1), TAG, "read ldo1");
+        uint8_t ldo1_new = on ? (ldo1 | 0x01u) : (ldo1 & (uint8_t)~0x01u);
+        if (ldo1_new != ldo1) {
+            ESP_RETURN_ON_ERROR(wr(REG_LDO_ONOFF1, ldo1_new), TAG, "write ldo1");
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t muse_pmu_set_ldo_mv(uint16_t ldo, int mv)
+{
+    ESP_RETURN_ON_FALSE(s_dev, ESP_ERR_INVALID_STATE, TAG, "no PMU");
+    uint8_t reg;
+    int max_mv = 3500;
+    switch (ldo) {
+    case MUSE_PMU_LDO_ALDO1: reg = REG_ALDO1_VOL; break;
+    case MUSE_PMU_LDO_ALDO2: reg = REG_ALDO2_VOL; break;
+    case MUSE_PMU_LDO_ALDO3: reg = REG_ALDO3_VOL; break;
+    case MUSE_PMU_LDO_ALDO4: reg = REG_ALDO4_VOL; break;
+    case MUSE_PMU_LDO_BLDO1: reg = REG_BLDO1_VOL; break;
+    case MUSE_PMU_LDO_BLDO2: reg = REG_BLDO2_VOL; break;
+    case MUSE_PMU_LDO_DLDO1: reg = REG_DLDO1_VOL; max_mv = 3400; break;
+    default:
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (mv < 500 || mv > max_mv || ((mv - 500) % 100) != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return wr(reg, (uint8_t)((mv - 500) / 100));
 }
 
 esp_err_t muse_pmu_set_key_shutdown(bool on)

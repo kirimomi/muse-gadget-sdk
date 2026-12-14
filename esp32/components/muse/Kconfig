@@ -870,6 +870,18 @@ menu "Muse"
             Yuto, Naoki) or Cartesia voice UUID unless overridden in Settings >
             Sound or via tts.cartesia.voice=<VOICE>.
 
+    config MUSE_CARTESIA_WS_IDLE_S
+        int "Default Cartesia WebSocket idle keepalive (seconds)"
+        depends on MUSE_GEMINI_TTS
+        range 0 600
+        default 60
+        help
+            Seconds to keep the Cartesia Sonic WebSocket open after speech
+            finishes (0 closes immediately after each reply). Shorter values
+            reduce idle wakeups and battery drain at the cost of a ~1 s TLS
+            reconnect on the next reply. Overridable in Settings > Sound or
+            via tts.cartesia.idle_s=<0..600>.
+
     config MUSE_ELEVENLABS_TTS_MODEL
         string "Default ElevenLabs Flash TTS model"
         depends on MUSE_GEMINI_TTS

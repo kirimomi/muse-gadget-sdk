@@ -71,6 +71,9 @@
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
 #endif
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts.h"
+#endif
 #include "muse_mem.h"
 #include "muse_motion.h"
 #if !CONFIG_MUSE_UI_FREEINK
@@ -105,6 +108,9 @@
 #include "muse_wifi.h"
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
+#endif
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts.h"
 #endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
 #include "muse_review.h"
@@ -1212,10 +1218,16 @@ static bool update_wifi_nap(TickType_t now, bool paused)
         muse_state_set_as_if_battery(false);
     }
     bool nap = paused && !muse_voice_notes_waiting()
-               && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
+               && (s_nap_now || (muse_settings_sleep_wifi_off() && s_cpu_low
+                                 && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
     if (nap != napping) {
         napping = nap;
         ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
+#if CONFIG_MUSE_GEMINI_TTS
+        if (nap) {
+            muse_tts_close_idle();
+        }
+#endif
         muse_wifi_nap(nap);
     }
     return napping;

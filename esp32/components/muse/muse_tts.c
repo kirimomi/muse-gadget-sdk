@@ -63,7 +63,6 @@ static const char *TAG = "muse_tts";
 #define ELEVENLABS_WS_UPGRADE_REQ_MAX 768
 #define TTS_WS_IO_TIMEOUT_US (15LL * 1000000LL)
 #define CARTESIA_WS_PING_INTERVAL_US (30LL * 1000000LL)
-#define CARTESIA_WS_IDLE_CLOSE_US (300LL * 1000000LL)
 #define CARTESIA_WS_IDLE_POLL_MS 500
 
 static TaskHandle_t s_task;
@@ -81,6 +80,7 @@ static atomic_uint_fast32_t s_done_gen;     /* job whose worker run finished */
 static atomic_bool s_done_ok;
 static atomic_int s_rate_hz = MUSE_TTS_DEFAULT_RATE;
 static atomic_size_t s_spoken_bytes;
+static atomic_bool s_close_idle;
 
 static void *psram_alloc(size_t n)
 {
@@ -872,16 +872,24 @@ static ws_read_res_t ws_read_message(esp_tls_t *tls, const ws_msg_sink_t *sink,
     }
 }
 
+static int64_t cartesia_ws_idle_close_us(void)
+{
+    int secs = muse_settings_cartesia_idle_s();
+    return secs > 0 ? (int64_t)secs * 1000000LL : 0;
+}
+
 static void cartesia_ws_idle_tick(void)
 {
     if (!s_cartesia_ws.tls) {
         return;
     }
     int64_t now = esp_timer_get_time();
+    int64_t idle_close_us = cartesia_ws_idle_close_us();
     if (muse_settings_tts_provider() != MUSE_TTS_PROVIDER_CARTESIA ||
         !muse_settings_cartesia_key_len() ||
         muse_settings_cartesia_key_gen() != s_cartesia_ws.key_gen ||
-        now - s_cartesia_ws.last_use_us > CARTESIA_WS_IDLE_CLOSE_US) {
+        idle_close_us <= 0 ||
+        now - s_cartesia_ws.last_use_us >= idle_close_us) {
         cartesia_ws_close();
         return;
     }
@@ -1312,6 +1320,14 @@ static void tts_worker_task(void *arg)
         xSemaphoreGive(s_job_lock);
 
         if (!gen) {
+            if (atomic_exchange(&s_close_idle, false) && s_cartesia_ws.tls) {
+                ESP_LOGI(TAG, "Cartesia WS closed on rest");
+                cartesia_ws_close();
+            }
+            if (s_cartesia_ws.tls && cartesia_ws_idle_close_us() <= 0) {
+                ESP_LOGI(TAG, "Cartesia WS closed (idle keepalive off)");
+                cartesia_ws_close();
+            }
             if (s_cartesia_ws.tls) {
                 if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CARTESIA_WS_IDLE_POLL_MS)) == 0) {
                     cartesia_ws_idle_tick();
@@ -1321,6 +1337,7 @@ static void tts_worker_task(void *arg)
             }
             continue;
         }
+        atomic_store(&s_close_idle, false);
         if (job_cancelled(gen)) {
             continue;
         }
@@ -1471,4 +1488,13 @@ void muse_tts_cancel(void)
         (void)atomic_fetch_add(&s_job_gen, 1);
     }
     atomic_store(&s_active_gen, 0);
+}
+
+void muse_tts_close_idle(void)
+{
+    if (!s_task) {
+        return;
+    }
+    atomic_store(&s_close_idle, true);
+    xTaskNotifyGive(s_task);
 }

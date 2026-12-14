@@ -33,6 +33,8 @@
 #define MUSE_SETTINGS_KEY_WAKEWORD "ww_on"
 #define MUSE_SETTINGS_KEY_PHOTO_NOTES "photo_notes"
 #define MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS "cam_cd_ms"
+#define MUSE_SETTINGS_KEY_SLEEP_WIFI_OFF "sleep_wifi"
+#define MUSE_SETTINGS_KEY_SLEEP_AUDIO_OFF "sleep_audio"
 #define MUSE_SETTINGS_KEY_PASSCODE "passcode"
 #define MUSE_SETTINGS_KEY_PASSCODE_SET "passcode_set"   /* 1 while the record has a passcode on */
 #define MUSE_SETTINGS_KEY_GEMINI_KEY "gemini_key"
@@ -43,6 +45,7 @@
 #define MUSE_SETTINGS_KEY_CARTESIA_KEY "cartesia_key"
 #define MUSE_SETTINGS_KEY_CARTESIA_VOICE "cartesia_voice"
 #define MUSE_SETTINGS_KEY_CARTESIA_MODEL "cartesia_model"
+#define MUSE_SETTINGS_KEY_CARTESIA_IDLE_S "cartesia_idle"
 #define MUSE_SETTINGS_KEY_ELEVENLABS_KEY "eleven_key"
 #define MUSE_SETTINGS_KEY_ELEVENLABS_VOICE "eleven_voice"
 #define MUSE_SETTINGS_KEY_ELEVENLABS_MODEL "eleven_model"

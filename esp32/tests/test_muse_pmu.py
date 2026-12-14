@@ -85,6 +85,12 @@ class MusePmu(unittest.TestCase):
     def test_16s_shutdown_errors(self):
         self.run_case(5)
 
+    def test_ldo_onoff_changes_only_selected_bits(self):
+        self.run_case(6)
+
+    def test_ldo_voltage_registers(self):
+        self.run_case(7)
+
 
 # Fakes for the boards' poll_buttons(): GPIO buttons and the PMU's latched key
 # edges, one queued per poll, and every muse_pmu_set_key_shutdown() call.

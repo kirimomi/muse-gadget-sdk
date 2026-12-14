@@ -27,6 +27,11 @@
 #define COMMON_CFG 0x10
 #define PWROFF_EN 0x22
 #define IRQ_LEVEL 0x27
+#define LDO_ONOFF0 0x90
+#define LDO_ONOFF1 0x91
+#define ALDO1_VOL 0x92
+#define ALDO2_VOL 0x93
+#define DLDO1_VOL 0x99
 
 struct fake_i2c_bus { int unused; };
 struct fake_i2c_dev { uint16_t addr; };
@@ -191,11 +196,94 @@ static void no_pmu(void)
 {
     assert(muse_pmu_set_key_shutdown(false) == ESP_ERR_INVALID_STATE);
     assert(muse_pmu_set_key_shutdown(true) == ESP_ERR_INVALID_STATE);
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_ALDO1 | MUSE_PMU_LDO_ALDO2, false) == ESP_ERR_INVALID_STATE);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1, 1800) == ESP_ERR_INVALID_STATE);
     assert(s_reads == 0 && total_writes() == 0);
     s_add_err = ESP_FAIL;
     assert(muse_pmu_init(&s_bus, true) == ESP_FAIL);
     assert(muse_pmu_set_key_shutdown(true) == ESP_ERR_INVALID_STATE);
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_ALDO1, true) == ESP_ERR_INVALID_STATE);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO2, 3300) == ESP_ERR_INVALID_STATE);
     assert(s_reads == 0 && total_writes() == 0);
+}
+
+/* LDO enable bits (0x90 / 0x91): sets and clears only the requested rails,
+ * preserving every other rail (camera/backlight/etc.) and skipping redundant writes. */
+static void ldo_onoff_changes_only_selected_bits(void)
+{
+    assert(muse_pmu_init(&s_bus, true) == ESP_OK);
+    memset(s_writes, 0, sizeof(s_writes));
+    s_regs[LDO_ONOFF0] = 0xBF;   /* ALDO1-4, BLDO1-2, DLDO1 on */
+    s_regs[LDO_ONOFF1] = 0x01;   /* DLDO2 on */
+
+    /* Cut ALDO1 (bit0) and ALDO2 (bit1): other bits stay intact. */
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_ALDO1 | MUSE_PMU_LDO_ALDO2, false) == ESP_OK);
+    assert(s_regs[LDO_ONOFF0] == 0xBC && s_regs[LDO_ONOFF1] == 0x01);
+    assert(s_writes[LDO_ONOFF0] == 1 && s_writes[LDO_ONOFF1] == 0);
+
+    /* Idempotent: already off -> no write. */
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_ALDO1 | MUSE_PMU_LDO_ALDO2, false) == ESP_OK);
+    assert(s_writes[LDO_ONOFF0] == 1);
+
+    /* Restore ALDO1 alone (not swapped with ALDO2!). */
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_ALDO1, true) == ESP_OK);
+    assert(s_regs[LDO_ONOFF0] == 0xBD && s_writes[LDO_ONOFF0] == 2);
+
+    /* Restore ALDO2 alone. */
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_ALDO2, true) == ESP_OK);
+    assert(s_regs[LDO_ONOFF0] == 0xBF && s_writes[LDO_ONOFF0] == 3);
+
+    /* DLDO2 in REG 0x91 bit0. */
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_DLDO2, false) == ESP_OK);
+    assert(s_regs[LDO_ONOFF1] == 0x00 && s_writes[LDO_ONOFF1] == 1);
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_DLDO2, true) == ESP_OK);
+    assert(s_regs[LDO_ONOFF1] == 0x01 && s_writes[LDO_ONOFF1] == 2);
+
+    /* Out-of-range mask rejected with no I2C writes. */
+    int before = total_writes();
+    assert(muse_pmu_set_ldo(0x200u, true) == ESP_ERR_INVALID_ARG);
+    assert(total_writes() == before);
+
+    /* I2C read/write errors propagate cleanly. */
+    s_fail_read = LDO_ONOFF0;
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_ALDO1, false) == ESP_ERR_TIMEOUT);
+    s_fail_read = -1;
+    s_fail_write = LDO_ONOFF0;
+    assert(muse_pmu_set_ldo(MUSE_PMU_LDO_ALDO1, false) == ESP_ERR_TIMEOUT);
+    assert(s_regs[LDO_ONOFF0] == 0xBF);
+    s_fail_write = -1;
+}
+
+/* LDO voltage registers: ALDO1=0x92 (1800 mV -> 13), ALDO2=0x93 (3300 mV -> 28),
+ * DLDO1=0x99 (max 3400 mV -> 29); invalid rails/voltages rejected without I2C writes. */
+static void ldo_voltage_registers(void)
+{
+    assert(muse_pmu_init(&s_bus, true) == ESP_OK);
+    memset(s_writes, 0, sizeof(s_writes));
+    s_regs[LDO_ONOFF0] = 0x00;
+
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1, 1800) == ESP_OK);
+    assert(s_regs[ALDO1_VOL] == 13 && s_writes[ALDO1_VOL] == 1);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO2, 3300) == ESP_OK);
+    assert(s_regs[ALDO2_VOL] == 28 && s_writes[ALDO2_VOL] == 1);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_DLDO1, 3400) == ESP_OK);
+    assert(s_regs[DLDO1_VOL] == 29 && s_writes[DLDO1_VOL] == 1);
+    assert(s_regs[LDO_ONOFF0] == 0x00 && s_writes[LDO_ONOFF0] == 0);   /* enable untouched */
+
+    int before = total_writes();
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1 | MUSE_PMU_LDO_ALDO2, 1800) == ESP_ERR_INVALID_ARG);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_CPUSLDO, 1000) == ESP_ERR_INVALID_ARG);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_DLDO2, 1000) == ESP_ERR_INVALID_ARG);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1, 400) == ESP_ERR_INVALID_ARG);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1, 1850) == ESP_ERR_INVALID_ARG);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1, 3600) == ESP_ERR_INVALID_ARG);
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_DLDO1, 3500) == ESP_ERR_INVALID_ARG);
+    assert(total_writes() == before);
+
+    s_fail_write = ALDO1_VOL;
+    assert(muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1, 500) == ESP_ERR_TIMEOUT);
+    assert(s_regs[ALDO1_VOL] == 13);
+    s_fail_write = -1;
 }
 
 int main(int argc, char **argv)
@@ -208,6 +296,8 @@ int main(int argc, char **argv)
     case 3: no_pmu(); break;
     case 4: sixteen_second_shutdown_follows_the_hold(); break;
     case 5: sixteen_second_errors(); break;
+    case 6: ldo_onoff_changes_only_selected_bits(); break;
+    case 7: ldo_voltage_registers(); break;
     default: return 2;
     }
     return 0;

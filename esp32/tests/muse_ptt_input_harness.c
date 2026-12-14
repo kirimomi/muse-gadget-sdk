@@ -88,6 +88,9 @@ void muse_ble_phone_setup(bool v) { muse_settings_set_ble_on(v); }
 int muse_settings_sleep_s(void) { return 120; }
 static bool sleep_when_charged = true;   /* Display > Sleep when charged: Always (true, the default) or Never */
 bool muse_settings_sleep_when_charged(void) { return sleep_when_charged; }
+static bool sleep_wifi_off = true;
+bool muse_settings_sleep_wifi_off(void) { return sleep_wifi_off; }
+bool muse_settings_sleep_audio_off(void) { return true; }
 void muse_ble_status(muse_ble_status_t *p) { memset(p,0,sizeof(*p)); }
 static muse_link_state_t link_state = MUSE_LINK_ONLINE;
 muse_link_state_t muse_link_state(void) { return link_state; }
@@ -140,7 +143,9 @@ const char *muse_voice_where(uint32_t *ms) { if (ms) *ms = 0; return "idle"; }
 bool muse_link_confirm_dismiss(void) { return false; }
 void muse_touch_poll(void) {}
 bool muse_voice_notes_waiting(void) { return false; }
-void muse_wifi_nap(bool nap) { (void)nap; }
+static bool wifi_napping;
+static int wifi_nap_calls;
+void muse_wifi_nap(bool nap) { wifi_napping = nap; ++wifi_nap_calls; }
 /* An aux board with a poll: no key of its own down (the bench's are the only presses). */
 static unsigned no_keys(void) { return 0; }
 static const muse_board_t aux_board={.touch=true,.talk_button="yellow",.aux_button="blue",.power_off=board_off,
@@ -417,6 +422,33 @@ int main(int argc,char **argv) {
         mode=MUSE_MODE_LISTENING; check_sleep(); assert(!asleep);
         own_turn=false; mode=MUSE_MODE_IDLE; clock_us+=121000000;
         check_sleep(); assert(asleep);   /* truly idle: sleeps */
+    } else if(scenario==32) {
+        /* Display > When screen sleeps > Disconnect Wi-Fi gates WIFI_NAP. */
+        wifi_napping=false; wifi_nap_calls=0;
+        asleep=true; on_battery=true; s_cpu_low=false; s_nap_now=false;
+        sleep_wifi_off=true;
+        TickType_t t=1000;
+        assert(!update_wifi_nap(t, false) && !wifi_napping);   /* latches low_since = t */
+        s_cpu_low=true;
+        assert(!update_wifi_nap(t, true) && !wifi_napping);
+        /* Just before WIFI_NAP_MS: still awake. */
+        t += pdMS_TO_TICKS(WIFI_NAP_MS) - 1;
+        assert(!update_wifi_nap(t, true) && !wifi_napping);
+        /* At WIFI_NAP_MS with switch ON (default): naps. */
+        t += 1;
+        assert(update_wifi_nap(t, true) && wifi_napping && wifi_nap_calls==1);
+        /* Turning switch OFF while napping wakes Wi-Fi immediately. */
+        sleep_wifi_off=false;
+        assert(!update_wifi_nap(t, true) && !wifi_napping && wifi_nap_calls==2);
+        /* Staying paused well past WIFI_NAP_MS with switch OFF: stays connected. */
+        t += pdMS_TO_TICKS(WIFI_NAP_MS) * 5;
+        assert(!update_wifi_nap(t, true) && !wifi_napping && wifi_nap_calls==2);
+        /* Bench >nap (s_nap_now) still works even when auto-nap switch is OFF. */
+        s_nap_now=true;
+        assert(update_wifi_nap(t, true) && wifi_napping && wifi_nap_calls==3);
+        /* Waking screen clears s_nap_now and wakes Wi-Fi. */
+        asleep=false; s_cpu_low=false;
+        assert(!update_wifi_nap(t, false) && !wifi_napping && !s_nap_now && wifi_nap_calls==4);
     } else {
         fprintf(stderr, "unknown input scenario %d\n", scenario);
         return 2;
