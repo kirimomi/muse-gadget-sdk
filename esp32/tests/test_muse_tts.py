@@ -186,13 +186,14 @@ int main(int argc, char **argv)
         assert(ev0 && strcmp(ev0->name, "Morioki") == 0);
         assert(strcmp(ev0->id, "8EkOjt4xTPGMclNlh1pk") == 0);
         assert(muse_tts_elevenlabs_voice_at(99) == NULL);
-        assert(strcmp(muse_tts_elevenlabs_resolve_voice(""), ev0->id) == 0);
-        assert(strcmp(muse_tts_elevenlabs_resolve_voice(NULL), ev0->id) == 0);
+        assert(strcmp(muse_tts_elevenlabs_resolve_voice(""), "EXAVITQu4vr4xnSDxMaL") == 0);
+        assert(strcmp(muse_tts_elevenlabs_resolve_voice(NULL), "EXAVITQu4vr4xnSDxMaL") == 0);
         assert(strcmp(muse_tts_elevenlabs_resolve_voice("morioki"), ev0->id) == 0);
         assert(strcmp(muse_tts_elevenlabs_resolve_voice("OTANI"), "3JDquces8E8bkmvbh6Bc") == 0);
         assert(strcmp(muse_tts_elevenlabs_resolve_voice("sarah"), "EXAVITQu4vr4xnSDxMaL") == 0);
         assert(strcmp(muse_tts_elevenlabs_resolve_voice("customVoiceId1234567"), "customVoiceId1234567") == 0);
-        assert(strcmp(muse_tts_elevenlabs_voice_display(""), "Morioki") == 0);
+        assert(strcmp(muse_tts_elevenlabs_voice_display(""), "Sarah") == 0);
+        assert(strcmp(muse_tts_elevenlabs_voice_display(NULL), "Sarah") == 0);
         assert(strcmp(muse_tts_elevenlabs_voice_display(ev0->id), "Morioki") == 0);
         assert(strcmp(muse_tts_elevenlabs_voice_display("george"), "George") == 0);
         assert(strcmp(muse_tts_elevenlabs_voice_display("customVoiceId1234567"), "customVoiceId1234567") == 0);
@@ -551,6 +552,7 @@ typedef int esp_err_t;
 #define ESP_OK 0
 #define ESP_FAIL -1
 #define ESP_ERR_INVALID_ARG 0x102
+#define ESP_ERR_INVALID_STATE 0x103
 #define ESP_ERR_INVALID_SIZE 0x104
 #define ESP_ERR_NVS_NOT_FOUND 0x1102
 #define ESP_ERR_NVS_NO_FREE_PAGES 0x110d
@@ -580,7 +582,8 @@ static esp_err_t nvs_flash_init(void) { return ESP_OK; }
 static esp_err_t nvs_flash_erase(void) { store_n = 0; return ESP_OK; }
 static esp_err_t nvs_open(const char *ns, nvs_open_mode_t m, nvs_handle_t *h) { (void)ns; (void)m; *h = 1; return ESP_OK; }
 static void nvs_close(nvs_handle_t h) { (void)h; }
-static esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return ESP_OK; }
+static bool s_fail_commit;
+static esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return s_fail_commit ? ESP_FAIL : ESP_OK; }
 
 static kv_t *find_kv(const char *k) {
     for (size_t i = 0; i < store_n; i++) if (strcmp(store[i].key, k) == 0) return &store[i];
@@ -636,6 +639,13 @@ static bool muse_link_wifi_set(const char *s, const char *p) { (void)s; (void)p;
 
 int main(void)
 {
+    /* Pre-init safety: getters return defaults and setters fail cleanly when s_lock is NULL. */
+    assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_GEMINI);
+    assert(muse_settings_tts_gain_db() == MUSE_TTS_GAIN_DEFAULT);
+    assert(!muse_settings_tts_configured());
+    assert(muse_settings_set_tts_gain_db(3) == ESP_ERR_INVALID_STATE);
+    assert(muse_settings_set_gemini_key("test-key") == ESP_ERR_INVALID_STATE);
+
     assert(muse_settings_init() == ESP_OK);
     char key[MUSE_GEMINI_KEY_MAX + 1], voice[MUSE_TTS_VOICE_MAX + 1], model[MUSE_TTS_MODEL_MAX + 1];
     assert(muse_settings_gemini_key_len() == 0);
@@ -756,7 +766,7 @@ int main(void)
     assert(muse_settings_elevenlabs_key_len() == 0);
     muse_settings_elevenlabs_voice(evoice);
     muse_settings_elevenlabs_model(emodel);
-    assert(strcmp(evoice, "Morioki") == 0);
+    assert(strcmp(evoice, "Sarah") == 0);
     assert(strcmp(emodel, "eleven_flash_v2_5") == 0);
 
     /* Switching to ElevenLabs reflects ElevenLabs key in tts_configured() */
@@ -794,7 +804,7 @@ int main(void)
     assert(!muse_settings_tts_configured());
     muse_settings_elevenlabs_voice(evoice);
     muse_settings_elevenlabs_model(emodel);
-    assert(strcmp(evoice, "Morioki") == 0);
+    assert(strcmp(evoice, "Sarah") == 0);
     assert(strcmp(emodel, "eleven_flash_v2_5") == 0);
 
     /* Clear via empty string */
@@ -804,7 +814,7 @@ int main(void)
     assert(muse_settings_set_elevenlabs_voice("Otani") == ESP_OK);
     assert(muse_settings_set_elevenlabs_voice("") == ESP_OK);
     muse_settings_elevenlabs_voice(evoice);
-    assert(strcmp(evoice, "Morioki") == 0);
+    assert(strcmp(evoice, "Sarah") == 0);
 
     /* ---- TTS playback gain (0..12 dB, default +6 dB, NVS persistence & owner wipe) ---- */
     assert(muse_settings_tts_gain_db() == MUSE_TTS_GAIN_DEFAULT);
@@ -848,6 +858,23 @@ int main(void)
     assert(muse_settings_tts_gain_db() == 11);
     muse_settings_forget_owner();
     assert(muse_settings_tts_gain_db() == 6);
+
+    /* NVS commit failure rolls back pending writes so later commits cannot leak rejected values */
+    assert(muse_settings_set_tts_gain_db(9) == ESP_OK);
+    assert(muse_settings_set_gemini_key("good-key-1") == ESP_OK);
+    s_fail_commit = true;
+    assert(muse_settings_set_tts_gain_db(2) == ESP_FAIL);
+    assert(muse_settings_tts_gain_db() == 9);
+    assert(find_kv(MUSE_SETTINGS_KEY_TTS_GAIN) != NULL && find_kv(MUSE_SETTINGS_KEY_TTS_GAIN)->u8 == 9);
+    assert(muse_settings_set_gemini_key("rejected-key-2") == ESP_FAIL);
+    muse_settings_gemini_key(key);
+    assert(strcmp(key, "good-key-1") == 0);
+    assert(find_kv(MUSE_SETTINGS_KEY_GEMINI_KEY) != NULL &&
+           strcmp(find_kv(MUSE_SETTINGS_KEY_GEMINI_KEY)->val, "good-key-1") == 0);
+    assert(muse_settings_set_gemini_key("") == ESP_FAIL);
+    assert(find_kv(MUSE_SETTINGS_KEY_GEMINI_KEY) != NULL &&
+           strcmp(find_kv(MUSE_SETTINGS_KEY_GEMINI_KEY)->val, "good-key-1") == 0);
+    s_fail_commit = false;
     return 0;
 }
 """

@@ -60,7 +60,7 @@ void muse_tts_apply_gain_pcm(int16_t *pcm, size_t samples, int gain_db);
 #define MUSE_ELEVENLABS_PORT 443
 #define MUSE_ELEVENLABS_SAMPLE_RATE 16000
 #define MUSE_ELEVENLABS_DEFAULT_MODEL "eleven_flash_v2_5"
-#define MUSE_ELEVENLABS_DEFAULT_VOICE "Morioki"
+#define MUSE_ELEVENLABS_DEFAULT_VOICE "Sarah"
 
 /* Validates an API key: empty (clears) or 1..max_len printable non-space ASCII. */
 bool muse_tts_validate_key(const char *s, size_t max_len);

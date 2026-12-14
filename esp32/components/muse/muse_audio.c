@@ -279,6 +279,8 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
 {
     s_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "audio lock");
+    s_spk_lock = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_spk_lock, ESP_ERR_NO_MEM, TAG, "speaker lock");
     esp_err_t err;
     if (muse_board->mic_init) {
         err = muse_board->mic_init();
@@ -639,12 +641,6 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
 
 static bool spk_lock_take(void)
 {
-    if (!s_spk_lock && s_lock && lock_within(1000, __func__)) {
-        if (!s_spk_lock) {
-            s_spk_lock = xSemaphoreCreateMutex();
-        }
-        unlock();
-    }
     return !s_spk_lock || xSemaphoreTake(s_spk_lock, pdMS_TO_TICKS(1000)) == pdTRUE;
 }
 

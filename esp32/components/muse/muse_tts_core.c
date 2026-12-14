@@ -675,7 +675,10 @@ static int b64_val(uint8_t c)
     return -1;
 }
 
-static bool feed_b64_char(muse_tts_parser_t *p, uint8_t c)
+typedef bool (*b64_byte_sink_t)(void *ctx, uint8_t b);
+
+static bool b64_stream_feed(uint8_t b64_q[4], uint8_t *b64_n, uint8_t c,
+                            b64_byte_sink_t sink, void *ctx)
 {
     if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
         return true;
@@ -683,29 +686,29 @@ static bool feed_b64_char(muse_tts_parser_t *p, uint8_t c)
     if (c != '=' && b64_val(c) < 0) {
         return true;
     }
-    p->b64_q[p->b64_n++] = c;
-    if (p->b64_n < 4) {
+    b64_q[(*b64_n)++] = c;
+    if (*b64_n < 4) {
         return true;
     }
-    p->b64_n = 0;
-    int v0 = b64_val(p->b64_q[0]);
-    int v1 = b64_val(p->b64_q[1]);
+    *b64_n = 0;
+    int v0 = b64_val(b64_q[0]);
+    int v1 = b64_val(b64_q[1]);
     if (v0 < 0 || v1 < 0) {
         return true;
     }
-    if (!push_decoded_byte(p, (uint8_t)((v0 << 2) | (v1 >> 4)))) {
+    if (!sink(ctx, (uint8_t)((v0 << 2) | (v1 >> 4)))) {
         return false;
     }
-    if (p->b64_q[2] != '=') {
-        int v2 = b64_val(p->b64_q[2]);
+    if (b64_q[2] != '=') {
+        int v2 = b64_val(b64_q[2]);
         if (v2 >= 0) {
-            if (!push_decoded_byte(p, (uint8_t)(((v1 & 0x0f) << 4) | (v2 >> 2)))) {
+            if (!sink(ctx, (uint8_t)(((v1 & 0x0f) << 4) | (v2 >> 2)))) {
                 return false;
             }
-            if (p->b64_q[3] != '=') {
-                int v3 = b64_val(p->b64_q[3]);
+            if (b64_q[3] != '=') {
+                int v3 = b64_val(b64_q[3]);
                 if (v3 >= 0) {
-                    if (!push_decoded_byte(p, (uint8_t)(((v2 & 0x03) << 6) | v3))) {
+                    if (!sink(ctx, (uint8_t)(((v2 & 0x03) << 6) | v3))) {
                         return false;
                     }
                 }
@@ -715,19 +718,38 @@ static bool feed_b64_char(muse_tts_parser_t *p, uint8_t c)
     return true;
 }
 
-static bool finish_data_field(muse_tts_parser_t *p)
+static bool b64_stream_finish(uint8_t b64_q[4], uint8_t *b64_n,
+                              b64_byte_sink_t sink, void *ctx)
 {
     /* Flush any unpadded trailing base64 chars (2 or 3). */
-    if (p->b64_n >= 2) {
-        while (p->b64_n < 4) {
-            p->b64_q[p->b64_n++] = '=';
+    if (*b64_n >= 2) {
+        while (*b64_n < 4) {
+            b64_q[(*b64_n)++] = '=';
         }
-        p->b64_n = 3;
-        if (!feed_b64_char(p, '=')) {
+        *b64_n = 3;
+        if (!b64_stream_feed(b64_q, b64_n, '=', sink, ctx)) {
             return false;
         }
     }
-    p->b64_n = 0;
+    *b64_n = 0;
+    return true;
+}
+
+static bool gemini_b64_sink(void *ctx, uint8_t b)
+{
+    return push_decoded_byte((muse_tts_parser_t *)ctx, b);
+}
+
+static bool feed_b64_char(muse_tts_parser_t *p, uint8_t c)
+{
+    return b64_stream_feed(p->b64_q, &p->b64_n, c, gemini_b64_sink, p);
+}
+
+static bool finish_data_field(muse_tts_parser_t *p)
+{
+    if (!b64_stream_finish(p->b64_q, &p->b64_n, gemini_b64_sink, p)) {
+        return false;
+    }
     if (p->wav_state == WAV_PROBE && p->wav_pos > 0) {
         if (!flush_probe_as_pcm(p)) {
             return false;
@@ -1243,58 +1265,21 @@ static bool cartesia_push_byte(muse_tts_cartesia_parser_t *p, uint8_t b)
     return true;
 }
 
+static bool cartesia_b64_sink(void *ctx, uint8_t b)
+{
+    return cartesia_push_byte((muse_tts_cartesia_parser_t *)ctx, b);
+}
+
 static bool cartesia_feed_b64_char(muse_tts_cartesia_parser_t *p, uint8_t c)
 {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-        return true;
-    }
-    if (c != '=' && b64_val(c) < 0) {
-        return true;
-    }
-    p->b64_q[p->b64_n++] = c;
-    if (p->b64_n < 4) {
-        return true;
-    }
-    p->b64_n = 0;
-    int v0 = b64_val(p->b64_q[0]);
-    int v1 = b64_val(p->b64_q[1]);
-    if (v0 < 0 || v1 < 0) {
-        return true;
-    }
-    if (!cartesia_push_byte(p, (uint8_t)((v0 << 2) | (v1 >> 4)))) {
-        return false;
-    }
-    if (p->b64_q[2] != '=') {
-        int v2 = b64_val(p->b64_q[2]);
-        if (v2 >= 0) {
-            if (!cartesia_push_byte(p, (uint8_t)(((v1 & 0x0f) << 4) | (v2 >> 2)))) {
-                return false;
-            }
-            if (p->b64_q[3] != '=') {
-                int v3 = b64_val(p->b64_q[3]);
-                if (v3 >= 0) {
-                    if (!cartesia_push_byte(p, (uint8_t)(((v2 & 0x03) << 6) | v3))) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    return true;
+    return b64_stream_feed(p->b64_q, &p->b64_n, c, cartesia_b64_sink, p);
 }
 
 static bool cartesia_finish_data(muse_tts_cartesia_parser_t *p)
 {
-    if (p->b64_n >= 2) {
-        while (p->b64_n < 4) {
-            p->b64_q[p->b64_n++] = '=';
-        }
-        p->b64_n = 3;
-        if (!cartesia_feed_b64_char(p, '=')) {
-            return false;
-        }
+    if (!b64_stream_finish(p->b64_q, &p->b64_n, cartesia_b64_sink, p)) {
+        return false;
     }
-    p->b64_n = 0;
     return cartesia_flush_pcm(p);
 }
 
@@ -1594,28 +1579,24 @@ const muse_tts_elevenlabs_voice_t *muse_tts_elevenlabs_voice_at(size_t idx)
 
 const char *muse_tts_elevenlabs_resolve_voice(const char *voice)
 {
-    if (!voice || !voice[0]) {
-        return ELEVENLABS_VOICES[0].id;
-    }
+    const char *target = (voice && voice[0]) ? voice : MUSE_ELEVENLABS_DEFAULT_VOICE;
     for (size_t i = 0; i < muse_tts_elevenlabs_voice_count(); i++) {
-        if (ascii_ieq(voice, ELEVENLABS_VOICES[i].name) || ascii_ieq(voice, ELEVENLABS_VOICES[i].id)) {
+        if (ascii_ieq(target, ELEVENLABS_VOICES[i].name) || ascii_ieq(target, ELEVENLABS_VOICES[i].id)) {
             return ELEVENLABS_VOICES[i].id;
         }
     }
-    return voice;
+    return target;
 }
 
 const char *muse_tts_elevenlabs_voice_display(const char *voice)
 {
-    if (!voice || !voice[0]) {
-        return ELEVENLABS_VOICES[0].name;
-    }
+    const char *target = (voice && voice[0]) ? voice : MUSE_ELEVENLABS_DEFAULT_VOICE;
     for (size_t i = 0; i < muse_tts_elevenlabs_voice_count(); i++) {
-        if (ascii_ieq(voice, ELEVENLABS_VOICES[i].name) || ascii_ieq(voice, ELEVENLABS_VOICES[i].id)) {
+        if (ascii_ieq(target, ELEVENLABS_VOICES[i].name) || ascii_ieq(target, ELEVENLABS_VOICES[i].id)) {
             return ELEVENLABS_VOICES[i].name;
         }
     }
-    return voice;
+    return target;
 }
 
 size_t muse_tts_elevenlabs_build_ws_upgrade(const char *api_key, const char *ws_key_b64,
@@ -1755,58 +1736,21 @@ static bool elevenlabs_push_byte(muse_tts_elevenlabs_parser_t *p, uint8_t b)
     return true;
 }
 
+static bool elevenlabs_b64_sink(void *ctx, uint8_t b)
+{
+    return elevenlabs_push_byte((muse_tts_elevenlabs_parser_t *)ctx, b);
+}
+
 static bool elevenlabs_feed_b64_char(muse_tts_elevenlabs_parser_t *p, uint8_t c)
 {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-        return true;
-    }
-    if (c != '=' && b64_val(c) < 0) {
-        return true;
-    }
-    p->b64_q[p->b64_n++] = c;
-    if (p->b64_n < 4) {
-        return true;
-    }
-    p->b64_n = 0;
-    int v0 = b64_val(p->b64_q[0]);
-    int v1 = b64_val(p->b64_q[1]);
-    if (v0 < 0 || v1 < 0) {
-        return true;
-    }
-    if (!elevenlabs_push_byte(p, (uint8_t)((v0 << 2) | (v1 >> 4)))) {
-        return false;
-    }
-    if (p->b64_q[2] != '=') {
-        int v2 = b64_val(p->b64_q[2]);
-        if (v2 >= 0) {
-            if (!elevenlabs_push_byte(p, (uint8_t)(((v1 & 0x0f) << 4) | (v2 >> 2)))) {
-                return false;
-            }
-            if (p->b64_q[3] != '=') {
-                int v3 = b64_val(p->b64_q[3]);
-                if (v3 >= 0) {
-                    if (!elevenlabs_push_byte(p, (uint8_t)(((v2 & 0x03) << 6) | v3))) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    return true;
+    return b64_stream_feed(p->b64_q, &p->b64_n, c, elevenlabs_b64_sink, p);
 }
 
 static bool elevenlabs_finish_audio(muse_tts_elevenlabs_parser_t *p)
 {
-    if (p->b64_n >= 2) {
-        while (p->b64_n < 4) {
-            p->b64_q[p->b64_n++] = '=';
-        }
-        p->b64_n = 3;
-        if (!elevenlabs_feed_b64_char(p, '=')) {
-            return false;
-        }
+    if (!b64_stream_finish(p->b64_q, &p->b64_n, elevenlabs_b64_sink, p)) {
+        return false;
     }
-    p->b64_n = 0;
     return elevenlabs_flush_pcm(p);
 }
 

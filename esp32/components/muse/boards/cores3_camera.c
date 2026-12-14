@@ -87,14 +87,14 @@ static const uint8_t QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20 };
  * buffer, and "dvp_task" memcpy()s each half into the PSRAM frame buffer with
  * no overrun check. CoreS3 has Quad PSRAM (80 MHz) shared with XIP code/rodata,
  * stacks, Wi-Fi/BLE and LVGL, and a fixed 20 MHz oscillator on the GC0308.
- * Three layers keep the copy inside its half-buffer budget:
- *   1. QVGA (320x240 YUYV 20 fps, sdkconfig) cuts PSRAM bandwidth from ~10 MB/s
- *      to ~3.1 MB/s and lets a 16 KB internal DMA bounce buffer (two 7,680 B
- *      halves, ~2.25 ms/half) avoid 32 KB contiguous internal DMA OOMs.
+ * Three layers keep the copy inside its half-buffer budget for VGA (640x480):
+ *   1. A 16 KB internal DMA bounce buffer avoids 32 KB contiguous internal DMA
+ *      OOMs, and apply_vga_hblank() stretches horizontal blanking on the final
+ *      kept VGA frame so each half-buffer has ~1.07 ms copy headroom.
  *   2. boost_dvp_task() raises "dvp_task" above the Wi-Fi task (23 -> 24) so
  *      GDMA half-buffer events preempt immediately.
- *   3. lock_display() pauses LVGL only for the ~100 ms final frame grab (after
- *      the 3-2-1 countdown) so LCD/UI rendering does not contend on Quad PSRAM. */
+ *   3. lock_display() pauses LVGL only for the final frame grab (after the
+ *      3-2-1 countdown) so LCD/UI rendering does not contend on Quad PSRAM. */
 #define DVP_TASK_NAME "dvp_task"
 
 static const char *TAG = "cores3.camera";
@@ -162,11 +162,8 @@ static void apply_orientation(void)
     }
 }
 
-static void apply_vga_cfa(void)
+static esp_err_t gc0308_write_regs(const uint8_t regs[][2], size_t count, const char *label)
 {
-    if (s_w <= 320 || s_h <= 240) {
-        return;
-    }
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = GC0308_SCCB_ADDR,
@@ -175,22 +172,33 @@ static void apply_vga_cfa(void)
     i2c_master_dev_handle_t dev = NULL;
     esp_err_t err = i2c_master_bus_add_device(s_bus, &dev_cfg, &dev);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "GC0308 CFA add_device failed: %s", esp_err_to_name(err));
-        return;
+        ESP_LOGW(TAG, "GC0308 %s add_device failed: %s", label, esp_err_to_name(err));
+        return err;
     }
     const uint8_t page0[2] = { GC0308_REG_PAGE_SELECT, 0x00 };
-    const uint8_t cfa[2] = {
-        GC0308_REG_CISCTL_M1,
-        (uint8_t)(GC0308_CFA_NORMAL_VAL | (BSP_CAMERA_VFLIP ? 0x02 : 0) | (BSP_CAMERA_HFLIP ? 0x01 : 0))
-    };
     err = i2c_master_transmit(dev, page0, sizeof(page0), 100);
-    if (err == ESP_OK) {
-        err = i2c_master_transmit(dev, cfa, sizeof(cfa), 100);
+    for (size_t i = 0; err == ESP_OK && i < count; i++) {
+        err = i2c_master_transmit(dev, regs[i], 2, 100);
     }
     (void)i2c_master_bus_rm_device(dev);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "GC0308 CFA write failed: %s", esp_err_to_name(err));
+        ESP_LOGW(TAG, "GC0308 %s write failed: %s", label, esp_err_to_name(err));
     }
+    return err;
+}
+
+static void apply_vga_cfa(void)
+{
+    if (s_w <= 320 || s_h <= 240) {
+        return;
+    }
+    const uint8_t regs[][2] = {
+        {
+            GC0308_REG_CISCTL_M1,
+            (uint8_t)(GC0308_CFA_NORMAL_VAL | (BSP_CAMERA_VFLIP ? 0x02 : 0) | (BSP_CAMERA_HFLIP ? 0x01 : 0))
+        },
+    };
+    (void)gc0308_write_regs(regs, sizeof(regs) / sizeof(regs[0]), "CFA");
 }
 
 static void apply_vga_hblank(void)
@@ -198,31 +206,11 @@ static void apply_vga_hblank(void)
     if (s_w <= 320 || s_h <= 240) {
         return;
     }
-    i2c_device_config_t dev_cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = GC0308_SCCB_ADDR,
-        .scl_speed_hz = 100000,
+    const uint8_t regs[][2] = {
+        { GC0308_REG_HV_HIGH, GC0308_VGA_HV_HIGH_VAL },
+        { GC0308_REG_HB_LOW, GC0308_VGA_HB_LOW_VAL },
     };
-    i2c_master_dev_handle_t dev = NULL;
-    esp_err_t err = i2c_master_bus_add_device(s_bus, &dev_cfg, &dev);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "GC0308 hblank add_device failed: %s", esp_err_to_name(err));
-        return;
-    }
-    const uint8_t page0[2] = { GC0308_REG_PAGE_SELECT, 0x00 };
-    const uint8_t hv_hi[2] = { GC0308_REG_HV_HIGH, GC0308_VGA_HV_HIGH_VAL };
-    const uint8_t hb_lo[2] = { GC0308_REG_HB_LOW, GC0308_VGA_HB_LOW_VAL };
-    err = i2c_master_transmit(dev, page0, sizeof(page0), 100);
-    if (err == ESP_OK) {
-        err = i2c_master_transmit(dev, hv_hi, sizeof(hv_hi), 100);
-    }
-    if (err == ESP_OK) {
-        err = i2c_master_transmit(dev, hb_lo, sizeof(hb_lo), 100);
-    }
-    (void)i2c_master_bus_rm_device(dev);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "GC0308 hblank write failed: %s", esp_err_to_name(err));
-    } else {
+    if (gc0308_write_regs(regs, sizeof(regs) / sizeof(regs[0]), "hblank") == ESP_OK) {
         ESP_LOGI(TAG, "GC0308 VGA hblank set (0x0f=0x%02x, 0x01=0x%02x)",
                  GC0308_VGA_HV_HIGH_VAL, GC0308_VGA_HB_LOW_VAL);
     }
@@ -245,16 +233,6 @@ int cores3_camera_countdown(void)
     return atomic_load(&s_countdown);
 }
 
-static const char *countdown_hint(int step)
-{
-    switch (step) {
-    case 3: return "TAKING A PHOTO 3";
-    case 2: return "TAKING A PHOTO 2";
-    case 1: return "TAKING A PHOTO 1";
-    default: return "TAKING A PHOTO";
-    }
-}
-
 static int countdown_step_ms(void)
 {
     int ms = muse_settings_camera_countdown_ms();
@@ -270,7 +248,7 @@ static int countdown_step_ms(void)
 static void announce_countdown(int step)
 {
     atomic_store(&s_countdown, step);
-    muse_state_set_hint(countdown_hint(step));
+    muse_state_set_hint(cores3_camera_countdown_hint(step));
     muse_audio_camera_beep();
 }
 
@@ -531,6 +509,8 @@ static esp_err_t encode(const uint8_t *raw, size_t raw_len, uint8_t **jpeg, size
     jpeg_enc_handle_t enc = NULL;
     jpeg_error_t je = jpeg_enc_open(&cfg, &enc);
     if (je != JPEG_ERR_OK || !enc) {
+        free(*jpeg);
+        *jpeg = NULL;
         jpeg_free_align(aligned);
         return je == JPEG_ERR_NO_MEM ? ESP_ERR_NO_MEM : ESP_FAIL;
     }
@@ -562,12 +542,15 @@ static esp_err_t encode(const uint8_t *raw, size_t raw_len, uint8_t **jpeg, size
     jpeg_free_align(aligned);
     if (err == ESP_OK) {
         /* The output buffer is sized for the worst case (>= 300 KB) but the
-         * JPEG is held until after base64 encoding: give the slack back so
-         * the next allocations are not fragmented by it. */
-        uint8_t *small = realloc(*jpeg, *len);
+         * JPEG is held until after base64 encoding: give the slack back in
+         * PSRAM so internal SRAM is never touched and fragmentation stays low. */
+        uint8_t *small = heap_caps_realloc(*jpeg, *len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (small) {
             *jpeg = small;
         }
+    } else {
+        free(*jpeg);
+        *jpeg = NULL;
     }
     return err;
 }
