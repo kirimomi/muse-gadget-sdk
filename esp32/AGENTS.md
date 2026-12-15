@@ -95,6 +95,9 @@ before adding a feature to one.
 | M5Stack TriviaPOD (experimental) | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-triviapod` | `tools/muse/board.sh build triviapod` |
 | Seeed Wio Tracker L2 (IPS, experimental) | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-wio-tracker-l2` | `tools/muse/board.sh build l2` |
 | Seeed XIAO ESP32-S3 1.47 Touch Display | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-xiao-s3-147` | `tools/muse/board.sh build xiao147` |
+| Seeed XIAO AMOLED Display, 2.05" module (experimental) | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-xiao-amoled-205` | `tools/muse/board.sh build xiao-amoled-205` |
+| Seeed XIAO AMOLED Display, 1.75" round module (experimental) | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-xiao-amoled-175` | `tools/muse/board.sh build xiao-amoled-175` |
+| Seeed XIAO AMOLED Display, 2.16" square module (experimental) | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-xiao-amoled-216` | `tools/muse/board.sh build xiao-amoled-216` |
 | M5Stack CoreS3 | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-cores3` | `tools/muse/board.sh build cores3` |
 | M5Stack CoreS3 Lite | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-cores3lite` | `tools/muse/board.sh build cores3lite` |
 | M5Stack Stack-Chan | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stackchan` | `tools/muse/board.sh build stackchan` |
@@ -204,7 +207,7 @@ firmware files, controls and validation limits.
 
 ### Boards with the full UI, by hand
 
-`tools/muse/board.sh build|flash <s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|cores3|cores3lite|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|esp-vocat-1.2|p4lcd35|rorolee|lcd19|smartring-plus|s3lcd35|k10|opengnd-sku01> [SERIAL|PORT]`
+`tools/muse/board.sh build|flash <s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|xiao-amoled-205|xiao-amoled-175|xiao-amoled-216|cores3|cores3lite|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|esp-vocat-1.2|p4lcd35|rorolee|lcd19|smartring-plus|s3lcd35|k10|opengnd-sku01> [SERIAL|PORT]`
 builds one board in `build-muse-<profile>/` (`board.sh dir BOARD` prints that directory), logs to `muse_build.log` there
 (an esptool flash to `muse_flash.log`), and clears `managed_components/` before and
 after so it doesn't clash with other boards. When flashing, it finds the
@@ -359,6 +362,7 @@ flash size and status backend.
    | Hint | Board |
    |---|---|
    | `yellow top-left` (with live calls and on the Muse Gadgets BLE builds) or `blue top-right` (the Wi-Fi build; `top-right` or `yellow` on older firmware) | M5Stack StopWatch or TriviaPOD — tell them apart by the `muse: board:` line a reset logs |
+   | `enter` | Seeed XIAO AMOLED 2.05, 1.75 or 2.16: the `muse: board:` line a reset logs tells them apart |
    | `USR1` | Seeed XIAO ESP32-S3 1.47 Touch Display |
    | `power` | M5Stack CoreS3, CoreS3 Lite |
    | `M`, `R`, `L` or `Q` | ALIENTEK ATK-DNESP32S3-BOX2 |
@@ -1520,10 +1524,22 @@ its constants.
   `auth_ok` is out. The owner change's mark
   (`owner_wipe`, written before the commit point) is retired only once the
   face record's erase, the passcode store and the server's erase are
-  verified (`owner_wipe_retire()`); until then the next boot does the
-  cleanup again, every bond included, before Wi-Fi, BLE or SAFE mode let
-  anyone use the gadget. A failed setup erases the mark with
-  its rollback: the owner who keeps the gadget keeps all of it. The session that committed is used up (`s_consumed_session`):
+  verified (`commit_setup()`), and `auth_ok` waits for it and for the
+  clips' `mg_q_forget`: a commit whose cleanup doesn't finish answers
+  `error_storage` and unpairs, the last owner's things going as at any
+  unpair (the old setup is gone by then; the marks carry what's left of its
+  cleanup to the next boot; an unpair that can't be stored is queued with
+  the setup marker erased). A power cut before the cleanup
+  leaves the mark, and the next boot does the cleanup again, every bond
+  included, before Wi-Fi, BLE or SAFE mode let anyone use the gadget. A
+  failed setup's rollback, at once or at boot, erases both marks before it
+  closes the journal (`config_reprovision_rollback()`; one it can't erase
+  leaves the journal open): the owner who keeps the gadget keeps all of it.
+  A token update's journal says it is one (`rp_token`), so its rollback, at
+  once or at boot, leaves the marks an earlier owner change still owes. A
+  first setup's `auth_ok` waits for both marks too, unpairing the same way; a
+  setup that ends unpaired ends the last setup's VM session and token proof
+  at once. The session that committed is used up (`s_consumed_session`):
   another `provision_v2` on it gets `error_pairing_confirm_required`, so a
   new setup takes a new hello and press; a failed attempt's session may
   retry. Re-provisioning ignores `ota_url` (logged; `ble_server.c`). An abandoned setup on a set-up
@@ -3259,7 +3275,9 @@ For app authoring and the guide to send Muse, see
   `components/muse_restart/muse_crashrec.c`'s, after the crash record). Anything added to the report
   must stay within that document's "What it must never carry". It needs the
   stock panic handler, so it is unavailable with
-  `CONFIG_ESP_PANIC_HANDLER_IRAM`. A BLE-only gadget sends it over the device
+  `CONFIG_ESP_PANIC_HANDLER_IRAM`. An enclosing project can name its own
+  implementation of `main/error_report.h` in `PRODUCT_ERROR_REPORT_COMPONENT`
+  (`docs/product-integration.md`). A BLE-only gadget sends it over the device
   session, under the same rule: after the VM confirmed its registration.
 - The support log (`main/diagnostic_log.c`) and the Nordic UART log mirror
   take their lines from one ESP log hook, `components/log_tee`: it formats
