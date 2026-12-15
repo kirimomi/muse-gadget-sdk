@@ -111,6 +111,9 @@ if(CONFIG_MUSE_ENABLED)
     if(CONFIG_MUSE_HATCH)
         list(APPEND srcs "muse_chat.c" "muse_account_api.c" "muse_chat_session.cpp" "muse_options_json.c")
         list(APPEND embed "test_reply.mp3")   # muse_hatch_mp3_selftest
+        if(CONFIG_MUSE_GEMINI_TTS)
+            list(APPEND srcs "muse_tts_core.c" "muse_tts.c")   # optional Gemini TTS reply playback
+        endif()
         if(CONFIG_MUSE_RESEND_NOTES)
             list(APPEND srcs "muse_resend.c")   # when a note that didn't send goes again
         endif()
@@ -127,7 +130,9 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "muse_chat_link.c")   # text replies over Link's session
     endif()
     list(APPEND srcs "muse_chat_text.c")
-    if(CONFIG_MUSE_CJK_FONT_NOTO)
+    if(CONFIG_MUSE_CJK_FONT_NOTO_JP)
+        list(APPEND srcs "fonts/muse_font_cjk_noto_jp_16.c")   # captions' Japanese CJK fallback
+    elseif(CONFIG_MUSE_CJK_FONT_NOTO)
         list(APPEND srcs "fonts/muse_font_cjk_noto_16.c")   # captions' CJK fallback
     elseif(CONFIG_MUSE_CJK_FONT)
         list(APPEND srcs "fonts/muse_font_cjk_16.c")
@@ -275,6 +280,9 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "boards/board_seeed_xiao_s3_147.c")
     elseif(CONFIG_MUSE_BOARD_M5STACK_CORES3 OR CONFIG_MUSE_BOARD_M5STACK_CORES3LITE)
         list(APPEND srcs "boards/board_m5stack_cores3.c")
+        if(CONFIG_MUSE_CORES3_CAMERA)
+            list(APPEND srcs "boards/cores3_camera.c")
+        endif()
     elseif(CONFIG_MUSE_BOARD_M5STACK_STACKCHAN)
         list(APPEND srcs "boards/board_m5stack_stackchan.c")
     elseif(CONFIG_MUSE_BOARD_M5STACK_CORE2)

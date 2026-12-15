@@ -205,6 +205,9 @@ bool muse_state_on_battery(void) { return false; }
 void muse_state_wait_awake(uint32_t ms) { vTaskDelay(ms); }
 bool muse_settings_voice_notes(void) { return notes_mode; }
 bool muse_settings_haptics(void) { return false; }
+static bool sleep_wifi_off = true, sleep_audio_off = true;
+bool muse_settings_sleep_wifi_off(void) { return sleep_wifi_off; }
+bool muse_settings_sleep_audio_off(void) { return sleep_audio_off; }
 static muse_board_t voice_board;   /* no motor */
 const muse_board_t *muse_board = &voice_board;
 int muse_settings_volume(void) { return 20; }
@@ -216,7 +219,13 @@ void muse_wifi_power(muse_wifi_power_t p) { (void)p; }
 bool muse_hatch_ready(void) { return ready; }
 void muse_hatch_status(muse_hatch_status_t *s) { s->state=ready?MUSE_HATCH_REACHABLE:MUSE_HATCH_OFFLINE; }
 void muse_hatch_set_resting(bool v) { (void)v; }
-void muse_audio_power(bool v) { (void)v; }
+static int audio_power_off_calls, audio_power_on_calls;
+static bool audio_power_last = true;
+void muse_audio_power(bool v) {
+    audio_power_last = v;
+    if (v) ++audio_power_on_calls;
+    else ++audio_power_off_calls;
+}
 void muse_audio_selftest(void) {}
 void muse_audio_chirp(int v) { (void)v; }
 void muse_audio_write_end(void) {}   /* the speech chain's tail (hatch_reply) */
@@ -1580,6 +1589,25 @@ int main(int argc,char **argv) {
     }
     if (scenario==9) {
         assert(ptt_held_on_waking()); assert(clock_us>=250000 && !delivered);   /* HOLD_MS (250 everywhere) */
+        return 0;
+    }
+    if(scenario==70) {
+        /* Display > When screen sleeps > Audio power off gates muse_audio_power(false)
+         * on rest while keeping muse_voice_resting() true so display_pause / WIFI_NAP still run. */
+        audio_power_off_calls = audio_power_on_calls = 0;
+        audio_power_last = true;
+        sleep_audio_off = true;
+        set_resting(true);
+        assert(muse_voice_resting() && audio_power_off_calls == 1 && !audio_power_last);
+        set_resting(false);
+        assert(!muse_voice_resting() && audio_power_on_calls == 1 && audio_power_last);
+        /* Switch OFF: resting enters without powering audio down. */
+        sleep_audio_off = false;
+        set_resting(true);
+        assert(muse_voice_resting() && audio_power_off_calls == 1 && audio_power_last);
+        set_resting(false);
+        assert(!muse_voice_resting() && audio_power_on_calls == 2 && audio_power_last);
+        free(s_pre);
         return 0;
     }
 #if CONFIG_MUSE_REALTIME_VOICE

@@ -55,3 +55,58 @@ CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
 # Keep the BSP's SPI transfer allocation and our LVGL buffers small.
 CONFIG_BSP_LCD_DRAW_BUF_HEIGHT=10
 CONFIG_BSP_LCD_DRAW_BUF_DOUBLE=y
+CONFIG_MUSE_CJK_FONT=y
+CONFIG_MUSE_CJK_FONT_NOTO_JP=y
+CONFIG_MUSE_GEMINI_TTS=y
+
+# Preserve internal/DMA headroom for DVP camera streaming, Wi-Fi, BLE and audio.
+# Code/rodata already run from PSRAM above, so eligible static buffers and app/setup
+# task stacks live in PSRAM; flash-mapping, power and console tasks stay internal.
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+CONFIG_MUSE_STACKS_IN_PSRAM=y
+CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
+
+# Screen off on battery: the CPU drops to the crystal clock and light-sleeps
+# between PMU key polls (muse_input.c). BLE has to allow that with modem sleep;
+# CoreS3 has no 32 kHz crystal, so its sleep clock is the main crystal, kept
+# powered. On USB power the chip stays awake at full speed.
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_BT_CTRL_MODEM_SLEEP=y
+CONFIG_BT_CTRL_MODEM_SLEEP_MODE_1=y
+CONFIG_BT_CTRL_LPCLK_SEL_MAIN_XTAL=y
+CONFIG_BT_CTRL_MAIN_XTAL_PU_DURING_LIGHT_SLEEP=y
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
+# The CPU stays powered in light sleep: retention memory takes ~15 KB of
+# internal RAM, which would compete with the 16 KB contiguous internal DMA
+# bounce buffer for the GC0308 camera.
+# CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP is not set
+# Pins keep their state in light sleep; this workaround would float GPIOs.
+# CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND is not set
+# For the battery meter (muse_battery.h, ">power" on the console): time
+# actually slept, and how long each power lock kept the chip awake.
+CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
+CONFIG_PM_PROFILING=y
+
+# Built-in GC0308 camera over 8-bit DVP for camera.capture.
+# CoreS3 has Quad PSRAM (80 MHz) shared with XIP code/rodata, stacks, Wi-Fi/BLE and LVGL,
+# and a fixed 20 MHz oscillator on the GC0308 module. At VGA (640x480 YUYV 16 fps, ~10 MB/s
+# active), the internal DMA bounce half-buffer (~1.4 ms) overruns under Quad PSRAM bus
+# contention even with dvp_task at top priority. QVGA (320x240 YUYV 20 fps subsample,
+# 153.6 KB/frame, ~3.1 MB/s) matches Espressif's m5stack_core_s3 BSP and M5Stack's CoreS3
+# camera defaults, cuts PSRAM bandwidth by >3x and frame buffers by 4x, and lets a 16 KB
+# internal DMA bounce buffer (two 7,680 B halves, 12 rows, ~2.25 ms/half) avoid the 32 KB
+# contiguous internal DMA OOM (video->ops->start=0x101) with ample copy headroom.
+# Disable the unused SPI camera driver so it doesn't pull SPI_SLAVE_ISR_IN_IRAM.
+CONFIG_MUSE_CORES3_CAMERA=y
+CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=y
+CONFIG_CAM_CTRL_DVP_ENABLE=y
+CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=16384
+CONFIG_CAM_CTRL_DVP_LOG_ENABLE=n
+CONFIG_CAM_CTRL_SPI_ENABLE=n
+CONFIG_CAMERA_GC0308=y
+CONFIG_CAMERA_GC0308_AUTO_DETECT_DVP_INTERFACE_SENSOR=y
+CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS=y
+CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_320X240_20FPS=n
+CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_YUV422_YUYV_640X480_16FPS=y

@@ -536,6 +536,28 @@ menu "Muse"
             high. devices/sdkconfig.muse-esp-mosaico-camera turns it on with
             the sensors' settings.
 
+    config MUSE_CORES3_CAMERA
+        bool "M5Stack CoreS3 built-in GC0308 camera capture"
+        depends on MUSE_BOARD_M5STACK_CORES3 && SPIRAM
+        default n
+        help
+            Enable the camera.capture Home Link command on the M5Stack CoreS3
+            built-in GC0308 camera over 8-bit DVP: esp_video drives the sensor
+            on the board's shared I2C bus and esp_new_jpeg encodes one frame
+            per capture in software. Power rails (AXP2101) and AW9523B enable
+            stay off except during capture. Not available on CoreS3 Lite.
+
+    config MUSE_CAMERA_COUNTDOWN_MS
+        int "Default camera countdown interval (ms)"
+        depends on MUSE_CORES3_CAMERA
+        range 100 3000
+        default 300
+        help
+            Default interval in milliseconds (100..3000) between each step of
+            the 3-2-1 photo countdown before shutter on CoreS3, unless
+            overridden in NVS via serial/BLE command
+            camera.countdown_ms=<100..3000>.
+
     config MUSE_CJK_FONT
         bool "Show Chinese, Japanese and Korean in captions"
         depends on MUSE_ENABLED
@@ -561,6 +583,17 @@ menu "Muse"
             GB2312 rather than every CJK Unified Ideograph, and no Hangul:
             rarer characters and Korean show as boxes. Takes about 910 KB of
             flash, against about 1.2 MB.
+
+    config MUSE_CJK_FONT_NOTO_JP
+        bool "Draw Japanese captions with Noto Sans CJK JP instead of Unifont"
+        depends on MUSE_CJK_FONT
+        default n
+        help
+            Anti-aliased Noto Sans CJK JP Regular at 16 px (4 bpp) in place of
+            Unifont's 1-bit bitmaps or Noto Sans SC, using authentic Japanese
+            kanji glyphs (e.g. JIS X 0208 Level 1 & 2 plus Joyo BMP additions,
+            kana, fullwidth forms, and common Japanese punctuation/symbols).
+            Takes precedence over MUSE_CJK_FONT_NOTO when both are enabled.
 
     config MUSE_LATIN_FONT
         bool "Show Vietnamese and other accented letters in captions"
@@ -788,6 +821,100 @@ menu "Muse"
             muse_chat_session.cpp is where a TTS API of your own can speak
             them. Needs PSRAM. Without it, voice notes go over Home Link's own
             session to its paired VM and replies are shown as text.
+
+    config MUSE_GEMINI_TTS
+        bool "Speak replies with Gemini, Cartesia Sonic, or ElevenLabs Flash TTS when an API key is configured"
+        depends on MUSE_ENABLED && MUSE_HATCH
+        default n
+        help
+            Reads Muse's reply text aloud via Gemini TTS
+            (generativelanguage.googleapis.com), Cartesia Sonic WebSocket TTS
+            (api.cartesia.ai), or ElevenLabs Flash WebSocket TTS
+            (api.elevenlabs.io) using the existing speaker and volume settings.
+            API keys are never compiled into the firmware; they are stored in
+            NVS on the device via Settings > Sound or serial/BLE commands
+            (tts.provider=gemini|cartesia|elevenlabs, tts.gain=0..12,
+            tts.key=<KEY>, tts.cartesia.key=<KEY>, tts.elevenlabs.key=<KEY>).
+            When no key is set for the active provider, or when the speaker is
+            off or muted, replies stay text-only at reading pace.
+
+    config MUSE_GEMINI_TTS_MODEL
+        string "Default Gemini TTS model"
+        depends on MUSE_GEMINI_TTS
+        default "gemini-3.8-flash-lite-tts"
+        help
+            Gemini model ID used for speech synthesis unless overridden in NVS
+            via tts.model=<MODEL>.
+
+    config MUSE_GEMINI_TTS_VOICE
+        string "Default Gemini TTS prebuilt voice"
+        depends on MUSE_GEMINI_TTS
+        default "Kore"
+        help
+            Prebuilt Gemini TTS voice name (e.g. Kore, Aoede, Puck, Charon,
+            Fenrir, Leda) used unless overridden in Settings > Sound or via
+            tts.voice=<VOICE>.
+
+    config MUSE_CARTESIA_TTS_MODEL
+        string "Default Cartesia Sonic TTS model"
+        depends on MUSE_GEMINI_TTS
+        default "sonic-3.6"
+        help
+            Cartesia Sonic model ID used for WebSocket speech synthesis unless
+            overridden in NVS via tts.cartesia.model=<MODEL>.
+
+    config MUSE_CARTESIA_TTS_VOICE
+        string "Default Cartesia Sonic Japanese voice"
+        depends on MUSE_GEMINI_TTS
+        default "Aiko"
+        help
+            Default Cartesia Japanese voice preset name (Aiko, Yuzuki, Sakura,
+            Yuto, Naoki) or Cartesia voice UUID unless overridden in Settings >
+            Sound or via tts.cartesia.voice=<VOICE>.
+
+    config MUSE_CARTESIA_WS_IDLE_S
+        int "Default Cartesia WebSocket idle keepalive (seconds)"
+        depends on MUSE_GEMINI_TTS
+        range 0 600
+        default 60
+        help
+            Seconds to keep the Cartesia Sonic WebSocket open after speech
+            finishes (0 closes immediately after each reply). Shorter values
+            reduce idle wakeups and battery drain at the cost of a ~1 s TLS
+            reconnect on the next reply. Overridable in Settings > Sound or
+            via tts.cartesia.idle_s=<0..600>.
+
+    config MUSE_ELEVENLABS_TTS_MODEL
+        string "Default ElevenLabs Flash TTS model"
+        depends on MUSE_GEMINI_TTS
+        default "eleven_flash_v2_5"
+        help
+            ElevenLabs model ID used for WebSocket speech synthesis unless
+            overridden in NVS via tts.elevenlabs.model=<MODEL>. Uses pcm_16000
+            raw 16 kHz output (available on Free/Starter/Creator plans;
+            pcm_44100 requires Pro or above).
+
+    config MUSE_ELEVENLABS_TTS_VOICE
+        string "Default ElevenLabs Japanese voice"
+        depends on MUSE_GEMINI_TTS
+        default "Sarah"
+        help
+            Default ElevenLabs voice preset name (Morioki, Otani, Ishibashi,
+            Sarah, George) or 20-character ElevenLabs voice ID unless
+            overridden in Settings > Sound or via tts.elevenlabs.voice=<VOICE>.
+            Voice Library voices (Morioki, Otani, Ishibashi) require a paid
+            ElevenLabs plan via API; Sarah and George are built-in multilingual
+            presets usable on the Free tier.
+
+    config MUSE_TTS_GAIN_DB
+        int "Default TTS playback gain (dB)"
+        depends on MUSE_GEMINI_TTS
+        range 0 12
+        default 6
+        help
+            Digital gain in dB (0..12) applied with soft clipping to decoded
+            TTS playback PCM across all providers unless overridden in Settings
+            > Sound or via tts.gain=<0..12>.
 
     config MUSE_REPLY_NOTIFY
         bool "Flash the screen and ping when a reply arrives"

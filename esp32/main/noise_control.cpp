@@ -2522,16 +2522,25 @@ static char *build_register_json(void) {
                 nullptr, nullptr);
 #endif
 
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_CORES3_CAMERA
     add_command(commands, "camera.capture",
 #if CONFIG_MUSE_WATCHER_CAMERA
                 "Capture one still JPEG frame from the SenseCAP Watcher camera. "
+                "The frame is returned as base64 only when this command is explicitly invoked.",
 #elif CONFIG_MUSE_P4_CSI_CAMERA
                 "Capture one still 1280x960 JPEG frame from the device camera. "
+                "The frame is returned as base64 only when this command is explicitly invoked.",
+#elif CONFIG_MUSE_CORES3_CAMERA && CONFIG_HOMEHUB_DAEMON_REQUESTS
+                "Capture one still JPEG photo from the M5Stack CoreS3 camera and "
+                "send it directly to the chat as an image attachment. "
+                "Returns only a small status payload (no base64 data).",
+#elif CONFIG_MUSE_CORES3_CAMERA
+                "Capture one still JPEG frame from the M5Stack CoreS3 camera. "
+                "The frame is returned as base64 only when this command is explicitly invoked.",
 #else
                 "Capture one still JPEG frame from the device camera. "
-#endif
                 "The frame is returned as base64 only when this command is explicitly invoked.",
+#endif
                 nullptr, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "camera.capture"), "timeout_ms", 30000);

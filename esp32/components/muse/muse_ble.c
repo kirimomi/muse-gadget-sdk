@@ -110,11 +110,26 @@ static int build_status(char *out, size_t len)
                     "\"wifi\":{\"on\":%s,\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d},"
                     "\"hatch\":{\"host\":\"%s\",\"vm\":\"%s\",\"token\":%s,\"state\":\"%s\"},"
                     "\"link\":{\"paired\":%s,\"state\":\"%s\"},"
+#if CONFIG_MUSE_GEMINI_TTS
+                    "\"tts\":%s,\"tts_provider\":\"%s\",\"tts_gain\":%d,\"cartesia_idle_s\":%d,"
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+                    "\"camera_countdown_ms\":%d,"
+#endif
                     "\"volume\":%d,\"speaker\":%s,\"mic_gain\":%d,\"brightness\":%d,\"sleep\":%d,\"last\":\"%s\"}",
                     s_name, esp_app_get_description()->version, p.battery_pct,
                     muse_settings_wifi_on() ? "true" : "false", wifi_state_name(w.state), ssid_e, w.ip, w.rssi,
                     host_e, vm_e, muse_settings_hatch_token_len() ? "true" : "false", muse_hatch_state_name(h.state),
                     muse_link_hatch_linked() ? "true" : "false", muse_link_state_name(muse_link_state()),
+#if CONFIG_MUSE_GEMINI_TTS
+                    muse_settings_tts_configured() ? "true" : "false",
+                    muse_settings_tts_provider_name(muse_settings_tts_provider()),
+                    muse_settings_tts_gain_db(),
+                    muse_settings_cartesia_idle_s(),
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+                    muse_settings_camera_countdown_ms(),
+#endif
                     muse_settings_volume(), muse_settings_speaker_on() ? "true" : "false",
                     muse_settings_mic_gain(), muse_settings_brightness(),
                     muse_settings_sleep_s(), last_e);
@@ -217,7 +232,9 @@ static void forget_link_secrets(void)
 static void report(const char *cmd, const char *v, const char *res)
 {
     bool secret = !strcmp(cmd, "wifi.pass") || !strncmp(cmd, "hatch.token", 11) ||
-                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy");
+                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy") ||
+                  !strcmp(cmd, "tts.key") || !strcmp(cmd, "tts.cartesia.key") ||
+                  !strcmp(cmd, "tts.elevenlabs.key");
     snprintf(s_last, sizeof(s_last), "%s: %s", cmd, res);
     ESP_LOGI(TAG, "cmd %s%s%s -> %s", cmd, secret ? "" : "=", secret ? "" : v, res);
     muse_state_poke();
@@ -229,6 +246,24 @@ static void report(const char *cmd, const char *v, const char *res)
         }
     }
 }
+
+#if CONFIG_MUSE_GEMINI_TTS
+static const char *tts_key_res(esp_err_t err, const char *v)
+{
+    if (err != ESP_OK) {
+        return err == ESP_ERR_INVALID_ARG ? "error: invalid key" : "error: key not saved";
+    }
+    return v[0] ? "ok: saved" : "ok: cleared";
+}
+
+static const char *tts_ident_res(esp_err_t err, const char *invalid_msg, const char *save_msg)
+{
+    if (err != ESP_OK) {
+        return err == ESP_ERR_INVALID_ARG ? invalid_msg : save_msg;
+    }
+    return "ok";
+}
+#endif
 
 /* origin: where the line came from (muse_line_origin.h). Wi-Fi and account writes from a wireless origin (the GATT
  * write, which already needs the passkey bond) go through the setup gate; a wired console's line runs with no window
@@ -337,6 +372,62 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         muse_settings_set_lift_wake(n);
     } else if (!strcmp(cmd, "motion.quiet") && parse_int(v, 0, 1, &n)) {
         muse_settings_set_face_down_quiet(n);
+#endif
+#if CONFIG_MUSE_GEMINI_TTS
+    } else if (!strcmp(cmd, "tts.provider")) {
+        muse_tts_provider_t prov = MUSE_TTS_PROVIDER_GEMINI;
+        bool valid = true;
+        if (!strcmp(v, "gemini") || !strcmp(v, "Gemini") || !strcmp(v, "GEMINI")) {
+            prov = MUSE_TTS_PROVIDER_GEMINI;
+        } else if (!strcmp(v, "cartesia") || !strcmp(v, "Cartesia") || !strcmp(v, "CARTESIA")) {
+            prov = MUSE_TTS_PROVIDER_CARTESIA;
+        } else if (!strcmp(v, "elevenlabs") || !strcmp(v, "ElevenLabs") || !strcmp(v, "ELEVENLABS")) {
+            prov = MUSE_TTS_PROVIDER_ELEVENLABS;
+        } else {
+            valid = false;
+            res = "error: use gemini, cartesia or elevenlabs";
+        }
+        if (valid && muse_settings_set_tts_provider(prov) != ESP_OK) {
+            res = "error: provider not saved";
+        }
+    } else if (!strcmp(cmd, "tts.gain")) {
+        if (!parse_int(v, MUSE_TTS_GAIN_MIN, MUSE_TTS_GAIN_MAX, &n)) {
+            res = "error: use 0..12";
+        } else if (muse_settings_set_tts_gain_db(n) != ESP_OK) {
+            res = "error: gain not saved";
+        }
+    } else if (!strcmp(cmd, "tts.key")) {
+        res = tts_key_res(muse_settings_set_gemini_key(v), v);
+    } else if (!strcmp(cmd, "tts.voice")) {
+        res = tts_ident_res(muse_settings_set_tts_voice(v), "error: invalid voice", "error: voice not saved");
+    } else if (!strcmp(cmd, "tts.model")) {
+        res = tts_ident_res(muse_settings_set_tts_model(v), "error: invalid model", "error: model not saved");
+    } else if (!strcmp(cmd, "tts.cartesia.key")) {
+        res = tts_key_res(muse_settings_set_cartesia_key(v), v);
+    } else if (!strcmp(cmd, "tts.cartesia.voice")) {
+        res = tts_ident_res(muse_settings_set_cartesia_voice(v), "error: invalid voice", "error: voice not saved");
+    } else if (!strcmp(cmd, "tts.cartesia.model")) {
+        res = tts_ident_res(muse_settings_set_cartesia_model(v), "error: invalid model", "error: model not saved");
+    } else if (!strcmp(cmd, "tts.cartesia.idle_s")) {
+        if (!parse_int(v, MUSE_CARTESIA_IDLE_MIN_S, MUSE_CARTESIA_IDLE_MAX_S, &n)) {
+            res = "error: use 0..600";
+        } else if (muse_settings_set_cartesia_idle_s(n) != ESP_OK) {
+            res = "error: idle_s not saved";
+        }
+    } else if (!strcmp(cmd, "tts.elevenlabs.key")) {
+        res = tts_key_res(muse_settings_set_elevenlabs_key(v), v);
+    } else if (!strcmp(cmd, "tts.elevenlabs.voice")) {
+        res = tts_ident_res(muse_settings_set_elevenlabs_voice(v), "error: invalid voice", "error: voice not saved");
+    } else if (!strcmp(cmd, "tts.elevenlabs.model")) {
+        res = tts_ident_res(muse_settings_set_elevenlabs_model(v), "error: invalid model", "error: model not saved");
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    } else if (!strcmp(cmd, "camera.countdown_ms")) {
+        if (!parse_int(v, MUSE_CAMERA_COUNTDOWN_MIN_MS, MUSE_CAMERA_COUNTDOWN_MAX_MS, &n)) {
+            res = "error: use 100..3000";
+        } else if (muse_settings_set_camera_countdown_ms(n) != ESP_OK) {
+            res = "error: countdown not saved";
+        }
 #endif
     } else {
         res = "error: unknown command or bad value";

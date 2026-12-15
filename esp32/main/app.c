@@ -33,7 +33,7 @@
 #include "cJSON.h"
 
 #include "esp_heap_caps.h"
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_CORES3_CAMERA
 #include "freertos/idf_additions.h"
 #endif
 #include "esp_random.h"
@@ -83,6 +83,7 @@
 #include "image_fetch.h"
 #include "noise_tunnel.h"
 #include "led_status.h"
+#include "camera_chat_upload.h"
 #include "session_image.h"
 #include "mg_face.h"
 #include "button.h"
@@ -127,6 +128,9 @@
 #elif CONFIG_MUSE_MOSAICO_CAMERA
 #include "boards/mosaico_camera.h"
 #define camera_capture_base64 mosaico_camera_capture
+#elif CONFIG_MUSE_CORES3_CAMERA
+#include "boards/cores3_camera.h"
+#define camera_capture_base64 cores3_camera_capture
 #endif
 #include "setup_boot.h"
 #if CONFIG_MUSE_ENABLED
@@ -3739,7 +3743,7 @@ static void draw_url_done(const image_fetch_result_t *r, void *user) {
 }
 #endif
 
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_CORES3_CAMERA
 typedef struct {
     noise_ctrl_session_generation_t session_generation;
     char request_id[64];
@@ -3763,6 +3767,7 @@ static void watcher_camera_capture_task(void *arg) {
     watcher_camera_task_args_t *args = arg;
     char *image = NULL;
     const char *error = NULL;
+    const char *err_code = "camera_capture_failed";
     cJSON *result = cJSON_CreateObject();
     bool ok = camera_capture_base64(&image, &error);
     if (ok && !camera_output_ok()) {
@@ -3772,6 +3777,31 @@ static void watcher_camera_capture_task(void *arg) {
         image = NULL;
         error = "camera output needs this connection's token proof";
     }
+#if CONFIG_MUSE_CORES3_CAMERA && CONFIG_HOMEHUB_DAEMON_REQUESTS
+    char upload_err[128] = {0};
+    if (ok) {
+        size_t image_len = image ? strlen(image) : 0;
+        ok = camera_chat_upload_jpeg(identity_node_id(), image, image_len, 15000,
+                                     upload_err, sizeof(upload_err));
+        if (!ok) {
+            err_code = "chat_upload_failed";
+            error = upload_err[0] ? upload_err : "failed to send photo to chat";
+        }
+    }
+    free(image);
+    image = NULL;
+    cJSON_AddBoolToObject(result, "ok", ok);
+    if (ok) {
+        cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+        cJSON_AddBoolToObject(payload, "sent_to_chat", true);
+        cJSON_AddStringToObject(payload, "format", "image/jpeg");
+        cJSON_AddStringToObject(payload, "filename", "photo.jpg");
+    } else {
+        cJSON *failure = cJSON_AddObjectToObject(result, "error");
+        cJSON_AddStringToObject(failure, "code", err_code);
+        cJSON_AddStringToObject(failure, "message", error ? error : "camera capture failed");
+    }
+#else
     cJSON_AddBoolToObject(result, "ok", ok);
     if (ok) {
         cJSON *payload = cJSON_AddObjectToObject(result, "payload");
@@ -3779,10 +3809,11 @@ static void watcher_camera_capture_task(void *arg) {
         cJSON_AddStringToObject(payload, "data_base64", image);
     } else {
         cJSON *failure = cJSON_AddObjectToObject(result, "error");
-        cJSON_AddStringToObject(failure, "code", "camera_capture_failed");
+        cJSON_AddStringToObject(failure, "code", err_code);
         cJSON_AddStringToObject(failure, "message", error ? error : "camera capture failed");
     }
     free(image);
+#endif
     noise_ctrl_send_command_result(args->session_generation, args->request_id, result);
     free(args);
     stack_monitor_record(NULL);
@@ -4517,7 +4548,7 @@ static cJSON *on_ws_command(
         return mg_face_command(params, request_id, session_generation);
     }
 #endif
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_CORES3_CAMERA
     if (strcmp(command, "camera.capture") == 0) {
         if (!camera_output_ok()) {
             return command_error("proof_required", "camera output needs this connection's token proof");

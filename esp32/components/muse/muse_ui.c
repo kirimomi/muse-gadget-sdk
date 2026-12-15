@@ -101,6 +101,9 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #endif
 #include "muse_settings.h"
 #include "muse_settings_ui.h"
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts.h"
+#endif
 #include "muse_vol_show.h"
 #include "muse_ring_clip.h"
 #include "muse_state.h"
@@ -1098,7 +1101,10 @@ static const lv_font_t *font_pick(const lv_font_t *full, const lv_font_t *compac
     return s_small ? compact : full;
 }
 
-#if CONFIG_MUSE_CJK_FONT_NOTO
+#if CONFIG_MUSE_CJK_FONT_NOTO_JP
+LV_FONT_DECLARE(muse_font_cjk_noto_jp_16)
+#define CJK_FONT muse_font_cjk_noto_jp_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO
 LV_FONT_DECLARE(muse_font_cjk_noto_16)
 #define CJK_FONT muse_font_cjk_noto_16
 #elif CONFIG_MUSE_CJK_FONT
@@ -3070,6 +3076,9 @@ static bool update_sleep(void)
         if (muse_board->panel_sleep) {
             muse_board->panel_sleep(true);
         }
+#if CONFIG_MUSE_GEMINI_TTS
+        muse_tts_close_idle();
+#endif
         lv_obj_set_style_bg_opa(s_cover, LV_OPA_COVER, 0);
         lv_obj_remove_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
         s_dark = true;

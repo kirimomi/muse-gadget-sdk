@@ -507,6 +507,15 @@ class StopWatchPTT(unittest.TestCase):
         # hidden setting, and the USB plug-in wake.
         self.run_case('input', 20)
 
+    def test_sleep_wifi_and_audio_power_switches(self):
+        # Display > When screen sleeps > Disconnect Wi-Fi gates WIFI_NAP, and
+        # Audio power off gates muse_audio_power(false) on rest without blocking
+        # muse_voice_resting().
+        self.run_case('input', 32)
+        self.run_case('voice', 70)
+        self.run_case('voice', 70, board=0)
+        self.run_case('voice', 70, realtime=0)
+
     def test_dark_panel_hold_talks_from_the_press(self):
         # A held talk key talks from a dark panel, with one press: 400 ms
         # held talks, 150 ms only wakes, and the resting codecs' slow first read

@@ -32,6 +32,9 @@
 #include "muse_link.h"
 #include "muse_owner_keys.h"
 #include "muse_server_hosts.h"
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts_core.h"
+#endif
 
 static const char *TAG = "muse_settings";
 
@@ -39,6 +42,55 @@ static const char *TAG = "muse_settings";
 #define DEFAULT_HOST "hatch.metaaivm.com"
 #define TEXT_SIZE_KEY "text_sz5"     /* MUSE_TEXT_*; "text_size" had three */
 #define TEXT_SIZE_UNSET 0xff
+#if CONFIG_MUSE_GEMINI_TTS
+#ifdef CONFIG_MUSE_GEMINI_TTS_MODEL
+#define DEFAULT_TTS_MODEL CONFIG_MUSE_GEMINI_TTS_MODEL
+#else
+#define DEFAULT_TTS_MODEL "gemini-3.8-flash-lite-tts"
+#endif
+#ifdef CONFIG_MUSE_GEMINI_TTS_VOICE
+#define DEFAULT_TTS_VOICE CONFIG_MUSE_GEMINI_TTS_VOICE
+#else
+#define DEFAULT_TTS_VOICE "Kore"
+#endif
+#ifdef CONFIG_MUSE_CARTESIA_TTS_MODEL
+#define DEFAULT_CARTESIA_MODEL CONFIG_MUSE_CARTESIA_TTS_MODEL
+#else
+#define DEFAULT_CARTESIA_MODEL MUSE_CARTESIA_DEFAULT_MODEL
+#endif
+#ifdef CONFIG_MUSE_CARTESIA_TTS_VOICE
+#define DEFAULT_CARTESIA_VOICE CONFIG_MUSE_CARTESIA_TTS_VOICE
+#else
+#define DEFAULT_CARTESIA_VOICE MUSE_CARTESIA_DEFAULT_VOICE
+#endif
+#ifdef CONFIG_MUSE_ELEVENLABS_TTS_MODEL
+#define DEFAULT_ELEVENLABS_MODEL CONFIG_MUSE_ELEVENLABS_TTS_MODEL
+#else
+#define DEFAULT_ELEVENLABS_MODEL MUSE_ELEVENLABS_DEFAULT_MODEL
+#endif
+#ifdef CONFIG_MUSE_ELEVENLABS_TTS_VOICE
+#define DEFAULT_ELEVENLABS_VOICE CONFIG_MUSE_ELEVENLABS_TTS_VOICE
+#else
+#define DEFAULT_ELEVENLABS_VOICE MUSE_ELEVENLABS_DEFAULT_VOICE
+#endif
+#ifdef CONFIG_MUSE_TTS_GAIN_DB
+#define DEFAULT_TTS_GAIN_DB CONFIG_MUSE_TTS_GAIN_DB
+#else
+#define DEFAULT_TTS_GAIN_DB MUSE_TTS_GAIN_DEFAULT
+#endif
+#ifdef CONFIG_MUSE_CARTESIA_WS_IDLE_S
+#define DEFAULT_CARTESIA_IDLE_S CONFIG_MUSE_CARTESIA_WS_IDLE_S
+#else
+#define DEFAULT_CARTESIA_IDLE_S MUSE_CARTESIA_IDLE_DEFAULT_S
+#endif
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+#ifdef CONFIG_MUSE_CAMERA_COUNTDOWN_MS
+#define DEFAULT_CAMERA_COUNTDOWN_MS CONFIG_MUSE_CAMERA_COUNTDOWN_MS
+#else
+#define DEFAULT_CAMERA_COUNTDOWN_MS MUSE_CAMERA_COUNTDOWN_DEFAULT_MS
+#endif
+#endif
 
 static struct {
     uint8_t volume;
@@ -58,6 +110,24 @@ static struct {
     char host[MUSE_HOST_MAX + 1];
     char vm[MUSE_VM_MAX + 1];
     char token[MUSE_TOKEN_MAX + 1];
+#if CONFIG_MUSE_GEMINI_TTS
+    uint8_t tts_provider;
+    uint8_t tts_gain_db;
+    char gemini_key[MUSE_GEMINI_KEY_MAX + 1];
+    char tts_voice[MUSE_TTS_VOICE_MAX + 1];
+    char tts_model[MUSE_TTS_MODEL_MAX + 1];
+    char cartesia_key[MUSE_CARTESIA_KEY_MAX + 1];
+    char cartesia_voice[MUSE_CARTESIA_VOICE_MAX + 1];
+    char cartesia_model[MUSE_TTS_MODEL_MAX + 1];
+    uint32_t cartesia_key_gen;
+    uint16_t cartesia_idle_s;
+    char elevenlabs_key[MUSE_ELEVENLABS_KEY_MAX + 1];
+    char elevenlabs_voice[MUSE_ELEVENLABS_VOICE_MAX + 1];
+    char elevenlabs_model[MUSE_TTS_MODEL_MAX + 1];
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    uint16_t camera_countdown_ms;
+#endif
 } s = {
     .volume = CONFIG_MUSE_DEFAULT_VOLUME,
     .speaker_on = true,
@@ -70,11 +140,27 @@ static struct {
     .text_size = TEXT_SIZE_UNSET,
     .wifi_on = true,
     .host = DEFAULT_HOST,
+#if CONFIG_MUSE_GEMINI_TTS
+    .tts_provider = MUSE_TTS_PROVIDER_GEMINI,
+    .tts_gain_db = DEFAULT_TTS_GAIN_DB,
+    .tts_voice = DEFAULT_TTS_VOICE,
+    .tts_model = DEFAULT_TTS_MODEL,
+    .cartesia_voice = DEFAULT_CARTESIA_VOICE,
+    .cartesia_model = DEFAULT_CARTESIA_MODEL,
+    .cartesia_idle_s = DEFAULT_CARTESIA_IDLE_S,
+    .elevenlabs_voice = DEFAULT_ELEVENLABS_VOICE,
+    .elevenlabs_model = DEFAULT_ELEVENLABS_MODEL,
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    .camera_countdown_ms = DEFAULT_CAMERA_COUNTDOWN_MS,
+#endif
 };
 
 static SemaphoreHandle_t s_lock;
 /* StopWatch samples this at the next press, never during an active call. */
 static atomic_bool s_voice_notes;
+static atomic_bool s_sleep_wifi_off = true;
+static atomic_bool s_sleep_audio_off = true;
 #if CONFIG_MUSE_MOTION_GESTURES
 static atomic_bool s_lift_wake, s_face_down_quiet;
 #endif
@@ -89,6 +175,10 @@ static muse_setting_cb_t s_listener;
 static int s_text_default = MUSE_TEXT_SMALL;
 #if CONFIG_MUSE_AVATAR_SYNC
 static atomic_uint s_avatar_source;
+#endif
+#if CONFIG_MUSE_GEMINI_TTS
+static atomic_uint s_tts_gain_db = DEFAULT_TTS_GAIN_DB;
+static atomic_uint s_cartesia_idle_s = DEFAULT_CARTESIA_IDLE_S;
 #endif
 static muse_setting_cb_t s_observer;   /* a second listener: the musegadgets client's reports */
 static void (*s_token_observer)(bool stored);   /* the hand-set token was stored (true) or cleared */
@@ -123,6 +213,25 @@ static void save_str(const char *key, const char *v)
     nvs_set_str(s_nvs, key, v);
     nvs_commit(s_nvs);
 }
+
+#if CONFIG_MUSE_GEMINI_TTS
+static void load_validated_key(const char *nvs_key, char *dst, size_t dst_sz, size_t max_len)
+{
+    size_t n = dst_sz;
+    if (nvs_get_str(s_nvs, nvs_key, dst, &n) != ESP_OK || !muse_tts_validate_key(dst, max_len)) {
+        memset(dst, 0, dst_sz);
+    }
+    dst[max_len] = '\0';
+}
+
+static void load_validated_ident(const char *nvs_key, char *dst, size_t dst_sz, size_t max_len, const char *def)
+{
+    load_str(nvs_key, dst, dst_sz);
+    if (!dst[0] || !muse_tts_validate_ident(dst, max_len)) {
+        strlcpy(dst, def, dst_sz);
+    }
+}
+#endif
 
 /* A hand-set token, checked: an error means the store doesn't hold it. REMOVE_FAILED: NVS stored the new value;
  * only removing the old record failed. */
@@ -220,6 +329,14 @@ esp_err_t muse_settings_init(void)
     if (nvs_get_u8(s_nvs, "sleep_chg", &b) == ESP_OK) {
         s.sleep_charged = b != 0;
     }
+    atomic_store(&s_sleep_wifi_off, true);
+    if (nvs_get_u8(s_nvs, MUSE_SETTINGS_KEY_SLEEP_WIFI_OFF, &b) == ESP_OK) {
+        atomic_store(&s_sleep_wifi_off, b != 0);
+    }
+    atomic_store(&s_sleep_audio_off, true);
+    if (nvs_get_u8(s_nvs, MUSE_SETTINGS_KEY_SLEEP_AUDIO_OFF, &b) == ESP_OK) {
+        atomic_store(&s_sleep_audio_off, b != 0);
+    }
     load_u8("talk", &s.talk);
     if (s.talk > MUSE_TALK_BUTTON) {
         s.talk = MUSE_TALK_BUTTON;
@@ -256,6 +373,46 @@ esp_err_t muse_settings_init(void)
         memset(s.token, 0, sizeof(s.token));
     }
     s.token[MUSE_TOKEN_MAX] = '\0';
+#if CONFIG_MUSE_GEMINI_TTS
+    if (nvs_get_u8(s_nvs, MUSE_SETTINGS_KEY_TTS_PROVIDER, &b) == ESP_OK && b <= MUSE_TTS_PROVIDER_ELEVENLABS) {
+        s.tts_provider = b;
+    } else {
+        s.tts_provider = MUSE_TTS_PROVIDER_GEMINI;
+    }
+    if (nvs_get_u8(s_nvs, MUSE_SETTINGS_KEY_TTS_GAIN, &b) == ESP_OK && b <= MUSE_TTS_GAIN_MAX) {
+        s.tts_gain_db = b;
+    } else {
+        s.tts_gain_db = DEFAULT_TTS_GAIN_DB;
+    }
+    atomic_store(&s_tts_gain_db, s.tts_gain_db);
+    load_validated_key(MUSE_SETTINGS_KEY_GEMINI_KEY, s.gemini_key, sizeof(s.gemini_key), MUSE_GEMINI_KEY_MAX);
+    load_validated_ident(MUSE_SETTINGS_KEY_TTS_VOICE, s.tts_voice, sizeof(s.tts_voice), MUSE_TTS_VOICE_MAX, DEFAULT_TTS_VOICE);
+    load_validated_ident(MUSE_SETTINGS_KEY_TTS_MODEL, s.tts_model, sizeof(s.tts_model), MUSE_TTS_MODEL_MAX, DEFAULT_TTS_MODEL);
+    load_validated_key(MUSE_SETTINGS_KEY_CARTESIA_KEY, s.cartesia_key, sizeof(s.cartesia_key), MUSE_CARTESIA_KEY_MAX);
+    s.cartesia_key_gen++;
+    load_validated_ident(MUSE_SETTINGS_KEY_CARTESIA_VOICE, s.cartesia_voice, sizeof(s.cartesia_voice), MUSE_CARTESIA_VOICE_MAX, DEFAULT_CARTESIA_VOICE);
+    load_validated_ident(MUSE_SETTINGS_KEY_CARTESIA_MODEL, s.cartesia_model, sizeof(s.cartesia_model), MUSE_TTS_MODEL_MAX, DEFAULT_CARTESIA_MODEL);
+    uint16_t cartesia_idle_s = DEFAULT_CARTESIA_IDLE_S;
+    if (nvs_get_u16(s_nvs, MUSE_SETTINGS_KEY_CARTESIA_IDLE_S, &cartesia_idle_s) == ESP_OK &&
+        cartesia_idle_s <= MUSE_CARTESIA_IDLE_MAX_S) {
+        s.cartesia_idle_s = cartesia_idle_s;
+    } else {
+        s.cartesia_idle_s = DEFAULT_CARTESIA_IDLE_S;
+    }
+    atomic_store(&s_cartesia_idle_s, s.cartesia_idle_s);
+    load_validated_key(MUSE_SETTINGS_KEY_ELEVENLABS_KEY, s.elevenlabs_key, sizeof(s.elevenlabs_key), MUSE_ELEVENLABS_KEY_MAX);
+    load_validated_ident(MUSE_SETTINGS_KEY_ELEVENLABS_VOICE, s.elevenlabs_voice, sizeof(s.elevenlabs_voice), MUSE_ELEVENLABS_VOICE_MAX, DEFAULT_ELEVENLABS_VOICE);
+    load_validated_ident(MUSE_SETTINGS_KEY_ELEVENLABS_MODEL, s.elevenlabs_model, sizeof(s.elevenlabs_model), MUSE_TTS_MODEL_MAX, DEFAULT_ELEVENLABS_MODEL);
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    uint16_t cd_ms = DEFAULT_CAMERA_COUNTDOWN_MS;
+    if (nvs_get_u16(s_nvs, MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS, &cd_ms) == ESP_OK &&
+        cd_ms >= MUSE_CAMERA_COUNTDOWN_MIN_MS && cd_ms <= MUSE_CAMERA_COUNTDOWN_MAX_MS) {
+        s.camera_countdown_ms = cd_ms;
+    } else {
+        s.camera_countdown_ms = DEFAULT_CAMERA_COUNTDOWN_MS;
+    }
+#endif
 
     s.volume = clampi(s.volume, 0, 100);
     s.mic_gain = clampi(s.mic_gain, 0, MUSE_MIC_GAIN_MAX);
@@ -263,6 +420,16 @@ esp_err_t muse_settings_init(void)
     ESP_LOGI(TAG, "vol %d%s, mic %d dB, bright %d, sleep %ds, wifi %s (%s), ble %s, muse %s",
              s.volume, s.speaker_on ? "" : " (speaker off)", s.mic_gain, s.brightness, s.sleep_s, s.wifi_on ? "on" : "off",
              "network saved by Link", s.ble_on ? "on" : "off", s.token[0] ? "token set" : "no token");
+#if CONFIG_MUSE_GEMINI_TTS
+    ESP_LOGI(TAG, "tts provider %s (+%u dB); gemini: %s (%s, %s); cartesia: %s (%s, %s, idle %us); elevenlabs: %s (%s, %s)",
+             muse_settings_tts_provider_name((muse_tts_provider_t)s.tts_provider), (unsigned)s.tts_gain_db,
+             s.gemini_key[0] ? "key set" : "no key", s.tts_voice, s.tts_model,
+             s.cartesia_key[0] ? "key set" : "no key", s.cartesia_voice, s.cartesia_model, (unsigned)s.cartesia_idle_s,
+             s.elevenlabs_key[0] ? "key set" : "no key", s.elevenlabs_voice, s.elevenlabs_model);
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    ESP_LOGI(TAG, "camera countdown %u ms", (unsigned)s.camera_countdown_ms);
+#endif
     return ESP_OK;
 }
 
@@ -340,6 +507,8 @@ int muse_settings_mic_gain(void) { return s.mic_gain; }
 int muse_settings_brightness(void) { return s.brightness; }
 int muse_settings_sleep_s(void) { return s.sleep_s; }
 bool muse_settings_sleep_when_charged(void) { return s.sleep_charged; }
+bool muse_settings_sleep_wifi_off(void) { return atomic_load(&s_sleep_wifi_off); }
+bool muse_settings_sleep_audio_off(void) { return atomic_load(&s_sleep_audio_off); }
 muse_talk_mode_t muse_settings_talk_mode(void) { return (muse_talk_mode_t)s.talk; }
 bool muse_settings_haptics(void) { return s.haptics; }
 
@@ -603,6 +772,18 @@ void muse_settings_set_sleep_when_charged(bool always)
     save_u8("sleep_chg", always);
 }
 
+void muse_settings_set_sleep_wifi_off(bool off)
+{
+    atomic_store(&s_sleep_wifi_off, off);
+    save_u8(MUSE_SETTINGS_KEY_SLEEP_WIFI_OFF, off ? 1 : 0);
+}
+
+void muse_settings_set_sleep_audio_off(bool off)
+{
+    atomic_store(&s_sleep_audio_off, off);
+    save_u8(MUSE_SETTINGS_KEY_SLEEP_AUDIO_OFF, off ? 1 : 0);
+}
+
 void muse_settings_set_text_size(int size)
 {
     s.text_size = clampi(size, MUSE_TEXT_XSMALL, MUSE_TEXT_XLARGE);
@@ -777,6 +958,506 @@ void muse_settings_set_photo_notes(bool on)
 }
 #endif
 
+#if CONFIG_MUSE_CORES3_CAMERA || CONFIG_MUSE_GEMINI_TTS
+static esp_err_t nvs_commit_or_rollback_u16(const char *key, bool erase, uint16_t val,
+                                            bool had_prev, uint16_t prev)
+{
+    esp_err_t err;
+    if (erase) {
+        err = nvs_erase_key(s_nvs, key);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            return ESP_OK;
+        }
+        if (err == ESP_OK) {
+            err = nvs_commit(s_nvs);
+            if (err != ESP_OK && had_prev) {
+                nvs_set_u16(s_nvs, key, prev);
+            }
+        }
+        return err;
+    }
+    err = nvs_set_u16(s_nvs, key, val);
+    if (err == ESP_ERR_NVS_REMOVE_FAILED) {
+        err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(s_nvs);
+        if (err != ESP_OK) {
+            if (had_prev) {
+                nvs_set_u16(s_nvs, key, prev);
+            } else {
+                nvs_erase_key(s_nvs, key);
+            }
+        }
+    }
+    return err;
+}
+#endif
+
+#if CONFIG_MUSE_CORES3_CAMERA
+
+int muse_settings_camera_countdown_ms(void)
+{
+    uint16_t ms;
+    if (s_lock) {
+        LOCKED(ms = s.camera_countdown_ms);
+    } else {
+        ms = s.camera_countdown_ms;
+    }
+    return (ms >= MUSE_CAMERA_COUNTDOWN_MIN_MS && ms <= MUSE_CAMERA_COUNTDOWN_MAX_MS)
+               ? (int)ms
+               : DEFAULT_CAMERA_COUNTDOWN_MS;
+}
+
+esp_err_t muse_settings_set_camera_countdown_ms(int ms)
+{
+    if (ms < MUSE_CAMERA_COUNTDOWN_MIN_MS || ms > MUSE_CAMERA_COUNTDOWN_MAX_MS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        bool had_prev = s.camera_countdown_ms != DEFAULT_CAMERA_COUNTDOWN_MS;
+        err = nvs_commit_or_rollback_u16(MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS,
+                                         ms == DEFAULT_CAMERA_COUNTDOWN_MS, (uint16_t)ms,
+                                         had_prev, s.camera_countdown_ms);
+        if (err == ESP_OK) {
+            s.camera_countdown_ms = (uint16_t)ms;
+        }
+    });
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "camera countdown not saved: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "camera countdown -> %d ms", ms);
+    }
+    return err;
+}
+#endif
+
+#if CONFIG_MUSE_GEMINI_TTS
+static esp_err_t nvs_commit_or_rollback_u8(const char *key, bool erase, uint8_t val,
+                                           bool had_prev, uint8_t prev)
+{
+    esp_err_t err;
+    if (erase) {
+        err = nvs_erase_key(s_nvs, key);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            return ESP_OK;
+        }
+        if (err == ESP_OK) {
+            err = nvs_commit(s_nvs);
+            if (err != ESP_OK && had_prev) {
+                nvs_set_u8(s_nvs, key, prev);
+            }
+        }
+        return err;
+    }
+    err = nvs_set_u8(s_nvs, key, val);
+    if (err == ESP_ERR_NVS_REMOVE_FAILED) {
+        err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(s_nvs);
+        if (err != ESP_OK) {
+            if (had_prev) {
+                nvs_set_u8(s_nvs, key, prev);
+            } else {
+                nvs_erase_key(s_nvs, key);
+            }
+        }
+    }
+    return err;
+}
+
+static esp_err_t nvs_commit_or_rollback_str(const char *key, const char *val,
+                                            bool had_prev, const char *prev)
+{
+    esp_err_t err;
+    if (!val[0]) {
+        err = nvs_erase_key(s_nvs, key);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            return ESP_OK;
+        }
+        if (err == ESP_OK) {
+            err = nvs_commit(s_nvs);
+            if (err != ESP_OK && had_prev) {
+                nvs_set_str(s_nvs, key, prev);
+            }
+        }
+        return err;
+    }
+    err = nvs_set_str(s_nvs, key, val);
+    if (err == ESP_ERR_NVS_REMOVE_FAILED) {
+        err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(s_nvs);
+        if (err != ESP_OK) {
+            if (had_prev) {
+                nvs_set_str(s_nvs, key, prev);
+            } else {
+                nvs_erase_key(s_nvs, key);
+            }
+        }
+    }
+    return err;
+}
+
+static void get_str_locked(char *out, size_t out_sz, const char *src)
+{
+    if (s_lock) {
+        LOCKED(strlcpy(out, src, out_sz));
+    } else {
+        strlcpy(out, src, out_sz);
+    }
+}
+
+static size_t get_strlen_locked(const char *src)
+{
+    size_t n;
+    if (s_lock) {
+        LOCKED(n = strlen(src));
+    } else {
+        n = strlen(src);
+    }
+    return n;
+}
+
+static esp_err_t set_tts_key_field(const char *nvs_key, const char *label,
+                                   char *dst, size_t dst_sz, size_t max_len,
+                                   uint32_t *gen_opt, const char *key)
+{
+    const char *k = key ? key : "";
+    if (!muse_tts_validate_key(k, max_len)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        err = nvs_commit_or_rollback_str(nvs_key, k, dst[0] != '\0', dst);
+        if (err == ESP_OK) {
+            memset(dst, 0, dst_sz);
+            if (k[0]) {
+                strlcpy(dst, k, dst_sz);
+            }
+            if (gen_opt) {
+                (*gen_opt)++;
+            }
+        }
+    });
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "%s not saved: %s", label, esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "%s %s", label, k[0] ? "saved" : "cleared");
+    }
+    return err;
+}
+
+static esp_err_t set_tts_ident_field(const char *nvs_key, const char *label,
+                                     char *dst, size_t dst_sz, size_t max_len,
+                                     const char *def, const char *val)
+{
+    const char *v = val ? val : "";
+    if (!muse_tts_validate_ident(v, max_len)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        bool had_prev = strcmp(dst, def) != 0;
+        err = nvs_commit_or_rollback_str(nvs_key, v, had_prev, dst);
+        if (err == ESP_OK) {
+            strlcpy(dst, v[0] ? v : def, dst_sz);
+        }
+    });
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "%s not saved: %s", label, esp_err_to_name(err));
+    }
+    return err;
+}
+
+const char *muse_settings_tts_provider_name(muse_tts_provider_t provider)
+{
+    switch (provider) {
+    case MUSE_TTS_PROVIDER_CARTESIA:
+        return "cartesia";
+    case MUSE_TTS_PROVIDER_ELEVENLABS:
+        return "elevenlabs";
+    case MUSE_TTS_PROVIDER_GEMINI:
+    default:
+        return "gemini";
+    }
+}
+
+muse_tts_provider_t muse_settings_tts_provider(void)
+{
+    uint8_t p;
+    if (s_lock) {
+        LOCKED(p = s.tts_provider);
+    } else {
+        p = s.tts_provider;
+    }
+    if (p == MUSE_TTS_PROVIDER_CARTESIA) {
+        return MUSE_TTS_PROVIDER_CARTESIA;
+    }
+    if (p == MUSE_TTS_PROVIDER_ELEVENLABS) {
+        return MUSE_TTS_PROVIDER_ELEVENLABS;
+    }
+    return MUSE_TTS_PROVIDER_GEMINI;
+}
+
+esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t provider)
+{
+    if (provider != MUSE_TTS_PROVIDER_GEMINI &&
+        provider != MUSE_TTS_PROVIDER_CARTESIA &&
+        provider != MUSE_TTS_PROVIDER_ELEVENLABS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        bool had_prev = s.tts_provider != MUSE_TTS_PROVIDER_GEMINI;
+        err = nvs_commit_or_rollback_u8(MUSE_SETTINGS_KEY_TTS_PROVIDER,
+                                        provider == MUSE_TTS_PROVIDER_GEMINI, (uint8_t)provider,
+                                        had_prev, s.tts_provider);
+        if (err == ESP_OK) {
+            s.tts_provider = (uint8_t)provider;
+        }
+    });
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tts provider not saved: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "tts provider -> %s", muse_settings_tts_provider_name(provider));
+    }
+    return err;
+}
+
+int muse_settings_tts_gain_db(void)
+{
+    unsigned g = atomic_load(&s_tts_gain_db);
+    return g <= MUSE_TTS_GAIN_MAX ? (int)g : DEFAULT_TTS_GAIN_DB;
+}
+
+esp_err_t muse_settings_set_tts_gain_db(int db)
+{
+    if (db < MUSE_TTS_GAIN_MIN || db > MUSE_TTS_GAIN_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        bool had_prev = s.tts_gain_db != DEFAULT_TTS_GAIN_DB;
+        err = nvs_commit_or_rollback_u8(MUSE_SETTINGS_KEY_TTS_GAIN,
+                                        db == DEFAULT_TTS_GAIN_DB, (uint8_t)db,
+                                        had_prev, s.tts_gain_db);
+        if (err == ESP_OK) {
+            s.tts_gain_db = (uint8_t)db;
+            atomic_store(&s_tts_gain_db, (unsigned)db);
+        }
+    });
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tts gain not saved: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "tts gain -> +%d dB", db);
+    }
+    return err;
+}
+
+bool muse_settings_tts_configured(void)
+{
+    bool ok = false;
+    if (s_lock) {
+        LOCKED({
+            if (s.tts_provider == MUSE_TTS_PROVIDER_CARTESIA) {
+                ok = s.cartesia_key[0] != '\0';
+            } else if (s.tts_provider == MUSE_TTS_PROVIDER_ELEVENLABS) {
+                ok = s.elevenlabs_key[0] != '\0';
+            } else {
+                ok = s.gemini_key[0] != '\0';
+            }
+        });
+    }
+    return ok;
+}
+
+void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1])
+{
+    get_str_locked(out, MUSE_GEMINI_KEY_MAX + 1, s.gemini_key);
+}
+
+size_t muse_settings_gemini_key_len(void)
+{
+    return get_strlen_locked(s.gemini_key);
+}
+
+esp_err_t muse_settings_set_gemini_key(const char *key)
+{
+    return set_tts_key_field(MUSE_SETTINGS_KEY_GEMINI_KEY, "gemini tts key",
+                             s.gemini_key, sizeof(s.gemini_key), MUSE_GEMINI_KEY_MAX,
+                             NULL, key);
+}
+
+void muse_settings_tts_voice(char out[MUSE_TTS_VOICE_MAX + 1])
+{
+    get_str_locked(out, MUSE_TTS_VOICE_MAX + 1, s.tts_voice);
+}
+
+esp_err_t muse_settings_set_tts_voice(const char *voice)
+{
+    return set_tts_ident_field(MUSE_SETTINGS_KEY_TTS_VOICE, "gemini tts voice",
+                               s.tts_voice, sizeof(s.tts_voice), MUSE_TTS_VOICE_MAX,
+                               DEFAULT_TTS_VOICE, voice);
+}
+
+void muse_settings_tts_model(char out[MUSE_TTS_MODEL_MAX + 1])
+{
+    get_str_locked(out, MUSE_TTS_MODEL_MAX + 1, s.tts_model);
+}
+
+esp_err_t muse_settings_set_tts_model(const char *model)
+{
+    return set_tts_ident_field(MUSE_SETTINGS_KEY_TTS_MODEL, "gemini tts model",
+                               s.tts_model, sizeof(s.tts_model), MUSE_TTS_MODEL_MAX,
+                               DEFAULT_TTS_MODEL, model);
+}
+
+void muse_settings_cartesia_key(char out[MUSE_CARTESIA_KEY_MAX + 1])
+{
+    get_str_locked(out, MUSE_CARTESIA_KEY_MAX + 1, s.cartesia_key);
+}
+
+size_t muse_settings_cartesia_key_len(void)
+{
+    return get_strlen_locked(s.cartesia_key);
+}
+
+uint32_t muse_settings_cartesia_key_gen(void)
+{
+    uint32_t g;
+    if (s_lock) {
+        LOCKED(g = s.cartesia_key_gen);
+    } else {
+        g = s.cartesia_key_gen;
+    }
+    return g;
+}
+
+esp_err_t muse_settings_set_cartesia_key(const char *key)
+{
+    return set_tts_key_field(MUSE_SETTINGS_KEY_CARTESIA_KEY, "cartesia tts key",
+                             s.cartesia_key, sizeof(s.cartesia_key), MUSE_CARTESIA_KEY_MAX,
+                             &s.cartesia_key_gen, key);
+}
+
+void muse_settings_cartesia_voice(char out[MUSE_CARTESIA_VOICE_MAX + 1])
+{
+    get_str_locked(out, MUSE_CARTESIA_VOICE_MAX + 1, s.cartesia_voice);
+}
+
+esp_err_t muse_settings_set_cartesia_voice(const char *voice)
+{
+    return set_tts_ident_field(MUSE_SETTINGS_KEY_CARTESIA_VOICE, "cartesia tts voice",
+                               s.cartesia_voice, sizeof(s.cartesia_voice), MUSE_CARTESIA_VOICE_MAX,
+                               DEFAULT_CARTESIA_VOICE, voice);
+}
+
+void muse_settings_cartesia_model(char out[MUSE_TTS_MODEL_MAX + 1])
+{
+    get_str_locked(out, MUSE_TTS_MODEL_MAX + 1, s.cartesia_model);
+}
+
+esp_err_t muse_settings_set_cartesia_model(const char *model)
+{
+    return set_tts_ident_field(MUSE_SETTINGS_KEY_CARTESIA_MODEL, "cartesia tts model",
+                               s.cartesia_model, sizeof(s.cartesia_model), MUSE_TTS_MODEL_MAX,
+                               DEFAULT_CARTESIA_MODEL, model);
+}
+
+int muse_settings_cartesia_idle_s(void)
+{
+    unsigned secs = atomic_load(&s_cartesia_idle_s);
+    return secs <= MUSE_CARTESIA_IDLE_MAX_S ? (int)secs : DEFAULT_CARTESIA_IDLE_S;
+}
+
+esp_err_t muse_settings_set_cartesia_idle_s(int secs)
+{
+    if (secs < MUSE_CARTESIA_IDLE_MIN_S || secs > MUSE_CARTESIA_IDLE_MAX_S) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = ESP_OK;
+    LOCKED({
+        bool had_prev = s.cartesia_idle_s != DEFAULT_CARTESIA_IDLE_S;
+        err = nvs_commit_or_rollback_u16(MUSE_SETTINGS_KEY_CARTESIA_IDLE_S,
+                                         secs == DEFAULT_CARTESIA_IDLE_S, (uint16_t)secs,
+                                         had_prev, s.cartesia_idle_s);
+        if (err == ESP_OK) {
+            s.cartesia_idle_s = (uint16_t)secs;
+            atomic_store(&s_cartesia_idle_s, (unsigned)secs);
+        }
+    });
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "cartesia idle_s not saved: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "cartesia idle -> %d s", secs);
+    }
+    return err;
+}
+
+void muse_settings_elevenlabs_key(char out[MUSE_ELEVENLABS_KEY_MAX + 1])
+{
+    get_str_locked(out, MUSE_ELEVENLABS_KEY_MAX + 1, s.elevenlabs_key);
+}
+
+size_t muse_settings_elevenlabs_key_len(void)
+{
+    return get_strlen_locked(s.elevenlabs_key);
+}
+
+esp_err_t muse_settings_set_elevenlabs_key(const char *key)
+{
+    return set_tts_key_field(MUSE_SETTINGS_KEY_ELEVENLABS_KEY, "elevenlabs tts key",
+                             s.elevenlabs_key, sizeof(s.elevenlabs_key), MUSE_ELEVENLABS_KEY_MAX,
+                             NULL, key);
+}
+
+void muse_settings_elevenlabs_voice(char out[MUSE_ELEVENLABS_VOICE_MAX + 1])
+{
+    get_str_locked(out, MUSE_ELEVENLABS_VOICE_MAX + 1, s.elevenlabs_voice);
+}
+
+esp_err_t muse_settings_set_elevenlabs_voice(const char *voice)
+{
+    return set_tts_ident_field(MUSE_SETTINGS_KEY_ELEVENLABS_VOICE, "elevenlabs tts voice",
+                               s.elevenlabs_voice, sizeof(s.elevenlabs_voice), MUSE_ELEVENLABS_VOICE_MAX,
+                               DEFAULT_ELEVENLABS_VOICE, voice);
+}
+
+void muse_settings_elevenlabs_model(char out[MUSE_TTS_MODEL_MAX + 1])
+{
+    get_str_locked(out, MUSE_TTS_MODEL_MAX + 1, s.elevenlabs_model);
+}
+
+esp_err_t muse_settings_set_elevenlabs_model(const char *model)
+{
+    return set_tts_ident_field(MUSE_SETTINGS_KEY_ELEVENLABS_MODEL, "elevenlabs tts model",
+                               s.elevenlabs_model, sizeof(s.elevenlabs_model), MUSE_TTS_MODEL_MAX,
+                               DEFAULT_ELEVENLABS_MODEL, model);
+}
+#endif
+
 /* An owner change: the live server, VM and token Muse talks to go now, so its session with the last owner's VM ends
  * (MUSE_SETTING_HATCH) before a new owner's setup completes. Their records went with the rest (main/owner_data.c);
  * everything else this file holds goes at the restart that follows. */
@@ -787,9 +1468,31 @@ void muse_settings_forget_owner(void)
             strlcpy(s.host, DEFAULT_HOST, sizeof(s.host));
             s.vm[0] = '\0';
             memset(s.token, 0, sizeof(s.token));
+#if CONFIG_MUSE_GEMINI_TTS
+            s.tts_provider = MUSE_TTS_PROVIDER_GEMINI;
+            s.tts_gain_db = DEFAULT_TTS_GAIN_DB;
+            atomic_store(&s_tts_gain_db, DEFAULT_TTS_GAIN_DB);
+            memset(s.gemini_key, 0, sizeof(s.gemini_key));
+            strlcpy(s.tts_voice, DEFAULT_TTS_VOICE, sizeof(s.tts_voice));
+            strlcpy(s.tts_model, DEFAULT_TTS_MODEL, sizeof(s.tts_model));
+            memset(s.cartesia_key, 0, sizeof(s.cartesia_key));
+            strlcpy(s.cartesia_voice, DEFAULT_CARTESIA_VOICE, sizeof(s.cartesia_voice));
+            strlcpy(s.cartesia_model, DEFAULT_CARTESIA_MODEL, sizeof(s.cartesia_model));
+            s.cartesia_key_gen++;
+            s.cartesia_idle_s = DEFAULT_CARTESIA_IDLE_S;
+            atomic_store(&s_cartesia_idle_s, DEFAULT_CARTESIA_IDLE_S);
+            memset(s.elevenlabs_key, 0, sizeof(s.elevenlabs_key));
+            strlcpy(s.elevenlabs_voice, DEFAULT_ELEVENLABS_VOICE, sizeof(s.elevenlabs_voice));
+            strlcpy(s.elevenlabs_model, DEFAULT_ELEVENLABS_MODEL, sizeof(s.elevenlabs_model));
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+            s.camera_countdown_ms = DEFAULT_CAMERA_COUNTDOWN_MS;
+#endif
         });
     }
     s.developer = false;
+    atomic_store(&s_sleep_wifi_off, true);
+    atomic_store(&s_sleep_audio_off, true);
     ESP_LOGI(TAG, "owner change: Muse server, VM, device token and Developer mode back to their defaults");
     if (s_lock) {
         notify(MUSE_SETTING_HATCH);

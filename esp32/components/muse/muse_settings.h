@@ -41,6 +41,13 @@
 #define MUSE_HOST_MAX 63
 #define MUSE_VM_MAX 63
 #define MUSE_TOKEN_MAX 1023
+#define MUSE_GEMINI_KEY_MAX 128
+#define MUSE_CARTESIA_KEY_MAX 128
+#define MUSE_ELEVENLABS_KEY_MAX 128
+#define MUSE_TTS_VOICE_MAX 31
+#define MUSE_CARTESIA_VOICE_MAX 63
+#define MUSE_ELEVENLABS_VOICE_MAX 63
+#define MUSE_TTS_MODEL_MAX 63
 
 #define MUSE_MIC_GAIN_MAX 36      /* dB; ES7210 PGA, applied in 3 dB steps */
 #define MUSE_MIC_GAIN_TUNED 30    /* dB; the default Settings gain, the boards' tuned capture gain */
@@ -125,6 +132,11 @@ void muse_settings_set_face_down_quiet(bool on);
  * Always (the default), the normal timeout; false = Never, a lit screen held
  * on while on USB with the battery charged. Saved on the gadget only. */
 bool muse_settings_sleep_when_charged(void);
+/* Display > When screen sleeps: whether sleeping on battery disconnects Wi-Fi
+ * (via WIFI_NAP) and powers down the audio codecs/rails. Both default true
+ * and are saved in NVS on the gadget only. */
+bool muse_settings_sleep_wifi_off(void);
+bool muse_settings_sleep_audio_off(void);
 /* The size of reply text on screen, from Extra small to Extra large. Until
  * it's chosen, the screen's own default (muse_settings_set_text_size_default). */
 enum { MUSE_TEXT_XSMALL, MUSE_TEXT_SMALL, MUSE_TEXT_MEDIUM, MUSE_TEXT_LARGE, MUSE_TEXT_XLARGE, MUSE_TEXT_SIZES };
@@ -149,6 +161,16 @@ void muse_settings_set_apps_on(bool on);
 /* Photo with voice notes (muse_photo_note.h); default off. */
 bool muse_settings_photo_notes(void);
 void muse_settings_set_photo_notes(bool on);
+#endif
+#if CONFIG_MUSE_CORES3_CAMERA
+#ifndef MUSE_CAMERA_COUNTDOWN_MIN_MS
+#define MUSE_CAMERA_COUNTDOWN_MIN_MS 100
+#define MUSE_CAMERA_COUNTDOWN_MAX_MS 3000
+#define MUSE_CAMERA_COUNTDOWN_DEFAULT_MS 300
+#endif
+/* Camera countdown interval per step (ms, MUSE_CAMERA_COUNTDOWN_MIN_MS..MUSE_CAMERA_COUNTDOWN_MAX_MS). */
+int muse_settings_camera_countdown_ms(void);
+esp_err_t muse_settings_set_camera_countdown_ms(int ms);
 #endif
 
 void muse_settings_wifi(char ssid[MUSE_SSID_MAX + 1], char pass[MUSE_PASS_MAX + 1]);
@@ -185,6 +207,8 @@ void muse_settings_set_mic_gain(int db);
 void muse_settings_set_brightness(int pct);
 void muse_settings_set_sleep_s(int secs);
 void muse_settings_set_sleep_when_charged(bool always);
+void muse_settings_set_sleep_wifi_off(bool off);
+void muse_settings_set_sleep_audio_off(bool off);
 muse_talk_mode_t muse_settings_talk_mode(void);
 void muse_settings_set_talk_mode(muse_talk_mode_t mode);
 /* The vibration motor's buzz at the talk threshold; a client's
@@ -221,3 +245,59 @@ bool muse_settings_set_hatch_host(const char *host);
 void muse_settings_set_hatch_vm(const char *vm);
 /* append=true adds to the stored token (for chunked BLE writes). */
 esp_err_t muse_settings_set_hatch_token(const char *token, bool append);
+
+#if CONFIG_MUSE_GEMINI_TTS
+#ifndef MUSE_TTS_GAIN_MIN
+#define MUSE_TTS_GAIN_MIN 0
+#define MUSE_TTS_GAIN_MAX 12
+#define MUSE_TTS_GAIN_DEFAULT 6
+#endif
+#ifndef MUSE_CARTESIA_IDLE_MIN_S
+#define MUSE_CARTESIA_IDLE_MIN_S 0
+#define MUSE_CARTESIA_IDLE_MAX_S 600
+#define MUSE_CARTESIA_IDLE_DEFAULT_S 60
+#endif
+
+typedef enum {
+    MUSE_TTS_PROVIDER_GEMINI = 0,
+    MUSE_TTS_PROVIDER_CARTESIA = 1,
+    MUSE_TTS_PROVIDER_ELEVENLABS = 2,
+} muse_tts_provider_t;
+
+/* TTS settings (CONFIG_MUSE_GEMINI_TTS): kept in RAM for PSRAM-stack
+ * callers and persisted in NVS under MUSE_SETTINGS_NS (wiped on owner change). */
+muse_tts_provider_t muse_settings_tts_provider(void);
+const char *muse_settings_tts_provider_name(muse_tts_provider_t provider);
+esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t provider);
+int muse_settings_tts_gain_db(void);     /* dB, MUSE_TTS_GAIN_MIN..MUSE_TTS_GAIN_MAX */
+esp_err_t muse_settings_set_tts_gain_db(int db);
+/* True if the currently selected TTS provider has an API key configured. */
+bool muse_settings_tts_configured(void);
+
+void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1]);
+size_t muse_settings_gemini_key_len(void);
+esp_err_t muse_settings_set_gemini_key(const char *key);
+void muse_settings_tts_voice(char out[MUSE_TTS_VOICE_MAX + 1]);
+esp_err_t muse_settings_set_tts_voice(const char *voice);
+void muse_settings_tts_model(char out[MUSE_TTS_MODEL_MAX + 1]);
+esp_err_t muse_settings_set_tts_model(const char *model);
+
+void muse_settings_cartesia_key(char out[MUSE_CARTESIA_KEY_MAX + 1]);
+size_t muse_settings_cartesia_key_len(void);
+uint32_t muse_settings_cartesia_key_gen(void);
+esp_err_t muse_settings_set_cartesia_key(const char *key);
+void muse_settings_cartesia_voice(char out[MUSE_CARTESIA_VOICE_MAX + 1]);
+esp_err_t muse_settings_set_cartesia_voice(const char *voice);
+void muse_settings_cartesia_model(char out[MUSE_TTS_MODEL_MAX + 1]);
+esp_err_t muse_settings_set_cartesia_model(const char *model);
+int muse_settings_cartesia_idle_s(void); /* seconds, 0 = close immediately */
+esp_err_t muse_settings_set_cartesia_idle_s(int secs);
+
+void muse_settings_elevenlabs_key(char out[MUSE_ELEVENLABS_KEY_MAX + 1]);
+size_t muse_settings_elevenlabs_key_len(void);
+esp_err_t muse_settings_set_elevenlabs_key(const char *key);
+void muse_settings_elevenlabs_voice(char out[MUSE_ELEVENLABS_VOICE_MAX + 1]);
+esp_err_t muse_settings_set_elevenlabs_voice(const char *voice);
+void muse_settings_elevenlabs_model(char out[MUSE_TTS_MODEL_MAX + 1]);
+esp_err_t muse_settings_set_elevenlabs_model(const char *model);
+#endif

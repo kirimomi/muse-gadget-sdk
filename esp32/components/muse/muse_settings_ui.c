@@ -52,6 +52,9 @@
 #include "muse_passcode.h"
 #include "muse_passcode_ui.h"
 #include "muse_settings.h"
+#if CONFIG_MUSE_GEMINI_TTS
+#include "muse_tts_core.h"
+#endif
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "muse_avatar.h"
 #endif
@@ -237,6 +240,9 @@ static bool s_proxy_saving;
 static lv_obj_t *s_appearance,*s_appearance_mode,*s_home_appearance,*s_appearance_status;
 #endif
 static lv_obj_t *s_home, *s_wifi, *s_hatch, *s_ble, *s_sound, *s_sleep, *s_battery, *s_power, *s_text;
+#if CONFIG_MUSE_GEMINI_TTS
+static lv_obj_t *s_cartesia_voice_p, *s_elevenlabs_voice_p;
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 static lv_obj_t *s_weather, *s_weatherxm;
 #endif
@@ -314,6 +320,18 @@ static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
 #endif
+#if CONFIG_MUSE_CORES3_CAMERA
+static lv_obj_t *s_cam_cd_sl, *s_cam_cd_val;
+#endif
+#if CONFIG_MUSE_GEMINI_TTS
+static lv_obj_t *s_tts_provider, *s_tts_gain_sl, *s_tts_gain_val, *s_tts_key, *s_tts_voice;
+static lv_obj_t *s_cartesia_key, *s_cartesia_voice, *s_cartesia_idle, *s_elevenlabs_key, *s_elevenlabs_voice;
+static lv_obj_t *s_cartesia_voice_checks[8], *s_cartesia_voice_custom;
+static lv_obj_t *s_elevenlabs_voice_checks[8], *s_elevenlabs_voice_custom;
+static int64_t s_tts_key_bad_us, s_tts_voice_bad_us;
+static int64_t s_cartesia_key_bad_us, s_cartesia_voice_bad_us;
+static int64_t s_elevenlabs_key_bad_us, s_elevenlabs_voice_bad_us;
+#endif
 
 /* Sleep page. */
 /* The timeout choices; 2 min is the desk boards' default (muse_settings.c). */
@@ -329,6 +347,7 @@ static int s_sleep_shown = -1;
 static const char *const CHARGED_NAMES[] = { "Always", "Never" };
 static lv_obj_t *s_chg_checks[2], *s_chg_rows[2];
 static int s_chg_shown = -1;
+static lv_obj_t *s_sleep_wifi_sw, *s_sleep_audio_sw;
 
 /* Battery page. */
 static lv_obj_t *s_batt_status, *s_batt_level, *s_batt_drain, *s_batt_full, *s_batt_off, *s_batt_slept, *s_batt_wakes,
@@ -945,6 +964,9 @@ static void drop(lv_obj_t *p)
     lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
                                  &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
+#if CONFIG_MUSE_GEMINI_TTS
+                                 &s_cartesia_voice_p, &s_elevenlabs_voice_p,
+#endif
 #if CONFIG_MUSE_UI_THEME
                                  &s_appearance,
 #endif
@@ -972,6 +994,9 @@ static void drop_all_but(lv_obj_t *keep)
     lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
                                  &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
+#if CONFIG_MUSE_GEMINI_TTS
+                                 &s_cartesia_voice_p, &s_elevenlabs_voice_p,
+#endif
 #if CONFIG_MUSE_UI_THEME
                                  &s_appearance,
 #endif
@@ -1873,6 +1898,296 @@ static void on_photo_sw(lv_event_t *e)
 }
 #endif
 
+static void build_sound_page(lv_obj_t *tile);
+static const page_t SOUND = { &s_sound, build_sound_page, NULL };
+
+#if CONFIG_MUSE_GEMINI_TTS
+static void tick_sound(void);
+static void tick_cartesia_voice(void);
+static void build_cartesia_voice_page(lv_obj_t *tile);
+static const page_t CARTESIA_VOICE = { &s_cartesia_voice_p, build_cartesia_voice_page, &SOUND };
+static void tick_elevenlabs_voice(void);
+static void build_elevenlabs_voice_page(lv_obj_t *tile);
+static const page_t ELEVENLABS_VOICE = { &s_elevenlabs_voice_p, build_elevenlabs_voice_page, &SOUND };
+
+static const char *tts_provider_label(muse_tts_provider_t provider)
+{
+    switch (provider) {
+    case MUSE_TTS_PROVIDER_CARTESIA:
+        return "Cartesia";
+    case MUSE_TTS_PROVIDER_ELEVENLABS:
+        return "ElevenLabs";
+    case MUSE_TTS_PROVIDER_GEMINI:
+    default:
+        return "Gemini";
+    }
+}
+
+static void on_tts_provider(lv_event_t *e)
+{
+    (void)e;
+    muse_tts_provider_t cur = muse_settings_tts_provider();
+    muse_tts_provider_t next;
+    if (cur == MUSE_TTS_PROVIDER_GEMINI) {
+        next = MUSE_TTS_PROVIDER_CARTESIA;
+    } else if (cur == MUSE_TTS_PROVIDER_CARTESIA) {
+        next = MUSE_TTS_PROVIDER_ELEVENLABS;
+    } else {
+        next = MUSE_TTS_PROVIDER_GEMINI;
+    }
+    muse_settings_set_tts_provider(next);
+    tick_sound();
+}
+
+static void on_tts_gain(lv_event_t *e)
+{
+    int db = lv_slider_get_value(s_tts_gain_sl);
+    set_val(s_tts_gain_val, "+%d dB", db);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_tts_gain_db(db);
+    }
+}
+
+static void tick_bad_status(lv_obj_t *lbl, int64_t *bad_us, const char *ok_text)
+{
+    if (!lbl) {
+        return;
+    }
+    if (*bad_us && esp_timer_get_time() - *bad_us < 5000000) {
+        set_text(lbl, "Invalid");
+    } else {
+        *bad_us = 0;
+        set_text(lbl, ok_text);
+    }
+}
+
+static void on_tts_key_done(const char *text)
+{
+    s_tts_key_bad_us = muse_settings_set_gemini_key(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_tts_key(lv_event_t *e)
+{
+    (void)e;
+    open_text("Gemini API key", "", true, MUSE_GEMINI_KEY_MAX, "Empty clears the key", on_tts_key_done, s_sound);
+}
+
+static void on_tts_voice_done(const char *text)
+{
+    s_tts_voice_bad_us = muse_settings_set_tts_voice(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_tts_voice(lv_event_t *e)
+{
+    (void)e;
+    char voice[MUSE_TTS_VOICE_MAX + 1];
+    muse_settings_tts_voice(voice);
+    open_text("Gemini voice", voice, false, MUSE_TTS_VOICE_MAX, "Empty for default", on_tts_voice_done, s_sound);
+}
+
+static void on_cartesia_key_done(const char *text)
+{
+    s_cartesia_key_bad_us = muse_settings_set_cartesia_key(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_cartesia_key(lv_event_t *e)
+{
+    (void)e;
+    open_text("Cartesia API key", "", true, MUSE_CARTESIA_KEY_MAX, "Empty clears the key", on_cartesia_key_done, s_sound);
+}
+
+static void on_cartesia_voice_preset(lv_event_t *e)
+{
+    size_t idx = (size_t)(intptr_t)lv_event_get_user_data(e);
+    const muse_tts_cartesia_voice_t *v = muse_tts_cartesia_voice_at(idx);
+    if (v) {
+        s_cartesia_voice_bad_us = muse_settings_set_cartesia_voice(v->name) == ESP_OK ? 0 : esp_timer_get_time();
+        tick_cartesia_voice();
+    }
+}
+
+static void on_cartesia_voice_done(const char *text)
+{
+    s_cartesia_voice_bad_us = muse_settings_set_cartesia_voice(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_cartesia_voice_custom(lv_event_t *e)
+{
+    (void)e;
+    char voice[MUSE_CARTESIA_VOICE_MAX + 1];
+    muse_settings_cartesia_voice(voice);
+    open_text("Cartesia voice ID", voice, false, MUSE_CARTESIA_VOICE_MAX, "Preset name or UUID (empty = default)",
+              on_cartesia_voice_done, s_cartesia_voice_p);
+}
+
+static void build_cartesia_voice_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_cartesia_voice_p = page(tile, "Cartesia voice", true, &list);
+    memset(s_cartesia_voice_checks, 0, sizeof(s_cartesia_voice_checks));
+    size_t n = muse_tts_cartesia_voice_count();
+    if (n > sizeof(s_cartesia_voice_checks) / sizeof(s_cartesia_voice_checks[0])) {
+        n = sizeof(s_cartesia_voice_checks) / sizeof(s_cartesia_voice_checks[0]);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const muse_tts_cartesia_voice_t *v = muse_tts_cartesia_voice_at(i);
+        row(list, NULL, v->label, &s_cartesia_voice_checks[i], on_cartesia_voice_preset, (void *)(intptr_t)i);
+        muse_theme_set_style_text_color(s_cartesia_voice_checks[i], lv_color_hex(COLOR_ACCENT), 0);
+    }
+    row(list, NULL, "Custom voice ID", &s_cartesia_voice_custom, on_cartesia_voice_custom, NULL);
+    note(list, "Japanese voices for Cartesia Sonic. You can also enter any Cartesia voice UUID or use >tts.cartesia.voice=...");
+}
+
+static void tick_cartesia_voice(void)
+{
+    char voice[MUSE_CARTESIA_VOICE_MAX + 1];
+    muse_settings_cartesia_voice(voice);
+    const char *resolved = muse_tts_cartesia_resolve_voice(voice);
+    bool matched_preset = false;
+    size_t n = muse_tts_cartesia_voice_count();
+    if (n > sizeof(s_cartesia_voice_checks) / sizeof(s_cartesia_voice_checks[0])) {
+        n = sizeof(s_cartesia_voice_checks) / sizeof(s_cartesia_voice_checks[0]);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const muse_tts_cartesia_voice_t *v = muse_tts_cartesia_voice_at(i);
+        bool sel = v && strcmp(resolved, v->id) == 0;
+        if (sel) {
+            matched_preset = true;
+        }
+        if (s_cartesia_voice_checks[i]) {
+            set_text(s_cartesia_voice_checks[i], sel ? LV_SYMBOL_OK : "");
+        }
+    }
+    if (s_cartesia_voice_custom) {
+        if (s_cartesia_voice_bad_us && esp_timer_get_time() - s_cartesia_voice_bad_us < 5000000) {
+            set_text(s_cartesia_voice_custom, "Invalid");
+        } else {
+            s_cartesia_voice_bad_us = 0;
+            set_text(s_cartesia_voice_custom, matched_preset ? "Preset" : voice);
+        }
+    }
+}
+
+static const int CARTESIA_IDLE_CHOICES[] = { 0, 30, 60, 120, 300 };
+static const char *const CARTESIA_IDLE_LABELS[] = { "Off", "30 s", "1 min", "2 min", "5 min" };
+#define CARTESIA_IDLE_COUNT (int)(sizeof(CARTESIA_IDLE_CHOICES) / sizeof(CARTESIA_IDLE_CHOICES[0]))
+
+static const char *cartesia_idle_label(int secs, char *buf, size_t cap)
+{
+    for (int i = 0; i < CARTESIA_IDLE_COUNT; i++) {
+        if (CARTESIA_IDLE_CHOICES[i] == secs) {
+            return CARTESIA_IDLE_LABELS[i];
+        }
+    }
+    snprintf(buf, cap, "%d s", secs);
+    return buf;
+}
+
+static void on_cartesia_idle(lv_event_t *e)
+{
+    (void)e;
+    int cur = muse_settings_cartesia_idle_s();
+    int next = CARTESIA_IDLE_CHOICES[0];
+    for (int i = 0; i < CARTESIA_IDLE_COUNT; i++) {
+        if (CARTESIA_IDLE_CHOICES[i] > cur) {
+            next = CARTESIA_IDLE_CHOICES[i];
+            break;
+        }
+    }
+    muse_settings_set_cartesia_idle_s(next);
+    tick_sound();
+}
+
+static void on_elevenlabs_key_done(const char *text)
+{
+    s_elevenlabs_key_bad_us = muse_settings_set_elevenlabs_key(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_elevenlabs_key(lv_event_t *e)
+{
+    (void)e;
+    open_text("ElevenLabs API key", "", true, MUSE_ELEVENLABS_KEY_MAX, "Empty clears the key",
+              on_elevenlabs_key_done, s_sound);
+}
+
+static void on_elevenlabs_voice_preset(lv_event_t *e)
+{
+    size_t idx = (size_t)(intptr_t)lv_event_get_user_data(e);
+    const muse_tts_elevenlabs_voice_t *v = muse_tts_elevenlabs_voice_at(idx);
+    if (v) {
+        s_elevenlabs_voice_bad_us = muse_settings_set_elevenlabs_voice(v->name) == ESP_OK ? 0 : esp_timer_get_time();
+        tick_elevenlabs_voice();
+    }
+}
+
+static void on_elevenlabs_voice_done(const char *text)
+{
+    s_elevenlabs_voice_bad_us = muse_settings_set_elevenlabs_voice(text) == ESP_OK ? 0 : esp_timer_get_time();
+}
+
+static void on_elevenlabs_voice_custom(lv_event_t *e)
+{
+    (void)e;
+    char voice[MUSE_ELEVENLABS_VOICE_MAX + 1];
+    muse_settings_elevenlabs_voice(voice);
+    open_text("ElevenLabs voice ID", voice, false, MUSE_ELEVENLABS_VOICE_MAX, "Preset name or voice ID (empty = default)",
+              on_elevenlabs_voice_done, s_elevenlabs_voice_p);
+}
+
+static void build_elevenlabs_voice_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_elevenlabs_voice_p = page(tile, "ElevenLabs voice", true, &list);
+    memset(s_elevenlabs_voice_checks, 0, sizeof(s_elevenlabs_voice_checks));
+    size_t n = muse_tts_elevenlabs_voice_count();
+    if (n > sizeof(s_elevenlabs_voice_checks) / sizeof(s_elevenlabs_voice_checks[0])) {
+        n = sizeof(s_elevenlabs_voice_checks) / sizeof(s_elevenlabs_voice_checks[0]);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const muse_tts_elevenlabs_voice_t *v = muse_tts_elevenlabs_voice_at(i);
+        row(list, NULL, v->label, &s_elevenlabs_voice_checks[i], on_elevenlabs_voice_preset, (void *)(intptr_t)i);
+        muse_theme_set_style_text_color(s_elevenlabs_voice_checks[i], lv_color_hex(COLOR_ACCENT), 0);
+    }
+    row(list, NULL, "Custom voice ID", &s_elevenlabs_voice_custom, on_elevenlabs_voice_custom, NULL);
+    note(list, "Voices for ElevenLabs Flash. Library voices require a paid plan; Free presets work on Free tier. Or use >tts.elevenlabs.voice=...");
+}
+
+static void tick_elevenlabs_voice(void)
+{
+    char voice[MUSE_ELEVENLABS_VOICE_MAX + 1];
+    muse_settings_elevenlabs_voice(voice);
+    const char *resolved = muse_tts_elevenlabs_resolve_voice(voice);
+    bool matched_preset = false;
+    size_t n = muse_tts_elevenlabs_voice_count();
+    if (n > sizeof(s_elevenlabs_voice_checks) / sizeof(s_elevenlabs_voice_checks[0])) {
+        n = sizeof(s_elevenlabs_voice_checks) / sizeof(s_elevenlabs_voice_checks[0]);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const muse_tts_elevenlabs_voice_t *v = muse_tts_elevenlabs_voice_at(i);
+        bool sel = v && strcmp(resolved, v->id) == 0;
+        if (sel) {
+            matched_preset = true;
+        }
+        if (s_elevenlabs_voice_checks[i]) {
+            set_text(s_elevenlabs_voice_checks[i], sel ? LV_SYMBOL_OK : "");
+        }
+    }
+    tick_bad_status(s_elevenlabs_voice_custom, &s_elevenlabs_voice_bad_us,
+                    matched_preset ? "Preset" : voice);
+}
+#endif
+
+#if CONFIG_MUSE_CORES3_CAMERA
+static void on_cam_cd(lv_event_t *e)
+{
+    int ms = lv_slider_get_value(s_cam_cd_sl) * 100;
+    set_val(s_cam_cd_val, "%d ms", ms);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_camera_countdown_ms(ms);
+    }
+}
+#endif
+
 static void on_volume(lv_event_t *e)
 {
     int v = lv_slider_get_value(s_vol_sl);
@@ -2002,12 +2317,35 @@ static void build_sound_page(lv_obj_t *tile)
     s_wake_sw = switch_row(list, "Wake word", muse_wakeword_enabled(), on_wake_sw);
     note(list, "Listens for \"Hey Muse\" so you can start a voice note without holding the talk button.");
 #endif
+#if CONFIG_MUSE_CORES3_CAMERA
+    s_cam_cd_sl = slider(list, "Camera countdown", 1, 10,
+                         muse_settings_camera_countdown_ms() / 100, &s_cam_cd_val, on_cam_cd);
+    if (s_cam_cd_val) set_val(s_cam_cd_val, "%d ms", muse_settings_camera_countdown_ms());
+#endif
 #if CONFIG_MUSE_PHOTO_NOTES
     switch_row(list, "Photo with voice notes", muse_settings_photo_notes(), on_photo_sw);
     note(list, "Holding the talk button also takes a photo, which goes to Muse with your voice note.");
 #endif
+#if CONFIG_MUSE_GEMINI_TTS
+    if (muse_board->audio_init) {
+        row(list, NULL, "TTS provider", &s_tts_provider, on_tts_provider, NULL);
+        s_tts_gain_sl = slider(list, "TTS gain", MUSE_TTS_GAIN_MIN, MUSE_TTS_GAIN_MAX,
+                               muse_settings_tts_gain_db(), &s_tts_gain_val, on_tts_gain);
+        row(list, NULL, "Gemini TTS key", &s_tts_key, on_tts_key, NULL);
+        row(list, NULL, "Gemini voice", &s_tts_voice, on_tts_voice, NULL);
+        row(list, NULL, "Cartesia key", &s_cartesia_key, on_cartesia_key, NULL);
+        row(list, NULL, "Cartesia voice", &s_cartesia_voice, on_nav, (void *)&CARTESIA_VOICE);
+        row(list, NULL, "Cartesia idle", &s_cartesia_idle, on_cartesia_idle, NULL);
+        row(list, NULL, "ElevenLabs key", &s_elevenlabs_key, on_elevenlabs_key, NULL);
+        row(list, NULL, "ElevenLabs voice", &s_elevenlabs_voice, on_nav, (void *)&ELEVENLABS_VOICE);
+        note(list, "Choose Gemini, Cartesia Sonic, or ElevenLabs Flash TTS. Set keys here or over USB (>tts.provider=..., >tts.gain=0..12, >tts.key=..., >tts.cartesia.key=..., >tts.cartesia.idle_s=0..600, >tts.elevenlabs.key=...). Clear the key to show text only.");
+    }
+#endif
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
     set_val(s_gain_val, "%d dB", muse_settings_mic_gain() / 3 * 3);
+#if CONFIG_MUSE_GEMINI_TTS
+    if (s_tts_gain_val) set_val(s_tts_gain_val, "+%d dB", muse_settings_tts_gain_db());
+#endif
 }
 
 static void tick_sound(void)
@@ -2039,6 +2377,54 @@ static void tick_sound(void)
         lv_slider_set_value(s_vol_sl, muse_settings_volume(), LV_ANIM_OFF);
         set_val(s_vol_val, "%d%%", muse_settings_volume());
     }
+#if CONFIG_MUSE_CORES3_CAMERA
+    if (s_cam_cd_sl && !lv_obj_has_state(s_cam_cd_sl, LV_STATE_PRESSED)) {
+        int ms = muse_settings_camera_countdown_ms();
+        int step = ms / 100;
+        if (step < 1) step = 1;
+        if (step > 10) step = 10;
+        if (lv_slider_get_value(s_cam_cd_sl) != step) {
+            lv_slider_set_value(s_cam_cd_sl, step, LV_ANIM_OFF);
+        }
+        if (s_cam_cd_val) set_val(s_cam_cd_val, "%d ms", ms);
+    }
+#endif
+#if CONFIG_MUSE_GEMINI_TTS
+    if (s_tts_provider) {
+        set_text(s_tts_provider, tts_provider_label(muse_settings_tts_provider()));
+    }
+    if (s_tts_gain_sl && !lv_obj_has_state(s_tts_gain_sl, LV_STATE_PRESSED) &&
+        lv_slider_get_value(s_tts_gain_sl) != muse_settings_tts_gain_db()) {
+        int db = muse_settings_tts_gain_db();
+        lv_slider_set_value(s_tts_gain_sl, db, LV_ANIM_OFF);
+        set_val(s_tts_gain_val, "+%d dB", db);
+    }
+    tick_bad_status(s_tts_key, &s_tts_key_bad_us,
+                    muse_settings_gemini_key_len() ? "Set" : "Not set");
+    if (s_tts_voice) {
+        char voice[MUSE_TTS_VOICE_MAX + 1];
+        muse_settings_tts_voice(voice);
+        tick_bad_status(s_tts_voice, &s_tts_voice_bad_us, voice[0] ? voice : "Default");
+    }
+    tick_bad_status(s_cartesia_key, &s_cartesia_key_bad_us,
+                    muse_settings_cartesia_key_len() ? "Set" : "Not set");
+    if (s_cartesia_voice) {
+        char voice[MUSE_CARTESIA_VOICE_MAX + 1];
+        muse_settings_cartesia_voice(voice);
+        set_text(s_cartesia_voice, muse_tts_cartesia_voice_display(voice));
+    }
+    if (s_cartesia_idle) {
+        char idle_buf[16];
+        set_text(s_cartesia_idle, cartesia_idle_label(muse_settings_cartesia_idle_s(), idle_buf, sizeof(idle_buf)));
+    }
+    tick_bad_status(s_elevenlabs_key, &s_elevenlabs_key_bad_us,
+                    muse_settings_elevenlabs_key_len() ? "Set" : "Not set");
+    if (s_elevenlabs_voice) {
+        char voice[MUSE_ELEVENLABS_VOICE_MAX + 1];
+        muse_settings_elevenlabs_voice(voice);
+        set_text(s_elevenlabs_voice, muse_tts_elevenlabs_voice_display(voice));
+    }
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     return;
 #endif
@@ -2075,6 +2461,16 @@ static void on_sleep_now(lv_event_t *e)
     muse_state_set_asleep(true);
 }
 
+static void on_sleep_wifi_sw(lv_event_t *e)
+{
+    muse_settings_set_sleep_wifi_off(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
+static void on_sleep_audio_sw(lv_event_t *e)
+{
+    muse_settings_set_sleep_audio_off(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
 #if CONFIG_MUSE_MOTION_GESTURES
 static void on_lift_sw(lv_event_t *e)
 {
@@ -2092,6 +2488,7 @@ static void build_sleep_page(lv_obj_t *tile)
     lv_obj_t *list;
     s_sleep = page(tile, "Display", true, &list);
     s_sleep_shown = -1;
+    s_sleep_wifi_sw = s_sleep_audio_sw = NULL;
     if (!muse_board->epaper) {
         s_bright_sl = slider(list, "Brightness", 10, 100, muse_settings_brightness(), &s_bright_val, on_bright);
         set_val(s_bright_val, "%d%%", muse_settings_brightness());
@@ -2116,6 +2513,15 @@ static void build_sleep_page(lv_obj_t *tile)
                        : "Never keeps a lit screen on while USB is in and the battery is at 90% or more.");
     }
     note(list, "On USB the screen times out as on battery. Tap the screen, press a button or plug in USB to wake.");
+    if (muse_board->display_pause || !screen_only()) {
+        note(list, "When screen sleeps");
+        if (muse_board->display_pause) {
+            s_sleep_wifi_sw = switch_row(list, "Disconnect Wi-Fi", muse_settings_sleep_wifi_off(), on_sleep_wifi_sw);
+        }
+        if (!screen_only()) {
+            s_sleep_audio_sw = switch_row(list, "Audio power off", muse_settings_sleep_audio_off(), on_sleep_audio_sw);
+        }
+    }
 #if CONFIG_MUSE_MOTION_GESTURES
     switch_row(list, "Lift to wake", muse_settings_lift_wake(), on_lift_sw);
     switch_row(list, "Face-down quiet", muse_settings_face_down_quiet(), on_face_quiet_sw);
@@ -2148,6 +2554,18 @@ static void tick_sleep(void)
         }
     }
     s_sleep_shown = cur;
+    if (s_sleep_wifi_sw) {
+        bool off = muse_settings_sleep_wifi_off();
+        if (off != lv_obj_has_state(s_sleep_wifi_sw, LV_STATE_CHECKED)) {
+            lv_obj_set_state(s_sleep_wifi_sw, LV_STATE_CHECKED, off);
+        }
+    }
+    if (s_sleep_audio_sw) {
+        bool off = muse_settings_sleep_audio_off();
+        if (off != lv_obj_has_state(s_sleep_audio_sw, LV_STATE_CHECKED)) {
+            lv_obj_set_state(s_sleep_audio_sw, LV_STATE_CHECKED, off);
+        }
+    }
     if (muse_board->charged == MUSE_CHARGED_NONE || !s_chg_checks[0]) {
         return;
     }
@@ -3453,7 +3871,7 @@ static void on_about_fw(lv_event_t *e)
 static const page_t WIFI = { &s_wifi, build_wifi_page, NULL };
 static const page_t HATCH = { &s_hatch, build_hatch_page, NULL };
 static const page_t BLE = { &s_ble, build_ble_page, NULL };
-static const page_t SOUND = { &s_sound, build_sound_page, NULL };
+/* SOUND is defined above build_sound_page so CARTESIA_VOICE can parent to it. */
 static const page_t SLEEP = { &s_sleep, build_sleep_page, NULL };
 static const page_t FACE = { &s_facep, build_face_page, NULL };
 static const page_t BATTERY = { &s_battery, build_battery_page, NULL };
@@ -3812,6 +4230,12 @@ void muse_settings_ui_tick(bool visible)
         tick_ble();
     } else if (s_current == s_sound) {
         tick_sound();
+#if CONFIG_MUSE_GEMINI_TTS
+    } else if (s_current == s_cartesia_voice_p) {
+        tick_cartesia_voice();
+    } else if (s_current == s_elevenlabs_voice_p) {
+        tick_elevenlabs_voice();
+#endif
     } else if (s_current == s_sleep) {
         tick_sleep();
     } else if (s_current == s_facep) {
@@ -4023,6 +4447,10 @@ const char *muse_settings_ui_page_name(void)
         { s_text, "text" }, { s_talk, "talk" }, { s_aboutp, "about" }, { s_dev, "developer" },
         { s_tests, "tests" }, { s_vib, "vibration" }, { s_passp, "passcode" }, { s_pass_lockp, "passcode_lock" },
         { s_facep, "watchface" }, { s_proxy, "proxy" },
+#if CONFIG_MUSE_GEMINI_TTS
+        { s_cartesia_voice_p, "cartesia_voice" },
+        { s_elevenlabs_voice_p, "elevenlabs_voice" },
+#endif
 #if CONFIG_MUSE_UI_THEME
         { s_appearance, "appearance" },
 #endif

@@ -23,7 +23,7 @@
 /*
  * esp_lvgl_adapter is pulled in only for the boards that run LVGL through it
  * (components/muse/idf_component.yml); the others (their BSP's esp_lvgl_port,
- * or LVGL on a task of their own: the ESP32-S3-BOX-3, CoreS3, Core2, C6 2.06,
+ * or LVGL on a task of their own: the ESP32-S3-BOX-3, Core2, C6 2.06,
  * JC3248W535, S3 LCD 7) have no adapter to pause, and nothing calls this on
  * them (no video, and their screen-off paths stop LVGL their own way). There
  * the holders are counted all the same and nothing is paused: a board that

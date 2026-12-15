@@ -262,6 +262,8 @@ int main(void) {{
                         "CONFIG_MUSE_WATCHER_CAMERA"],
             "full UI, P4 camera": ["CONFIG_HOMEHUB_LED_BACKEND_MUSE", "CONFIG_HOMEHUB_DISPLAY_COMMANDS",
                                    "CONFIG_MUSE_P4_CSI_CAMERA"],
+            "full UI, CoreS3 camera": ["CONFIG_HOMEHUB_LED_BACKEND_MUSE", "CONFIG_HOMEHUB_DISPLAY_COMMANDS",
+                                       "CONFIG_MUSE_CORES3_CAMERA"],
             "full UI, WG1200": ["CONFIG_HOMEHUB_LED_BACKEND_MUSE", "CONFIG_HOMEHUB_DISPLAY_COMMANDS",
                                 "CONFIG_MUSE_BOARD_WXM_WG1200"],
             "voice": ["CONFIG_HOMEHUB_VOICE"],
@@ -319,7 +321,8 @@ int main(void) {{
                   "-DCONFIG_HOMEHUB_DISPLAY_COMMANDS=1",
                   f'-DCONFIG_MUSE_DEVICE_MODEL_ID="{model_id}"', f'-DCONFIG_MUSE_DEVICE_MODEL_NAME="{model_name}"']
         for profile, options in {"full UI, apps": ["CONFIG_MUSE_WATCHER_CAMERA"],
-                                 "full UI, P4 camera, apps": ["CONFIG_MUSE_P4_CSI_CAMERA"]}.items():
+                                 "full UI, P4 camera, apps": ["CONFIG_MUSE_P4_CSI_CAMERA"],
+                                 "full UI, CoreS3 camera, apps": ["CONFIG_MUSE_CORES3_CAMERA"]}.items():
             with self.subTest(profile=profile):
                 lines = self.registrations([*common, *(f"-D{option}=1" for option in options)], "n" * 31, "d" * 31,
                                            ssid='\\"' * 32, apps=True)
