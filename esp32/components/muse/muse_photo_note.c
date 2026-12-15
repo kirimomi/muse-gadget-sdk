@@ -39,20 +39,11 @@
 #include "boards/watcher_camera.h"
 #define capture_base64 watcher_camera_capture
 #define capture_done watcher_camera_preview_close
-#elif CONFIG_MUSE_CORES3_CAMERA
-#include "boards/cores3_camera.h"
-#define capture_base64 cores3_camera_capture
-#define capture_done() ((void)0)
 #endif
 
 static const char *TAG = "muse_photo";
 
-#if CONFIG_MUSE_CORES3_CAMERA
-#define WAIT_MIN_MS   6000  /* floor: room for default countdown plus capture and JPEG encode */
-#define WAIT_EXTRA_MS 3000  /* capture startup, audio cues and JPEG encode headroom */
-#else
 #define WAIT_MS 3000      /* after the release: a capture takes under a second, start-up included */
-#endif
 #define HANDOFF_MS 1500   /* a photo being queued: muse_chat_attach_jpeg waits up to a second */
 
 enum { PHOTO_NONE, PHOTO_TAKING, PHOTO_TAKEN, PHOTO_FAILED };
@@ -115,29 +106,13 @@ void muse_photo_note_begin(bool press)
     s_pending = true;
 }
 
-static uint32_t wait_ms(void)
-{
-#if CONFIG_MUSE_CORES3_CAMERA
-    int step_ms = muse_settings_camera_countdown_ms();
-    if (step_ms < MUSE_CAMERA_COUNTDOWN_MIN_MS) {
-        step_ms = MUSE_CAMERA_COUNTDOWN_MIN_MS;
-    } else if (step_ms > MUSE_CAMERA_COUNTDOWN_MAX_MS) {
-        step_ms = MUSE_CAMERA_COUNTDOWN_MAX_MS;
-    }
-    uint32_t ms = (uint32_t)step_ms * 3u + WAIT_EXTRA_MS;
-    return ms > WAIT_MIN_MS ? ms : WAIT_MIN_MS;
-#else
-    return WAIT_MS;
-#endif
-}
-
 void muse_photo_note_wait(void)
 {
     if (!s_pending) {
         return;
     }
     s_pending = false;
-    if (xSemaphoreTake(s_done, pdMS_TO_TICKS(wait_ms())) == pdTRUE) {
+    if (xSemaphoreTake(s_done, pdMS_TO_TICKS(WAIT_MS)) == pdTRUE) {
         return;
     }
     int taking = PHOTO_TAKING;
@@ -151,12 +126,7 @@ void muse_photo_note_wait(void)
 const char *muse_photo_note_label(void)
 {
     switch (atomic_load(&s_state)) {
-    case PHOTO_TAKING:
-#if CONFIG_MUSE_CORES3_CAMERA
-        return cores3_camera_countdown_hint(cores3_camera_countdown());
-#else
-        return "TAKING A PHOTO";
-#endif
+    case PHOTO_TAKING: return "TAKING A PHOTO";
     case PHOTO_TAKEN: return "PHOTO TAKEN";
     case PHOTO_FAILED: return "NO PHOTO";
     default: return NULL;

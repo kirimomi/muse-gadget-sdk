@@ -70,37 +70,6 @@ HEADERS = (
     "unistd.h",
 )
 
-PHOTO_NOTE_STUBS = {
-    "sdkconfig.h": "",
-    "esp_err.h": "typedef int esp_err_t;\n#define ESP_OK 0\n",
-    "esp_heap_caps.h": "#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\n",
-    "esp_log.h": "#define ESP_LOGW(tag, ...) ((void)(tag))\n",
-    "driver/i2c_master.h": "typedef void *i2c_master_bus_handle_t;\n",
-    "freertos/FreeRTOS.h": """#pragma once
-#include <stdint.h>
-typedef int BaseType_t;
-typedef unsigned UBaseType_t;
-typedef uint32_t TickType_t;
-typedef void *SemaphoreHandle_t;
-typedef void *TaskHandle_t;
-typedef void (*TaskFunction_t)(void *);
-#define pdTRUE 1
-#define pdFALSE 0
-#define pdPASS 1
-#define pdFAIL 0
-#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
-SemaphoreHandle_t xSemaphoreCreateBinary(void);
-BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t ticks);
-BaseType_t xSemaphoreGive(SemaphoreHandle_t s);
-BaseType_t xTaskCreateWithCaps(TaskFunction_t fn, const char *name, uint32_t stack, void *arg,
-                               UBaseType_t prio, TaskHandle_t *handle, uint32_t caps);
-void vTaskDeleteWithCaps(TaskHandle_t task);
-""",
-    "freertos/idf_additions.h": '#include "freertos/FreeRTOS.h"\n',
-    "freertos/semphr.h": '#include "freertos/FreeRTOS.h"\n',
-    "freertos/task.h": '#include "freertos/FreeRTOS.h"\n',
-}
-
 
 class CoreS3CameraTest(unittest.TestCase):
     def test_dvp_power_teardown_and_jpeg_fit(self) -> None:
@@ -143,128 +112,6 @@ class CoreS3CameraTest(unittest.TestCase):
             proc = subprocess.run([str(binary)], capture_output=True, env=ENV)
             self.assertEqual((proc.returncode, proc.stdout), (0, b"ok\n"), proc.stderr.decode())
 
-    def test_photo_notes_compile_for_cores3(self) -> None:
-        cc = shlex.split(os.environ.get("CC", "cc"))
-        if not cc or shutil.which(cc[0]) is None:
-            self.skipTest("C compiler not available")
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp)
-            for name, text in PHOTO_NOTE_STUBS.items():
-                (out / name).parent.mkdir(parents=True, exist_ok=True)
-                (out / name).write_text(text)
-            harness = out / "cores3_photo_note_harness.c"
-            harness.write_text(
-                """
-#include <assert.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include "freertos/FreeRTOS.h"
-#include "muse_photo_note.h"
-
-static bool s_attached;
-static uint32_t s_attached_note;
-static int s_captures;
-static int s_countdown;
-static int s_countdown_ms = 500;
-static TickType_t s_last_wait_ticks;
-static char *s_jpeg;
-static size_t s_jpeg_len;
-
-bool muse_settings_photo_notes(void) { return true; }
-int muse_settings_camera_countdown_ms(void) { return s_countdown_ms; }
-uint32_t muse_chat_note_id(void) { return 42; }
-bool muse_chat_attach_jpeg(char *b64, size_t len, uint32_t note) {
-    s_attached = true;
-    s_attached_note = note;
-    s_jpeg = b64;
-    s_jpeg_len = len;
-    return true;
-}
-int cores3_camera_countdown(void) { return s_countdown; }
-bool cores3_camera_capture(char **jpeg_base64, const char **error) {
-    s_captures++;
-    /* Verify muse_photo_note_label reflects the live countdown 3 -> 2 -> 1. */
-    assert(strcmp(muse_photo_note_label(), "TAKING A PHOTO") == 0);
-    s_countdown = 3;
-    assert(strcmp(muse_photo_note_label(), "TAKING A PHOTO 3") == 0);
-    s_countdown = 2;
-    assert(strcmp(muse_photo_note_label(), "TAKING A PHOTO 2") == 0);
-    s_countdown = 1;
-    assert(strcmp(muse_photo_note_label(), "TAKING A PHOTO 1") == 0);
-    s_countdown = 0;
-    assert(strcmp(muse_photo_note_label(), "TAKING A PHOTO") == 0);
-    *jpeg_base64 = strdup("/9j/AA==");
-    *error = NULL;
-    return true;
-}
-
-static int s_sem;
-SemaphoreHandle_t xSemaphoreCreateBinary(void) { return &s_sem; }
-BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t ticks) {
-    (void)s;
-    if (ticks > 0) s_last_wait_ticks = ticks;
-    if (s_sem > 0) { s_sem--; return pdTRUE; }
-    return pdFALSE;
-}
-BaseType_t xSemaphoreGive(SemaphoreHandle_t s) { (void)s; s_sem++; return pdTRUE; }
-BaseType_t xTaskCreateWithCaps(TaskFunction_t fn, const char *name, uint32_t stack, void *arg,
-                               UBaseType_t prio, TaskHandle_t *handle, uint32_t caps) {
-    (void)name; (void)stack; (void)prio; (void)handle; (void)caps;
-    fn(arg);
-    return pdPASS;
-}
-void vTaskDeleteWithCaps(TaskHandle_t task) { (void)task; }
-
-int main(void) {
-    muse_photo_note_begin(true);
-    muse_photo_note_wait();
-    assert(s_captures == 1 && s_attached && s_attached_note == 42);
-    assert(s_last_wait_ticks == 6000);   /* floor for default countdown + capture + encode */
-    assert(strcmp(s_jpeg, "/9j/AA==") == 0 && s_jpeg_len == 8);
-    assert(strcmp(muse_photo_note_label(), "PHOTO TAKEN") == 0);
-    free(s_jpeg);
-
-    /* Longer configured countdown (3000 ms -> 9 s total) scales wait timeout. */
-    s_countdown_ms = 3000;
-    s_attached = false;
-    muse_photo_note_begin(true);
-    muse_photo_note_wait();
-    assert(s_captures == 2 && s_attached && s_last_wait_ticks == 12000);
-    free(s_jpeg);
-    printf("ok\\n");
-    return 0;
-}
-"""
-            )
-            binary = out / "cores3_photo_note"
-            proc = subprocess.run(
-                [
-                    *cc,
-                    "-std=gnu11",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    *SANITIZE,
-                    "-DCONFIG_MUSE_PHOTO_NOTES=1",
-                    "-DCONFIG_MUSE_CORES3_CAMERA=1",
-                    "-I",
-                    str(out),
-                    "-I",
-                    str(MUSE),
-                    str(harness),
-                    str(MUSE / "muse_photo_note.c"),
-                    "-o",
-                    str(binary),
-                ],
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            proc = subprocess.run([str(binary)], capture_output=True, env=ENV)
-            self.assertEqual((proc.returncode, proc.stdout), (0, b"ok\n"), proc.stderr.decode())
-
     def test_sdk_and_board_wiring(self) -> None:
         cores3_cfg = (ROOT / "devices" / "sdkconfig.muse-m5stack-cores3").read_text()
         self.assertIn("CONFIG_MUSE_CJK_FONT=y", cores3_cfg)
@@ -294,6 +141,7 @@ int main(void) {
         self.assertIn("CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS=y", cores3_cfg)
         self.assertIn("CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_320X240_20FPS=n", cores3_cfg)
         self.assertIn("CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_YUV422_YUYV_640X480_16FPS=y", cores3_cfg)
+        self.assertNotIn("CONFIG_MUSE_PHOTO_NOTES=y", cores3_cfg)
 
         lite_cfg = (ROOT / "devices" / "sdkconfig.muse-m5stack-cores3lite").read_text()
         self.assertNotIn("CONFIG_MUSE_CORES3_CAMERA=y", lite_cfg)
@@ -304,6 +152,15 @@ int main(void) {
         self.assertIn("config MUSE_CAMERA_COUNTDOWN_MS", kconfig)
         self.assertIn("range 100 3000", kconfig)
         self.assertIn("default 300", kconfig)
+        photo_notes_kconfig = kconfig[kconfig.index("config MUSE_PHOTO_NOTES"):kconfig.index("config MUSE_P4_CSI_CAMERA")]
+        self.assertIn("depends on MUSE_WATCHER_CAMERA && MUSE_HATCH", photo_notes_kconfig)
+        self.assertNotIn("MUSE_CORES3_CAMERA", photo_notes_kconfig)
+
+        photo_note_c = (MUSE / "muse_photo_note.c").read_text()
+        self.assertNotIn("CONFIG_MUSE_CORES3_CAMERA", photo_note_c)
+
+        ble_c = (MUSE / "muse_ble.c").read_text()
+        self.assertNotIn("camera.photo_notes", ble_c)
 
         cmake = (MUSE / "CMakeLists.txt").read_text()
         self.assertIn("boards/cores3_camera.c", cmake)
@@ -969,6 +826,12 @@ int main(void) {
     send("camera.countdown_ms=300", MUSE_LINE_WIRED);
     assert(strcmp(s_last, "camera.countdown_ms: error: countdown not saved") == 0);
     assert(s_countdown_ms == 3000);
+
+    /* camera.photo_notes serial/BLE command has been removed */
+    send("camera.photo_notes=on", MUSE_LINE_WIRED);
+    assert(strcmp(s_last, "camera.photo_notes: error: unknown command or bad value") == 0);
+    send("camera.photo_notes=off", MUSE_LINE_WIRELESS);
+    assert(strcmp(s_last, "camera.photo_notes: error: unknown command or bad value") == 0);
 
     printf("ok\n");
     return 0;

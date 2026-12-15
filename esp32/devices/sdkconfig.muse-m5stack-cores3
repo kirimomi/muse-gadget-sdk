@@ -89,7 +89,7 @@ CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
 CONFIG_PM_PROFILING=y
 
-# Built-in GC0308 camera over 8-bit DVP for camera.capture and Photo with voice notes.
+# Built-in GC0308 camera over 8-bit DVP for camera.capture.
 # CoreS3 has Quad PSRAM (80 MHz) shared with XIP code/rodata, stacks, Wi-Fi/BLE and LVGL,
 # and a fixed 20 MHz oscillator on the GC0308 module. At VGA (640x480 YUYV 16 fps, ~10 MB/s
 # active), the internal DMA bounce half-buffer (~1.4 ms) overruns under Quad PSRAM bus

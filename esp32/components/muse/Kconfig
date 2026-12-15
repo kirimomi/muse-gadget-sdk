@@ -487,7 +487,7 @@ menu "Muse"
 
     config MUSE_PHOTO_NOTES
         bool "Photo with voice notes"
-        depends on (MUSE_WATCHER_CAMERA || MUSE_CORES3_CAMERA) && MUSE_HATCH
+        depends on MUSE_WATCHER_CAMERA && MUSE_HATCH
         default y
         help
             Adds "Photo with voice notes" to Settings, off until the person
