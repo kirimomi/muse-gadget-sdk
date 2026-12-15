@@ -51,6 +51,7 @@
 
 #define MUSE_MIC_GAIN_MAX 36      /* dB; ES7210 PGA, applied in 3 dB steps */
 #define MUSE_MIC_GAIN_TUNED 30    /* dB; the default Settings gain, the boards' tuned capture gain */
+#define MUSE_AUTO_POWER_OFF_MAX_S 3600 /* 60 min; 0 = Never (default) */
 
 typedef enum {
     MUSE_SETTING_VOLUME,
@@ -122,6 +123,27 @@ bool muse_settings_speaker_on(void);    /* off: replies are shown, not played */
 int muse_settings_mic_gain(void);       /* dB, 0..MUSE_MIC_GAIN_MAX */
 int muse_settings_brightness(void);     /* 10..100 */
 int muse_settings_sleep_s(void);        /* 0 = never */
+int muse_settings_auto_power_off_s(void); /* 0 = never (default) */
+/* Whether an auto power-off timeout (0 = Never) is selectable alongside screen
+ * timeout sleep_s (0 = Never): Never is always allowed; when screen timeout is
+ * enabled, auto power-off must be strictly longer so the screen sleeps first. */
+static inline bool muse_auto_power_off_allowed(int auto_off_s, int sleep_s)
+{
+    return auto_off_s == 0 || sleep_s <= 0 || auto_off_s > sleep_s;
+}
+/* Effective screen sleep timeout (seconds; 0 = never) given stored sleep_s and
+ * auto_off_s. Guarantees screen sleep runs before auto power-off whenever both
+ * are enabled, even if sleep_s was later raised above auto_off_s. */
+static inline int muse_effective_sleep_s(int sleep_s, int auto_off_s)
+{
+    if (sleep_s <= 0) {
+        return 0;
+    }
+    if (auto_off_s > 0 && sleep_s >= auto_off_s) {
+        return auto_off_s > 1 ? auto_off_s / 2 : 0;
+    }
+    return sleep_s;
+}
 #if CONFIG_MUSE_MOTION_GESTURES
 bool muse_settings_lift_wake(void);
 bool muse_settings_face_down_quiet(void);
@@ -206,6 +228,7 @@ int muse_settings_saved_speaker_volume(void);
 void muse_settings_set_mic_gain(int db);
 void muse_settings_set_brightness(int pct);
 void muse_settings_set_sleep_s(int secs);
+void muse_settings_set_auto_power_off_s(int secs);
 void muse_settings_set_sleep_when_charged(bool always);
 void muse_settings_set_sleep_wifi_off(bool off);
 void muse_settings_set_sleep_audio_off(bool off);

@@ -463,6 +463,7 @@ static void power_off(void)
     muse_voice_cancel_shutdown();
     muse_state_set_mode(MUSE_MODE_IDLE);
     muse_state_set_caption("Couldn't power off");
+    muse_state_poke();
 }
 
 static void restart(void)
@@ -551,10 +552,13 @@ static void aux_button(bool pressed, bool edge)
 #endif
         if (swallow) {
             set_asleep(false, muse_board->aux_button);
-        } else if (sleep_in) {
-            sleep_in = 0;
-            swallow = true;
-            toggle_phone_setup();
+        } else {
+            muse_state_poke();
+            if (sleep_in) {
+                sleep_in = 0;
+                swallow = true;
+                toggle_phone_setup();
+            }
         }
         return;
     }
@@ -1032,31 +1036,50 @@ static void watcher_buttons(unsigned ev)
 }
 #endif
 
-/* A pairing prompt wakes the screen and keeps it on; otherwise idle sleeps. */
+static int64_t s_auto_off_busy_us;
+static bool s_auto_off_busy_valid;
+
+/* A pairing prompt wakes the screen and keeps it on; otherwise idle sleeps,
+ * and when auto power-off is enabled, continued inactivity powers off. */
 static void check_sleep(void)
 {
+    int64_t now = esp_timer_get_time();
     muse_ble_status_t ble;
     muse_ble_status(&ble);
     bool confirm = muse_link_state() == MUSE_LINK_CONFIRM;
     announce_confirm(confirm);
     bool prompt = ble.passkey || confirm;
     if (prompt) {
+        s_auto_off_busy_us = now;
+        s_auto_off_busy_valid = true;
         set_asleep(false, "pairing");
         return;
     }
-    if (muse_voice_in_call()) return;
+    if (muse_voice_in_call()) {
+        s_auto_off_busy_us = now;
+        s_auto_off_busy_valid = true;
+        return;
+    }
     /* On USB the screen times out as on battery (no
      * USB keep-alive); only Sleep when charged: Never holds a lit
      * one, below. The mic captures for someone: the ring stays in sight. */
-    if (muse_mic_ring_on()) return;
+    if (muse_mic_ring_on()) {
+        s_auto_off_busy_us = now;
+        s_auto_off_busy_valid = true;
+        return;
+    }
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     /* A vibration pattern plays: it vetoes sleep until it ends. */
-    if (mg_ble_haptic_busy()) return;
+    if (mg_ble_haptic_busy()) {
+        s_auto_off_busy_us = now;
+        s_auto_off_busy_valid = true;
+        return;
+    }
 #endif
-    int after = muse_settings_sleep_s();
+    int auto_off = muse_settings_auto_power_off_s();
+    int after = muse_effective_sleep_s(muse_settings_sleep_s(), auto_off);
     float mode_t;
     muse_mode_t mode = muse_state_mode(&mode_t);
-    int64_t now = esp_timer_get_time();
     /* A turn the gadget started (its talk press) keeps the panel lit
      * through thinking and responding until it's done (idle, or error), and
      * the timer starts again from there. A phone's turn alone (its
@@ -1075,13 +1098,70 @@ static void check_sleep(void)
     bool turn = mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING;
     if ((turn && muse_state_own_turn()) || muse_voice_reply_holds_panel() || muse_input_charged_hold()) {
         held_seen_us = now;
+        s_auto_off_busy_us = now;
+        s_auto_off_busy_valid = true;
         return;
     }
     bool rested = !held_seen_us || now - held_seen_us > (int64_t)after * 1000000;
     if (after && !muse_state_asleep() && (mode == MUSE_MODE_IDLE || turn) && rested
         && muse_state_idle_secs() > after) {
         set_asleep(true, "auto-sleep");
+        return;   /* screen sleeps first before auto power-off is evaluated */
     }
+    if (!auto_off || !muse_board->power_off) {
+        return;
+    }
+    if (turn || s_talk_down || NOTE_TOGGLED() || muse_voice_notes_waiting() || muse_local_press_prompting()) {
+        s_auto_off_busy_us = now;
+        s_auto_off_busy_valid = true;
+        return;
+    }
+    if (mode != MUSE_MODE_IDLE) {
+        return;
+    }
+    if (after && !muse_state_asleep()) {
+        return;   /* screen timeout is active: sleep the screen first */
+    }
+    bool off_rested = !s_auto_off_busy_valid || now - s_auto_off_busy_us > (int64_t)auto_off * 1000000;
+    if (!off_rested || muse_state_idle_secs() <= auto_off) {
+        return;
+    }
+    muse_power_t p = muse_state_power();
+    if (!muse_power_off_ok(muse_board->power_off_battery_only, &p)) {
+        return;
+    }
+    ESP_LOGI(TAG, "auto power-off after %d s idle", auto_off);
+    power_off();
+    /* Only reached if power_off() failed: wait another full interval before retrying. */
+    s_auto_off_busy_us = esp_timer_get_time();
+    s_auto_off_busy_valid = true;
+}
+
+/* Remaining ms until auto power-off may fire while paused in wait_buttons(); -1 if inactive. */
+static int32_t auto_power_off_due_ms(void)
+{
+    int auto_off = muse_settings_auto_power_off_s();
+    if (!auto_off || !muse_board->power_off) {
+        return -1;
+    }
+    muse_power_t p = muse_state_power();
+    if (!muse_power_off_ok(muse_board->power_off_battery_only, &p)) {
+        return -1;
+    }
+    float rem_s = (float)auto_off - muse_state_idle_secs();
+    if (s_auto_off_busy_valid) {
+        float busy_rem_s = (float)auto_off - (float)(esp_timer_get_time() - s_auto_off_busy_us) / 1e6f;
+        if (busy_rem_s > rem_s) {
+            rem_s = busy_rem_s;
+        }
+    }
+    if (rem_s <= 0.0f) {
+        return SLEEP_CHECK_MS;
+    }
+    if (rem_s > (float)(INT32_MAX / 1000)) {
+        return INT32_MAX;
+    }
+    return (int32_t)(rem_s * 1000.0f) + SLEEP_CHECK_MS;
 }
 
 static void set_cpu_low(bool low)
@@ -1740,6 +1820,7 @@ static void input_task(void *arg)
          * takes the press for itself (a vibration test, the video view). */
         link_user_keys(ev);
         if (atomic_exchange(&s_user_touch, false)) {
+            muse_state_poke();
             link_user("touch");
         }
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
@@ -1898,6 +1979,10 @@ static void input_task(void *arg)
             int32_t due_ms = bench_hold_due_ms();   /* a queued bench hold starts on time too */
             if (due_ms >= 0 && due_ms < wait_ms) {
                 wait_ms = due_ms > 0 ? due_ms : 1;
+            }
+            int32_t off_ms = auto_power_off_due_ms();
+            if (off_ms >= 0 && off_ms < wait_ms) {
+                wait_ms = off_ms > 0 ? off_ms : 1;
             }
             muse_board->wait_buttons(wait_ms);
         } else {

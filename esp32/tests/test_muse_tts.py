@@ -3081,6 +3081,7 @@ typedef int esp_err_t;
 #define MUSE_VM_MAX 63
 #define MUSE_TOKEN_MAX 1023
 #define MUSE_MIC_GAIN_MAX 36
+#define MUSE_AUTO_POWER_OFF_MAX_S 3600
 #define MUSE_TTS_GAIN_MIN 0
 #define MUSE_TTS_GAIN_MAX 12
 #define MUSE_TTS_GAIN_DEFAULT 6
@@ -3130,6 +3131,7 @@ static bool muse_settings_speaker_on(void) { return true; }
 static int muse_settings_mic_gain(void) { return 30; }
 static int muse_settings_brightness(void) { return 100; }
 static int muse_settings_sleep_s(void) { return 120; }
+static int muse_settings_auto_power_off_s(void) { return 0; }
 static void muse_settings_set_wifi_on(bool on) { (void)on; }
 static void muse_settings_set_wifi(const char *s, const char *p) { (void)s; (void)p; }
 static void muse_wifi_forget(const char *s) { (void)s; }
@@ -3143,6 +3145,7 @@ static void muse_settings_set_speaker_on_by(int v, int by) { (void)v; (void)by; 
 static void muse_settings_set_mic_gain(int v) { (void)v; }
 static void muse_settings_set_brightness(int v) { (void)v; }
 static void muse_settings_set_sleep_s(int v) { (void)v; }
+static void muse_settings_set_auto_power_off_s(int v) { (void)v; }
 
 typedef enum {
     MUSE_TTS_PROVIDER_GEMINI = 0,

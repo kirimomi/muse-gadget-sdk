@@ -516,6 +516,15 @@ class StopWatchPTT(unittest.TestCase):
         self.run_case('voice', 70, board=0)
         self.run_case('voice', 70, realtime=0)
 
+    def test_auto_power_off_triggers_after_idle_and_respects_activity(self):
+        self.run_case('input', 33)
+        self.run_case('input', 33, board=0)
+        self.run_case('input', 33, realtime=0)
+
+    def test_auto_power_off_persists_in_nvs_and_policy(self):
+        for board, realtime in ((1, 1), (0, 1)):
+            self.run_case('settings', 4, board=board, realtime=realtime)
+
     def test_dark_panel_hold_talks_from_the_press(self):
         # A held talk key talks from a dark panel, with one press: 400 ms
         # held talks, 150 ms only wakes, and the resting codecs' slow first read

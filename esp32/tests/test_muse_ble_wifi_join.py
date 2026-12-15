@@ -47,6 +47,7 @@ typedef int esp_err_t;
 #define MUSE_PASS_MAX 64
 #define MUSE_TOKEN_MAX 1023
 #define MUSE_MIC_GAIN_MAX 36
+#define MUSE_AUTO_POWER_OFF_MAX_S 3600
 #define MUSE_VOL_BY_PHONE 1
 #define MUSE_BIG_CAPS 0
 #define ESP_LOGI(tag, fmt, ...) ((void)(tag), (void)snprintf(NULL, 0, fmt, __VA_ARGS__))
@@ -86,6 +87,7 @@ static void muse_settings_set_speaker_on_by(int v, int by) { (void)v; (void)by; 
 static void muse_settings_set_mic_gain(int v) { (void)v; }
 static void muse_settings_set_brightness(int v) { (void)v; }
 static void muse_settings_set_sleep_s(int v) { (void)v; }
+static void muse_settings_set_auto_power_off_s(int v) { (void)v; }
 """
 
 DRIVER = r"""

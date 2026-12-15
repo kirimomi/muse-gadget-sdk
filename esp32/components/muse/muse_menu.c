@@ -82,6 +82,7 @@ typedef enum {
     ITEM_WAKE,
 #endif
     ITEM_SLEEP,
+    ITEM_AUTO_OFF,
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     ITEM_TEXT,
 #endif
@@ -115,6 +116,7 @@ static const char *const ITEM_NAMES[ITEM_COUNT] = {
     [ITEM_WAKE] = "Wake word",
 #endif
     [ITEM_SLEEP] = "Auto-sleep",
+    [ITEM_AUTO_OFF] = "Auto-off",
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     [ITEM_TEXT] = "Text size",
 #endif
@@ -148,6 +150,7 @@ static const char *const ITEM_ACTIONS[ITEM_COUNT] = {
     [ITEM_WAKE] = "Toggle",
 #endif
     [ITEM_SLEEP] = "Change",
+    [ITEM_AUTO_OFF] = "Change",
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     [ITEM_TEXT] = "Change",
 #endif
@@ -177,6 +180,8 @@ static const int BRIGHT_STEPS[] = { 10, 25, 50, 75, 100 };
 static const int GAIN_STEPS[] = { 0, 6, 12, 18, 24, 30, 36 };
 static const int SLEEP_STEPS[] = { 0, 30, 60, 120, 300, 600 };
 static const char *const SLEEP_NAMES[] = { "Never", "30 s", "1 min", "2 min", "5 min", "10 min" };
+static const int AUTO_OFF_STEPS[] = { 0, 300, 600, 1800, 3600 };
+static const char *const AUTO_OFF_NAMES[] = { "Never", "5 min", "10 min", "30 min", "60 min" };
 #if CONFIG_MUSE_SMALL_FULL_REPLY
 static const char *const TEXT_NAMES[MUSE_TEXT_SIZES] = { "Extra small", "Small", "Medium", "Large", "Extra large" };
 #endif
@@ -300,6 +305,28 @@ static const char *sleep_name(int secs)
     return "Custom";
 }
 
+static const char *auto_off_name(int secs)
+{
+    for (int i = 0; i < COUNT(AUTO_OFF_STEPS); i++) {
+        if (AUTO_OFF_STEPS[i] == secs) {
+            return AUTO_OFF_NAMES[i];
+        }
+    }
+    return "Custom";
+}
+
+static int auto_off_step(int cur, int sleep_s, int direction)
+{
+    int next = cur;
+    for (int i = 0; i < COUNT(AUTO_OFF_STEPS); i++) {
+        next = value_step(AUTO_OFF_STEPS, COUNT(AUTO_OFF_STEPS), next, direction);
+        if (muse_auto_power_off_allowed(next, sleep_s)) {
+            return next;
+        }
+    }
+    return 0;
+}
+
 static void value_text(int item, char *buf, size_t n)
 {
     static const char *const WIFI_VALUES[] = { "Off", "Not set", "Joining", "On", "Failed", "Not found" };
@@ -326,6 +353,9 @@ static void value_text(int item, char *buf, size_t n)
 #endif
     case ITEM_SLEEP:
         strlcpy(buf, sleep_name(muse_settings_sleep_s()), n);
+        break;
+    case ITEM_AUTO_OFF:
+        strlcpy(buf, auto_off_name(muse_settings_auto_power_off_s()), n);
         break;
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     case ITEM_TEXT:
@@ -443,12 +473,14 @@ static void battery_text(char *buf, size_t n)
 /* A row the board offers: the call's only where a call works (muse_call_supported, as Settings and the home). */
 static bool item_shown(int i)
 {
+    if (i == ITEM_AUTO_OFF) {
+        return muse_board->power_off != NULL;
+    }
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     if (i == ITEM_CALL) {
         return muse_call_supported();
     }
 #endif
-    (void)i;
     return true;
 }
 
@@ -583,6 +615,10 @@ static void activate(int item, int direction)
 #endif
     case ITEM_SLEEP:
         muse_settings_set_sleep_s(value_step(SLEEP_STEPS, COUNT(SLEEP_STEPS), muse_settings_sleep_s(), direction));
+        break;
+    case ITEM_AUTO_OFF:
+        muse_settings_set_auto_power_off_s(
+            auto_off_step(muse_settings_auto_power_off_s(), muse_settings_sleep_s(), direction));
         break;
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     case ITEM_TEXT:

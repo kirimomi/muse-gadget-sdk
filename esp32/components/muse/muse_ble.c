@@ -116,7 +116,7 @@ static int build_status(char *out, size_t len)
 #if CONFIG_MUSE_CORES3_CAMERA
                     "\"camera_countdown_ms\":%d,"
 #endif
-                    "\"volume\":%d,\"speaker\":%s,\"mic_gain\":%d,\"brightness\":%d,\"sleep\":%d,\"last\":\"%s\"}",
+                    "\"volume\":%d,\"speaker\":%s,\"mic_gain\":%d,\"brightness\":%d,\"sleep\":%d,\"auto_power_off\":%d,\"last\":\"%s\"}",
                     s_name, esp_app_get_description()->version, p.battery_pct,
                     muse_settings_wifi_on() ? "true" : "false", wifi_state_name(w.state), ssid_e, w.ip, w.rssi,
                     host_e, vm_e, muse_settings_hatch_token_len() ? "true" : "false", muse_hatch_state_name(h.state),
@@ -132,7 +132,7 @@ static int build_status(char *out, size_t len)
 #endif
                     muse_settings_volume(), muse_settings_speaker_on() ? "true" : "false",
                     muse_settings_mic_gain(), muse_settings_brightness(),
-                    muse_settings_sleep_s(), last_e);
+                    muse_settings_sleep_s(), muse_settings_auto_power_off_s(), last_e);
 }
 
 static bool parse_int(const char *v, int lo, int hi, int *out)
@@ -363,6 +363,8 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         muse_settings_set_brightness(n);
     } else if (!strcmp(cmd, "sleep") && parse_int(v, 0, 3600, &n)) {
         muse_settings_set_sleep_s(n);
+    } else if (!strcmp(cmd, "auto_power_off") && parse_int(v, 0, MUSE_AUTO_POWER_OFF_MAX_S, &n)) {
+        muse_settings_set_auto_power_off_s(n);
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     } else if (!wireless && wg1200_card_prompt_command(cmd, v, &res)) {
         /* card.prompt=, card.prompt+= and card.prompt?: the USB console only */

@@ -342,6 +342,12 @@ static const char *const SLEEP_SHORT[] = { "Never", "10 s", "30 s", "1 min", "2 
 #define SLEEP_COUNT (int)(sizeof(SLEEP_CHOICES) / sizeof(SLEEP_CHOICES[0]))
 static lv_obj_t *s_sleep_checks[SLEEP_COUNT], *s_sleep_rows[SLEEP_COUNT];
 static int s_sleep_shown = -1;
+/* Auto power-off choices on the Display page (0 = Never, the default). */
+static const int AUTO_OFF_CHOICES[] = { 0, 300, 600, 1800, 3600 };
+static const char *const AUTO_OFF_NAMES[] = { "Never", "5 minutes", "10 minutes", "30 minutes", "60 minutes" };
+#define AUTO_OFF_COUNT (int)(sizeof(AUTO_OFF_CHOICES) / sizeof(AUTO_OFF_CHOICES[0]))
+static lv_obj_t *s_auto_off_checks[AUTO_OFF_COUNT], *s_auto_off_rows[AUTO_OFF_COUNT];
+static int s_auto_off_shown = -1, s_auto_off_sleep_shown = -1;
 /* Sleep when charged: Always, Never; only where the board knows when
  * it's charged (muse_board_t.charged). */
 static const char *const CHARGED_NAMES[] = { "Always", "Never" };
@@ -2446,6 +2452,29 @@ static void on_sleep_choice(lv_event_t *e)
 {
     int secs = SLEEP_CHOICES[(int)(intptr_t)lv_event_get_user_data(e)];
     muse_settings_set_sleep_s(secs);
+    if (muse_board->power_off) {
+        int cur_off = muse_settings_auto_power_off_s();
+        if (!muse_auto_power_off_allowed(cur_off, secs)) {
+            int next = 0;
+            for (int i = 0; i < AUTO_OFF_COUNT; i++) {
+                if (AUTO_OFF_CHOICES[i] > 0 && muse_auto_power_off_allowed(AUTO_OFF_CHOICES[i], secs)) {
+                    next = AUTO_OFF_CHOICES[i];
+                    break;
+                }
+            }
+            muse_settings_set_auto_power_off_s(next);
+        }
+    }
+    tick_sleep();
+}
+
+static void on_auto_off_choice(lv_event_t *e)
+{
+    int secs = AUTO_OFF_CHOICES[(int)(intptr_t)lv_event_get_user_data(e)];
+    if (!muse_auto_power_off_allowed(secs, muse_settings_sleep_s())) {
+        return;
+    }
+    muse_settings_set_auto_power_off_s(secs);
     tick_sleep();
 }
 
@@ -2488,6 +2517,9 @@ static void build_sleep_page(lv_obj_t *tile)
     lv_obj_t *list;
     s_sleep = page(tile, "Display", true, &list);
     s_sleep_shown = -1;
+    s_auto_off_shown = s_auto_off_sleep_shown = -1;
+    memset(s_auto_off_rows, 0, sizeof(s_auto_off_rows));
+    memset(s_auto_off_checks, 0, sizeof(s_auto_off_checks));
     s_sleep_wifi_sw = s_sleep_audio_sw = NULL;
     if (!muse_board->epaper) {
         s_bright_sl = slider(list, "Brightness", 10, 100, muse_settings_brightness(), &s_bright_val, on_bright);
@@ -2501,6 +2533,16 @@ static void build_sleep_page(lv_obj_t *tile)
         muse_theme_set_style_text_color(s_sleep_checks[i], lv_color_hex(COLOR_ACCENT), 0);
     }
     button(list, LV_SYMBOL_EYE_CLOSE "  Sleep now", COLOR_ACCENT, on_sleep_now, NULL);
+    if (muse_board->power_off) {
+        note(list, "Auto power-off");
+        for (int i = 0; i < AUTO_OFF_COUNT; i++) {
+            s_auto_off_rows[i] = row(list, NULL, AUTO_OFF_NAMES[i], &s_auto_off_checks[i], on_auto_off_choice,
+                                     (void *)(intptr_t)i);
+            muse_theme_set_style_text_color(s_auto_off_checks[i], lv_color_hex(COLOR_ACCENT), 0);
+            lv_obj_set_style_opa(s_auto_off_rows[i], LV_OPA_40, LV_STATE_DISABLED);
+        }
+        note(list, "Powers off after inactivity (no buttons, touch, or voice). Must be longer than Screen timeout.");
+    }
     s_chg_shown = -1;
     if (muse_board->charged != MUSE_CHARGED_NONE) {
         note(list, "Sleep when charged");
@@ -2554,6 +2596,24 @@ static void tick_sleep(void)
         }
     }
     s_sleep_shown = cur;
+    if (s_auto_off_rows[0]) {
+        int off = muse_settings_auto_power_off_s();
+        for (int i = 0; i < AUTO_OFF_COUNT; i++) {
+            bool allowed = muse_auto_power_off_allowed(AUTO_OFF_CHOICES[i], cur);
+            set_text(s_auto_off_checks[i], AUTO_OFF_CHOICES[i] == off ? LV_SYMBOL_OK : "");
+            if (allowed) {
+                lv_obj_remove_state(s_auto_off_rows[i], LV_STATE_DISABLED);
+            } else {
+                lv_obj_add_state(s_auto_off_rows[i], LV_STATE_DISABLED);
+            }
+            if (muse_board->epaper && (off != s_auto_off_shown || cur != s_auto_off_sleep_shown)) {
+                muse_theme_set_style_bg_color(s_auto_off_rows[i],
+                                          lv_color_hex(AUTO_OFF_CHOICES[i] == off ? COLOR_CARD_PRESSED : COLOR_CARD), 0);
+            }
+        }
+        s_auto_off_shown = off;
+        s_auto_off_sleep_shown = cur;
+    }
     if (s_sleep_wifi_sw) {
         bool off = muse_settings_sleep_wifi_off();
         if (off != lv_obj_has_state(s_sleep_wifi_sw, LV_STATE_CHECKED)) {

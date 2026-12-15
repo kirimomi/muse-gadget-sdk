@@ -32,6 +32,10 @@ static int gain_writes;
 static bool vol_saved, spk_saved;
 static uint8_t vol_value, spk_value;
 static int vol_writes;
+/* Auto power-off key (u16). */
+static bool auto_off_saved;
+static uint16_t auto_off_value;
+static int auto_off_writes;
 esp_err_t nvs_flash_init(void) { return ESP_OK; }
 esp_err_t nvs_flash_erase(void) { assert(!"must preserve existing NVS"); return ESP_FAIL; }
 esp_err_t nvs_open(const char *ns,nvs_open_mode_t mode,nvs_handle_t *h) {
@@ -52,7 +56,18 @@ esp_err_t nvs_erase_key(nvs_handle_t h,const char *key) {
     dev_saved=false; return ESP_OK;
 }
 void nvs_close(nvs_handle_t h) { assert(h==1); ++closes; }
-esp_err_t nvs_get_u16(nvs_handle_t h,const char *key,uint16_t *v) { (void)h;(void)key;(void)v;return ESP_FAIL; }
+esp_err_t nvs_get_u16(nvs_handle_t h,const char *key,uint16_t *v) {
+    assert(h==1);
+    if(!strcmp(key,MUSE_SETTINGS_KEY_AUTO_POWER_OFF_S) && auto_off_saved) { *v=auto_off_value; return ESP_OK; }
+    return ESP_FAIL;
+}
+esp_err_t nvs_set_u16(nvs_handle_t h,const char *key,uint16_t v) {
+    assert(h==1);
+    if(!strcmp(key,MUSE_SETTINGS_KEY_AUTO_POWER_OFF_S)) {
+        auto_off_saved=true; auto_off_value=v; ++auto_off_writes; return ESP_OK;
+    }
+    return ESP_OK;
+}
 esp_err_t nvs_get_str(nvs_handle_t h,const char *key,char *v,size_t *n) { (void)h;(void)key;(void)v;(void)n;return ESP_FAIL; }
 esp_err_t nvs_set_u8(nvs_handle_t h,const char *key,uint8_t v) {
     assert(h==1);
@@ -223,10 +238,49 @@ static int bench_volume(void) {
     assert(!strcmp(MUSE_VOL_USAGE, "vol=N (0-100, RAM only), vol=saved or vol?"));
     return 0;
 }
+static int auto_power_off(void) {
+    /* Default is 0 (disabled) on fresh NVS. */
+    auto_off_saved=false; auto_off_value=0; auto_off_writes=0;
+    assert(muse_settings_init()==ESP_OK);
+    assert(muse_settings_auto_power_off_s()==0 && !auto_off_saved && auto_off_writes==0);
+    /* Setting persists to NVS and survives reboot. */
+    int c0=commits;
+    muse_settings_set_auto_power_off_s(300);
+    assert(muse_settings_auto_power_off_s()==300 && auto_off_saved && auto_off_value==300);
+    assert(auto_off_writes==1 && commits==c0+1);
+    atomic_store(&s_auto_power_off_s, 0);   /* simulate fresh boot */
+    assert(muse_settings_init()==ESP_OK && muse_settings_auto_power_off_s()==300);
+    /* Clamping on setter and on load. */
+    muse_settings_set_auto_power_off_s(-10);
+    assert(muse_settings_auto_power_off_s()==0 && auto_off_value==0);
+    muse_settings_set_auto_power_off_s(9999);
+    assert(muse_settings_auto_power_off_s()==MUSE_AUTO_POWER_OFF_MAX_S && auto_off_value==MUSE_AUTO_POWER_OFF_MAX_S);
+    auto_off_value=9999; atomic_store(&s_auto_power_off_s, 0);
+    assert(muse_settings_init()==ESP_OK && muse_settings_auto_power_off_s()==MUSE_AUTO_POWER_OFF_MAX_S);
+    /* Fresh NVS after wipe returns to 0. */
+    auto_off_saved=false;
+    assert(muse_settings_init()==ESP_OK && muse_settings_auto_power_off_s()==0);
+    /* Policy helpers: selection guard & effective screen sleep ordering. */
+    assert(muse_auto_power_off_allowed(0, 0) && muse_auto_power_off_allowed(300, 0));
+    assert(muse_auto_power_off_allowed(0, 600));
+    assert(muse_auto_power_off_allowed(300, 120));
+    assert(!muse_auto_power_off_allowed(300, 300));
+    assert(!muse_auto_power_off_allowed(300, 600));
+    assert(muse_auto_power_off_allowed(600, 300));
+    assert(muse_auto_power_off_allowed(1800, 600));
+    assert(muse_effective_sleep_s(0, 300)==0);
+    assert(muse_effective_sleep_s(120, 0)==120);
+    assert(muse_effective_sleep_s(120, 300)==120);
+    assert(muse_effective_sleep_s(300, 300)==150);
+    assert(muse_effective_sleep_s(600, 300)==150);
+    assert(muse_effective_sleep_s(600, 600)==300);
+    return 0;
+}
 int main(int argc,char **argv) {
     assert(argc==2);
     if(!strcmp(argv[1],"2")) return migration();
     if(!strcmp(argv[1],"3")) return bench_volume();
+    if(!strcmp(argv[1],"4")) return auto_power_off();
     assert(muse_settings_init()==ESP_OK);
     assert(!muse_settings_voice_notes() && !saved && !commits);
     muse_settings_set_listener(changed);

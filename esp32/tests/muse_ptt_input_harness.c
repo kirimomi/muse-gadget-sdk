@@ -85,7 +85,10 @@ const char *esp_err_to_name(esp_err_t e) { (void)e; return "failed"; }
 bool muse_settings_ble_on(void) { return ble; }
 void muse_settings_set_ble_on(bool v) { ble=v; ++toggled; }
 void muse_ble_phone_setup(bool v) { muse_settings_set_ble_on(v); }
-int muse_settings_sleep_s(void) { return 120; }
+static int sleep_s = 120;
+int muse_settings_sleep_s(void) { return sleep_s; }
+static int auto_power_off_s;
+int muse_settings_auto_power_off_s(void) { return auto_power_off_s; }
 static bool sleep_when_charged = true;   /* Display > Sleep when charged: Always (true, the default) or Never */
 bool muse_settings_sleep_when_charged(void) { return sleep_when_charged; }
 static bool sleep_wifi_off = true;
@@ -127,6 +130,9 @@ static const muse_board_t display_board={.touch=true,.talk_button="boot",.power_
 /* No touch: the aux button opens the menu (the AIPI). */
 static const muse_board_t keys_board={.talk_button="bottom right",.aux_button="bottom left",.power_off=board_off,
     .mic_init=board_mic};
+static const muse_board_t no_poweroff_board={.touch=true,.talk_button="boot",.mic_init=board_mic};
+static const muse_board_t batt_only_board={.touch=true,.talk_button="boot",.power_off=board_off,
+    .power_off_battery_only=true,.mic_init=board_mic};
 const muse_board_t *muse_board=&board;
 static muse_power_t pw(bool usb, int pct, bool done) { return (muse_power_t){.usb=usb,.battery_pct=pct,.charge_done=done}; }
 static void reading(bool usb, int pct, bool done) { muse_power_t p=pw(usb,pct,done); note_power(&p,true); }
@@ -142,7 +148,8 @@ uint32_t muse_voice_quiet_ms(void) { return 0; }
 const char *muse_voice_where(uint32_t *ms) { if (ms) *ms = 0; return "idle"; }
 bool muse_link_confirm_dismiss(void) { return false; }
 void muse_touch_poll(void) {}
-bool muse_voice_notes_waiting(void) { return false; }
+static bool notes_waiting;
+bool muse_voice_notes_waiting(void) { return notes_waiting; }
 static bool wifi_napping;
 static int wifi_nap_calls;
 void muse_wifi_nap(bool nap) { wifi_napping = nap; ++wifi_nap_calls; }
@@ -449,6 +456,83 @@ int main(int argc,char **argv) {
         /* Waking screen clears s_nap_now and wakes Wi-Fi. */
         asleep=false; s_cpu_low=false;
         assert(!update_wifi_nap(t, false) && !wifi_napping && !s_nap_now && wifi_nap_calls==4);
+    } else if(scenario==33) {
+        /* Auto power-off: disabled by default, triggers existing power_off() after
+         * inactivity, ensures screen sleep runs first when enabled, and respects
+         * voice/call/mic/notes/charged/button activity. */
+        clock_us=1000000000; sleep_s=120; auto_power_off_s=0;
+        asleep=true; mode=MUSE_MODE_IDLE; own_turn=false; idle_s=10000;
+        powered_off=0; shutdown=0;
+        check_sleep(); assert(powered_off==0);   /* disabled (default): never powers off */
+
+        /* Normal: sleep_s=120, auto_power_off_s=300. Screen sleeps at >120 s, powers off at >300 s. */
+        auto_power_off_s=300; asleep=false; idle_s=121;
+        check_sleep(); assert(asleep && powered_off==0);
+        idle_s=300; check_sleep(); assert(powered_off==0);   /* boundary: <= 300 */
+        idle_s=301; check_sleep(); assert(powered_off==1 && shutdown==1);
+        /* Failed power_off() does not tight-loop on the next tick. */
+        check_sleep(); assert(powered_off==1);
+        clock_us += 301000000LL;   /* full interval elapsed again */
+        shutdown=0;
+        check_sleep(); assert(powered_off==2 && shutdown==1);
+
+        /* Screen timeout > auto power-off (e.g. StickS3 Auto-sleep=10 min, Auto-off=5 min):
+         * effective screen sleep runs FIRST (at 150 s), then power-off at 300 s. */
+        clock_us += 400000000LL;
+        sleep_s=600; auto_power_off_s=300; asleep=false; slept=0; shutdown=0;
+        idle_s=149; check_sleep(); assert(!asleep && powered_off==2);
+        idle_s=151; check_sleep(); assert(asleep && slept==1 && powered_off==2);
+        idle_s=299; check_sleep(); assert(powered_off==2);
+        idle_s=301; check_sleep(); assert(powered_off==3 && shutdown==1);
+
+        /* Even if idle jumps past both thresholds while screen is still lit, screen sleeps first. */
+        clock_us += 400000000LL;
+        sleep_s=120; auto_power_off_s=300; asleep=false; shutdown=0; idle_s=500;
+        check_sleep(); assert(asleep && powered_off==3);
+        check_sleep(); assert(powered_off==4 && shutdown==1);
+
+        /* Screen timeout disabled (sleep_s=0): auto power-off still works while lit. */
+        clock_us += 400000000LL;
+        sleep_s=0; auto_power_off_s=300; asleep=false; shutdown=0; idle_s=301;
+        check_sleep(); assert(powered_off==5 && shutdown==1);
+
+        /* Activity blockers: call, mic capture, active turn, reply audio, queued voice notes,
+         * held talk button, and Sleep-when-charged hold all prevent auto power-off and
+         * require a full auto_power_off_s after ending. */
+        clock_us += 400000000LL;
+        sleep_s=120; auto_power_off_s=300; asleep=true; idle_s=500; shutdown=0;
+        call=true; check_sleep(); assert(powered_off==5); call=false;
+        check_sleep(); assert(powered_off==5);   /* just ended call: must wait full 300 s */
+        clock_us += 301000000LL;
+        muse_mic_ring_set(true); check_sleep(); assert(powered_off==5); muse_mic_ring_set(false);
+        check_sleep(); assert(powered_off==5);
+        clock_us += 301000000LL;
+        mode=MUSE_MODE_SPEAKING; check_sleep(); assert(powered_off==5); mode=MUSE_MODE_IDLE;
+        check_sleep(); assert(powered_off==5);
+        clock_us += 301000000LL;
+        reply_hold=true; check_sleep(); assert(powered_off==5); reply_hold=false;
+        check_sleep(); assert(powered_off==5);
+        clock_us += 301000000LL;
+        notes_waiting=true; check_sleep(); assert(powered_off==5); notes_waiting=false;
+        check_sleep(); assert(powered_off==5);
+        clock_us += 301000000LL;
+        s_talk_down=true; check_sleep(); assert(powered_off==5); s_talk_down=false;
+        check_sleep(); assert(powered_off==5);
+        clock_us += 301000000LL;
+        /* Board without power_off, and power_off_battery_only on USB: never powers off. */
+        muse_board=&no_poweroff_board; check_sleep(); assert(powered_off==5);
+        muse_board=&batt_only_board; on_battery=false; check_sleep(); assert(powered_off==5);
+        assert(auto_power_off_due_ms()==-1);
+        on_battery=true;
+        assert(auto_power_off_due_ms()==SLEEP_CHECK_MS);
+        idle_s=298; assert(auto_power_off_due_ms() >= 2000 && auto_power_off_due_ms() <= 2200);
+        idle_s=500;
+        check_sleep(); assert(powered_off==6 && shutdown==1);
+        /* Sleep when charged: Never on USB + charged blocks auto power-off too. */
+        clock_us += 400000000LL; shutdown=0;
+        muse_board=&done_board; on_battery=false; sleep_when_charged=false;
+        reading(false,50,false); reading(true,100,true); asleep=true;
+        check_sleep(); assert(muse_input_charged_hold() && powered_off==6);
     } else {
         fprintf(stderr, "unknown input scenario %d\n", scenario);
         return 2;

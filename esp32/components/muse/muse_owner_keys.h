@@ -35,6 +35,7 @@
 #define MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS "cam_cd_ms"
 #define MUSE_SETTINGS_KEY_SLEEP_WIFI_OFF "sleep_wifi"
 #define MUSE_SETTINGS_KEY_SLEEP_AUDIO_OFF "sleep_audio"
+#define MUSE_SETTINGS_KEY_AUTO_POWER_OFF_S "auto_off_s"
 #define MUSE_SETTINGS_KEY_PASSCODE "passcode"
 #define MUSE_SETTINGS_KEY_PASSCODE_SET "passcode_set"   /* 1 while the record has a passcode on */
 #define MUSE_SETTINGS_KEY_GEMINI_KEY "gemini_key"

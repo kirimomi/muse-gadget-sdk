@@ -161,6 +161,7 @@ static SemaphoreHandle_t s_lock;
 static atomic_bool s_voice_notes;
 static atomic_bool s_sleep_wifi_off = true;
 static atomic_bool s_sleep_audio_off = true;
+static atomic_uint s_auto_power_off_s;
 #if CONFIG_MUSE_MOTION_GESTURES
 static atomic_bool s_lift_wake, s_face_down_quiet;
 #endif
@@ -337,6 +338,11 @@ esp_err_t muse_settings_init(void)
     if (nvs_get_u8(s_nvs, MUSE_SETTINGS_KEY_SLEEP_AUDIO_OFF, &b) == ESP_OK) {
         atomic_store(&s_sleep_audio_off, b != 0);
     }
+    uint16_t auto_off_s = 0;
+    if (nvs_get_u16(s_nvs, MUSE_SETTINGS_KEY_AUTO_POWER_OFF_S, &auto_off_s) == ESP_OK) {
+        auto_off_s = (uint16_t)clampi(auto_off_s, 0, MUSE_AUTO_POWER_OFF_MAX_S);
+    }
+    atomic_store(&s_auto_power_off_s, auto_off_s);
     load_u8("talk", &s.talk);
     if (s.talk > MUSE_TALK_BUTTON) {
         s.talk = MUSE_TALK_BUTTON;
@@ -417,8 +423,9 @@ esp_err_t muse_settings_init(void)
     s.volume = clampi(s.volume, 0, 100);
     s.mic_gain = clampi(s.mic_gain, 0, MUSE_MIC_GAIN_MAX);
     s.brightness = clampi(s.brightness, 10, 100);
-    ESP_LOGI(TAG, "vol %d%s, mic %d dB, bright %d, sleep %ds, wifi %s (%s), ble %s, muse %s",
-             s.volume, s.speaker_on ? "" : " (speaker off)", s.mic_gain, s.brightness, s.sleep_s, s.wifi_on ? "on" : "off",
+    ESP_LOGI(TAG, "vol %d%s, mic %d dB, bright %d, sleep %ds, auto_off %us, wifi %s (%s), ble %s, muse %s",
+             s.volume, s.speaker_on ? "" : " (speaker off)", s.mic_gain, s.brightness, s.sleep_s,
+             (unsigned)atomic_load(&s_auto_power_off_s), s.wifi_on ? "on" : "off",
              "network saved by Link", s.ble_on ? "on" : "off", s.token[0] ? "token set" : "no token");
 #if CONFIG_MUSE_GEMINI_TTS
     ESP_LOGI(TAG, "tts provider %s (+%u dB); gemini: %s (%s, %s); cartesia: %s (%s, %s, idle %us); elevenlabs: %s (%s, %s)",
@@ -506,6 +513,7 @@ bool muse_settings_speaker_on(void) { return s.speaker_on; }
 int muse_settings_mic_gain(void) { return s.mic_gain; }
 int muse_settings_brightness(void) { return s.brightness; }
 int muse_settings_sleep_s(void) { return s.sleep_s; }
+int muse_settings_auto_power_off_s(void) { return (int)atomic_load(&s_auto_power_off_s); }
 bool muse_settings_sleep_when_charged(void) { return s.sleep_charged; }
 bool muse_settings_sleep_wifi_off(void) { return atomic_load(&s_sleep_wifi_off); }
 bool muse_settings_sleep_audio_off(void) { return atomic_load(&s_sleep_audio_off); }
@@ -763,6 +771,15 @@ void muse_settings_set_sleep_s(int secs)
     nvs_set_u16(s_nvs, "sleep_s", s.sleep_s);
     nvs_commit(s_nvs);
     notify(MUSE_SETTING_SLEEP);
+}
+
+/* Device-local (no protocol field), so no listener hears it. */
+void muse_settings_set_auto_power_off_s(int secs)
+{
+    uint16_t v = (uint16_t)clampi(secs, 0, MUSE_AUTO_POWER_OFF_MAX_S);
+    atomic_store(&s_auto_power_off_s, v);
+    nvs_set_u16(s_nvs, MUSE_SETTINGS_KEY_AUTO_POWER_OFF_S, v);
+    nvs_commit(s_nvs);
 }
 
 /* Device-local (no protocol field), so no listener hears it. */
