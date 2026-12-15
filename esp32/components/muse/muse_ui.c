@@ -161,6 +161,7 @@ static const char *TAG = "muse_ui";
 #define SETTINGS_TICK_S 0.25f
 #define MENU_IDLE_CLOSE_MS 30000   /* an idle menu closes after 30 s */
 #define STUCK_PRESS_MS 60000       /* a touch held this long stops counting as activity */
+#define TOUCH_SCROLL_LIMIT_PX 6    /* drag threshold before scrolling starts (LVGL default is 10 px) */
 
 /* Text on 128 px screens, as in the button menu (muse_menu.c). */
 #if LV_FONT_MONTSERRAT_12
@@ -2998,6 +2999,7 @@ static void build_overlays(void)
     lv_obj_add_event_cb(s_cover, on_cover_event, LV_EVENT_PRESS_LOST, NULL);
 
     if (s_indev) {
+        lv_indev_set_scroll_limit(s_indev, TOUCH_SCROLL_LIMIT_PX);
         lv_indev_add_event_cb(s_indev, on_any_press, LV_EVENT_PRESSED, s_indev);   /* its own indev: the point's */
         lv_indev_add_event_cb(s_indev, on_any_release, LV_EVENT_RELEASED, NULL);
         static const lv_event_code_t TAPS[] = { LV_EVENT_SHORT_CLICKED, LV_EVENT_CLICKED, LV_EVENT_LONG_PRESSED,
