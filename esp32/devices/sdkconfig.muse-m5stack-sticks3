@@ -69,3 +69,5 @@ CONFIG_PM_PROFILING=y
 
 # Replies fill the screen while Muse answers; Text size in the menu.
 CONFIG_MUSE_SMALL_FULL_REPLY=y
+CONFIG_MUSE_CJK_FONT=y
+CONFIG_MUSE_CJK_FONT_NOTO_JP=y
