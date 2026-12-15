@@ -2513,12 +2513,12 @@ static void build_sleep_page(lv_obj_t *tile)
                        : "Never keeps a lit screen on while USB is in and the battery is at 90% or more.");
     }
     note(list, "On USB the screen times out as on battery. Tap the screen, press a button or plug in USB to wake.");
-    if (muse_board->display_pause || !screen_only()) {
+    if (muse_board->display_pause || (!screen_only() && muse_board->codec_power)) {
         note(list, "When screen sleeps");
         if (muse_board->display_pause) {
             s_sleep_wifi_sw = switch_row(list, "Disconnect Wi-Fi", muse_settings_sleep_wifi_off(), on_sleep_wifi_sw);
         }
-        if (!screen_only()) {
+        if (!screen_only() && muse_board->codec_power) {
             s_sleep_audio_sw = switch_row(list, "Audio power off", muse_settings_sleep_audio_off(), on_sleep_audio_sw);
         }
     }

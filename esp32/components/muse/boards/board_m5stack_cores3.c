@@ -26,13 +26,10 @@
 #include "bsp/esp-bsp.h"    /* first: the BSP's display.h doesn't include esp_err.h itself */
 #include "bsp/display.h"
 #include "bsp/touch.h"
-#include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
-#include "esp_rom_gpio.h"
-#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -50,28 +47,20 @@
 /* CoreS3 AXP2101 audio rails (M5Unified Power_Class.inl / CoreS3 schematic):
  *   ALDO1 (0x90 bit 0, 0x92) = 1.8 V -> AW88298 speaker amp
  *   ALDO2 (0x90 bit 1, 0x93) = 3.3 V -> ES7210 dual mic codec
- * espressif/m5stack_core_s3 4.1.0 bsp_pmu_axp_2101_enable() ignores `enable`
- * (never clears LDO enable bits) and swaps ALDO1/ALDO2 enable bits between
- * SPEAKER and MIC, so codec_power() drives these rails via muse_pmu directly. */
+ * CoreS3 has no I2C isolator on ES7210 (powered by ALDO2), so audio rails
+ * stay powered on across sleep. init() ensures both rails are up at boot in
+ * case an earlier firmware left them off across reset (and to work around
+ * the BSP's ALDO1/ALDO2 enable bit swap). */
 #define AUDIO_RAILS         (MUSE_PMU_LDO_ALDO1 | MUSE_PMU_LDO_ALDO2)
 #define AUDIO_ALDO1_MV      1800
 #define AUDIO_ALDO2_MV      3300
-#define CODEC_MIN_OFF_US    50000   /* let bypass caps discharge for clean POR */
-#define CODEC_RAIL_UP_MS    10      /* wait for ALDO1/ALDO2 to settle before AW_RST high */
-#define CODEC_RESET_UP_MS   10      /* wait for AW88298/ES7210 I2C ready after reset */
+#define CODEC_RAIL_UP_MS    10      /* wait for ALDO1/ALDO2 to settle */
 
 static const char *TAG = "board";
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_touch_handle_t s_tp;
 static esp_codec_dev_handle_t s_spk, s_mic;
 static bool s_pmu;
-static bool s_codec_off;
-static bool s_i2s_parked;
-static int64_t s_codec_off_at;
-static const gpio_num_t s_i2s_pins[] = {
-    BSP_I2S_MCLK, BSP_I2S_SCLK, BSP_I2S_LCLK, BSP_I2S_DOUT, BSP_I2S_DSIN,
-};
-static gpio_io_config_t s_i2s_saved[5];
 
 static esp_err_t init(void)
 {
@@ -79,8 +68,7 @@ static esp_err_t init(void)
 #if CONFIG_MUSE_CORES3_CAMERA
     cores3_camera_register(bsp_i2c_get_handle());
 #endif
-    /* Only the PMU sees PWR: latch its edges for poll_buttons(). Leave its
-     * rails alone; the BSP owns them. */
+    /* Only the PMU sees PWR: latch its edges for poll_buttons(). */
     esp_err_t err = muse_pmu_init(bsp_i2c_get_handle(), true);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "PMU unavailable (%s): no talk button or battery status", esp_err_to_name(err));
@@ -90,6 +78,13 @@ static esp_err_t init(void)
     /* PWR talks: the 10 s hold-off back on, whatever a reset in a held talk
      * left (a 16 s shutdown cleared then stays off, the datasheet default). */
     (void)muse_pmu_set_key_shutdown(true);   /* logs if it can't */
+    if (muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1, AUDIO_ALDO1_MV) == ESP_OK &&
+        muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO2, AUDIO_ALDO2_MV) == ESP_OK &&
+        muse_pmu_set_ldo(AUDIO_RAILS, true) == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(CODEC_RAIL_UP_MS));
+    } else {
+        ESP_LOGW(TAG, "audio rails (ALDO1/ALDO2) boot-on failed");
+    }
     return ESP_OK;
 }
 
@@ -183,176 +178,6 @@ static void display_pause(bool pause)
     }
 }
 
-static void i2s_park(bool park)
-{
-    if (park == s_i2s_parked) {
-        return;
-    }
-    for (int i = 0; i < 5; i++) {
-        gpio_num_t pin = s_i2s_pins[i];
-        bool input = pin == BSP_I2S_DSIN;
-        if (park) {
-            gpio_get_io_config(pin, &s_i2s_saved[i]);
-            if (!input) {
-                gpio_set_level(pin, 0);
-            }
-            gpio_set_direction(pin, input ? GPIO_MODE_INPUT : GPIO_MODE_OUTPUT);
-            gpio_set_pull_mode(pin, GPIO_FLOATING);
-            continue;
-        }
-        const gpio_io_config_t *io = &s_i2s_saved[i];
-        gpio_set_pull_mode(pin, io->pu && io->pd ? GPIO_PULLUP_PULLDOWN
-                                : io->pu         ? GPIO_PULLUP_ONLY
-                                : io->pd         ? GPIO_PULLDOWN_ONLY
-                                                 : GPIO_FLOATING);
-        if (!input) {
-            gpio_set_direction(pin, io->ie ? GPIO_MODE_INPUT_OUTPUT : GPIO_MODE_OUTPUT);
-            esp_rom_gpio_connect_out_signal(pin, io->sig_out, false, false);
-        }
-    }
-    s_i2s_parked = park;
-}
-
-static void set_aw_rst(bool high)
-{
-    esp_io_expander_handle_t ioe = bsp_io_expander_init();
-    if (!ioe) {
-        ESP_LOGW(TAG, "IO expander unavailable for AW_RST");
-        return;
-    }
-    (void)esp_io_expander_set_dir(ioe, BSP_SPEAKER_EN, IO_EXPANDER_OUTPUT);
-    (void)esp_io_expander_set_level(ioe, BSP_SPEAKER_EN, high ? 1 : 0);
-}
-
-/* AW88298 loses its one-time aw88298_open() setup when ALDO1 is cut;
- * esp_codec_dev_open() only runs set_fs/enable/set_vol, so restore it here. */
-static void reinit_aw88298(void)
-{
-    static const struct { int reg, val; } regs[] = {
-        { 0x00, 0x55aa },   /* RESET */
-        { 0x04, 0x4040 },   /* SYSCTRL: I2SEN=1, AMPPD=0, PWDN=0 */
-        { 0x05, 0x0008 },   /* SYSCTRL2: RMSE=0, HAGCE=0, HDCCE=0, HMUTE=0 */
-        { 0x06, 0x3CC8 },   /* I2SCTRL: 16-bit BCK mode */
-        { 0x0C, 0x3064 },   /* HAGCCFG4: initial volume (applied again on open) */
-        { 0x61, 0x0673 },   /* BSTCTRL2: boost mode disabled */
-    };
-    bool ok = true;
-    for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
-        if (esp_codec_dev_write_reg(s_spk, regs[i].reg, regs[i].val) != ESP_CODEC_DEV_OK) {
-            ok = false;
-        }
-    }
-    if (!ok) {
-        ESP_LOGW(TAG, "AW88298 setup after power-up failed");
-    }
-}
-
-/* ES7210 loses its one-time es7210_open() setup (including MIC12/34 2.87 V
- * bias and HPF) when ALDO2 is cut; restore before esp_codec_dev_open(). */
-static void reinit_es7210(void)
-{
-    static const struct { int reg, val; } pre_mode[] = {
-        { 0x00, 0xff },   /* RESET */
-        { 0x00, 0x41 },
-        { 0x01, 0x3f },   /* CLOCK_OFF */
-        { 0x09, 0x30 },   /* TIME_CONTROL0 */
-        { 0x0A, 0x30 },   /* TIME_CONTROL1 */
-        { 0x23, 0x2a },   /* ADC12_HPF2 */
-        { 0x22, 0x0a },   /* ADC12_HPF1 */
-        { 0x20, 0x0a },   /* ADC34_HPF2 */
-        { 0x21, 0x2a },   /* ADC34_HPF1 */
-    };
-    static const struct { int reg, val; } post_mode[] = {
-        { 0x40, 0x43 },   /* ANALOG: vdda=3.3V, VMID 5k */
-        { 0x41, 0x70 },   /* MIC12_BIAS: 2.87V */
-        { 0x42, 0x70 },   /* MIC34_BIAS: 2.87V */
-        { 0x07, 0x20 },   /* OSR */
-        { 0x02, 0xc1 },   /* MAINCLK / DLL */
-    };
-    bool ok = true;
-    for (size_t i = 0; i < sizeof(pre_mode) / sizeof(pre_mode[0]); i++) {
-        if (esp_codec_dev_write_reg(s_mic, pre_mode[i].reg, pre_mode[i].val) != ESP_CODEC_DEV_OK) {
-            ok = false;
-        }
-    }
-    int mode = 0;
-    if (esp_codec_dev_read_reg(s_mic, 0x08, &mode) == ESP_CODEC_DEV_OK) {
-        if (esp_codec_dev_write_reg(s_mic, 0x08, mode & ~0x01) != ESP_CODEC_DEV_OK) {
-            ok = false;
-        }
-    } else {
-        ok = false;
-    }
-    for (size_t i = 0; i < sizeof(post_mode) / sizeof(post_mode[0]); i++) {
-        if (esp_codec_dev_write_reg(s_mic, post_mode[i].reg, post_mode[i].val) != ESP_CODEC_DEV_OK) {
-            ok = false;
-        }
-    }
-    if (!ok) {
-        ESP_LOGW(TAG, "ES7210 setup after power-up failed");
-    }
-}
-
-static void codec_power(bool on)
-{
-    if (!s_pmu) {
-        return;
-    }
-    if (!on) {
-        if (s_codec_off) {
-            return;
-        }
-        if (s_spk || s_mic) {
-            i2s_park(true);
-        }
-        set_aw_rst(false);
-        if (muse_pmu_set_ldo(AUDIO_RAILS, false) != ESP_OK) {
-            ESP_LOGW(TAG, "audio rails (ALDO1/ALDO2) off failed");
-        }
-        s_codec_off = true;
-        s_codec_off_at = esp_timer_get_time();
-        ESP_LOGI(TAG, "audio rails off (ALDO1/ALDO2)");
-        return;
-    }
-    /* Boot call (before audio_init creates s_spk/s_mic): ensure ALDO1 (1.8 V)
-     * and ALDO2 (3.3 V) are powered up cleanly even if a prior sleep left them
-     * off, working around the BSP's ALDO1/ALDO2 enable bit swap. */
-    if (!s_spk && !s_mic) {
-        if (muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1, AUDIO_ALDO1_MV) == ESP_OK &&
-            muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO2, AUDIO_ALDO2_MV) == ESP_OK &&
-            muse_pmu_set_ldo(AUDIO_RAILS, true) == ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(CODEC_RAIL_UP_MS));
-        }
-        s_codec_off = false;
-        return;
-    }
-    if (!s_codec_off) {
-        return;
-    }
-    int64_t off_us = esp_timer_get_time() - s_codec_off_at;
-    if (off_us < CODEC_MIN_OFF_US) {
-        vTaskDelay(pdMS_TO_TICKS((CODEC_MIN_OFF_US - off_us) / 1000 + 1));
-    }
-    if (muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO1, AUDIO_ALDO1_MV) != ESP_OK ||
-        muse_pmu_set_ldo_mv(MUSE_PMU_LDO_ALDO2, AUDIO_ALDO2_MV) != ESP_OK ||
-        muse_pmu_set_ldo(AUDIO_RAILS, true) != ESP_OK) {
-        ESP_LOGW(TAG, "audio rails (ALDO1/ALDO2) on failed");
-        return;
-    }
-    vTaskDelay(pdMS_TO_TICKS(CODEC_RAIL_UP_MS));
-    set_aw_rst(true);
-    vTaskDelay(pdMS_TO_TICKS(CODEC_RESET_UP_MS));
-    i2s_park(false);
-    if (s_spk) {
-        reinit_aw88298();
-    }
-    if (s_mic) {
-        reinit_es7210();
-    }
-    s_codec_off = false;
-    ESP_LOGI(TAG, "audio rails on (ALDO1/ALDO2)");
-}
-
 static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
 {
     /* Muse records two slots; the BSP's no-argument default is 22.05 kHz. */
@@ -384,15 +209,27 @@ static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
 static unsigned poll_buttons(void)
 {
     static unsigned tick;
+    static bool held;
+    static unsigned held_polls;
     if (!s_pmu || tick++ % PMU_KEY_EVERY) {
         return 0;
     }
     unsigned key = muse_pmu_poll_key();
     bool press = key & MUSE_PMU_KEY_PRESS, release = key & MUSE_PMU_KEY_RELEASE;
     /* A talk can outlast the PMU's hold-off: held, PWR mustn't power off.
-     * Both edges in one read leave PWR as it was (talk_button's order). */
+     * Both edges in one read leave PWR as it was (talk_button's order).
+     * Re-enable key shutdown after 20 s without a release (> MAX_SECS) so a
+     * lost release edge cannot leave 10 s hardware power-off disabled. */
     if (press != release) {
+        held = press;
+        held_polls = 0;
         (void)muse_pmu_set_key_shutdown(release);   /* logs if it can't */
+    } else if (press) {
+        held_polls = 0;
+    } else if (held && ++held_polls >= 1000) {      /* 1000 * 20 ms = 20 s */
+        held = false;
+        held_polls = 0;
+        (void)muse_pmu_set_key_shutdown(true);
     }
     return (press ? MUSE_BTN_TALK_PRESS : 0) | (release ? MUSE_BTN_TALK_RELEASE : 0);
 }
@@ -456,7 +293,6 @@ static const muse_board_t s_board = {
     .display_pause = display_pause,
     .safe_display_off = safe_display_off,
     .audio_init = audio_init,
-    .codec_power = codec_power,
     .mic_slot = -1,
     .set_mic_gain = set_mic_gain,
     .poll_buttons = poll_buttons,

@@ -208,6 +208,7 @@ bool muse_settings_haptics(void) { return false; }
 static bool sleep_wifi_off = true, sleep_audio_off = true;
 bool muse_settings_sleep_wifi_off(void) { return sleep_wifi_off; }
 bool muse_settings_sleep_audio_off(void) { return sleep_audio_off; }
+static void dummy_codec_power(bool on) { (void)on; }
 static muse_board_t voice_board;   /* no motor */
 const muse_board_t *muse_board = &voice_board;
 int muse_settings_volume(void) { return 20; }
@@ -1593,7 +1594,9 @@ int main(int argc,char **argv) {
     }
     if(scenario==70) {
         /* Display > When screen sleeps > Audio power off gates muse_audio_power(false)
-         * on rest while keeping muse_voice_resting() true so display_pause / WIFI_NAP still run. */
+         * on boards with codec_power while keeping muse_voice_resting() true so
+         * display_pause / WIFI_NAP still run. */
+        voice_board.codec_power = dummy_codec_power;
         audio_power_off_calls = audio_power_on_calls = 0;
         audio_power_last = true;
         sleep_audio_off = true;
@@ -1607,6 +1610,13 @@ int main(int argc,char **argv) {
         assert(muse_voice_resting() && audio_power_off_calls == 1 && audio_power_last);
         set_resting(false);
         assert(!muse_voice_resting() && audio_power_on_calls == 2 && audio_power_last);
+        /* Board without codec_power (e.g. CoreS3): software codec close still runs on rest
+         * even if stale NVS had sleep_audio_off=false, since the UI switch is hidden. */
+        voice_board.codec_power = NULL;
+        set_resting(true);
+        assert(muse_voice_resting() && audio_power_off_calls == 2 && !audio_power_last);
+        set_resting(false);
+        assert(!muse_voice_resting() && audio_power_on_calls == 3 && audio_power_last);
         free(s_pre);
         return 0;
     }

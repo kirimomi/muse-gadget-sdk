@@ -181,6 +181,7 @@ class CoreS3CameraTest(unittest.TestCase):
         self.assertIn("muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, true)", board)
         self.assertIn("muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, false)", board)
         self.assertIn("esp_lcd_panel_disp_sleep(s_panel, sleep)", board)
+        self.assertNotIn(".codec_power", board)
         self.assertNotIn("lvgl_port_stop", board)
         self.assertNotIn("bsp_display_start_with_config", board)
 
@@ -196,6 +197,7 @@ class CoreS3CameraTest(unittest.TestCase):
         self.assertIn("#if CONFIG_MUSE_CORES3_CAMERA\nstatic void on_cam_cd(", ui)
         self.assertIn("When screen sleeps", ui)
         self.assertIn("Disconnect Wi-Fi", ui)
+        self.assertIn("if (!screen_only() && muse_board->codec_power)", ui)
         self.assertIn("Audio power off", ui)
         self.assertIn("muse_settings_set_sleep_wifi_off", ui)
         self.assertIn("muse_settings_set_sleep_audio_off", ui)
@@ -1050,7 +1052,7 @@ const muse_board_t *muse_board_get(void);
 
 static struct lv_display { int unused; } s_fake_disp;
 static struct lv_indev { int unused; } s_fake_touch;
-static int s_fake_panel, s_fake_io, s_fake_tp, s_fake_bus, s_fake_spk, s_fake_mic, s_fake_ioe;
+static int s_fake_panel, s_fake_io, s_fake_tp, s_fake_bus, s_fake_spk, s_fake_mic;
 
 static char s_log[2048];
 static void rec(const char *ev)
@@ -1063,35 +1065,19 @@ static esp_err_t s_lock_ret = ESP_OK;
 static esp_err_t s_pmu_off_ret = ESP_OK;
 static esp_err_t s_ldo_ret = ESP_OK;
 static int s_last_lock_ms = -999;
-static int64_t s_now_us = 1000000;
-static struct { int level, mode, pull; uint32_t sig; } s_pins[48];
-static uint16_t s_aw_regs[0x62];
-static uint8_t s_es_regs[0x50];
-static int s_aw_writes, s_es_writes;
 
 const char *esp_err_to_name(esp_err_t err) { (void)err; return "err"; }
 esp_err_t bsp_i2c_init(void) { return ESP_OK; }
 i2c_master_bus_handle_t bsp_i2c_get_handle(void) { return &s_fake_bus; }
-esp_io_expander_handle_t bsp_io_expander_init(void) { return &s_fake_ioe; }
-esp_err_t esp_io_expander_set_dir(esp_io_expander_handle_t h, uint32_t pin, int dir)
-{
-    assert(h == &s_fake_ioe && pin == BSP_SPEAKER_EN && dir == IO_EXPANDER_OUTPUT);
-    return ESP_OK;
-}
-esp_err_t esp_io_expander_set_level(esp_io_expander_handle_t h, uint32_t pin, uint8_t level)
-{
-    assert(h == &s_fake_ioe && pin == BSP_SPEAKER_EN);
-    rec(level ? "aw_rst=1" : "aw_rst=0");
-    return ESP_OK;
-}
 void cores3_camera_register(i2c_master_bus_handle_t bus) { assert(bus == &s_fake_bus); }
 esp_err_t muse_pmu_init(i2c_master_bus_handle_t bus, bool latch_key) { assert(bus == &s_fake_bus && latch_key); return ESP_OK; }
 esp_err_t muse_pmu_set_key_shutdown(bool on) { (void)on; return ESP_OK; }
 esp_err_t muse_pmu_set_ldo(uint16_t mask, bool on)
 {
     assert(mask == (MUSE_PMU_LDO_ALDO1 | MUSE_PMU_LDO_ALDO2));
+    assert(on);
     if (s_ldo_ret != ESP_OK) return s_ldo_ret;
-    rec(on ? "ldo_on" : "ldo_off");
+    rec("ldo_on");
     return ESP_OK;
 }
 esp_err_t muse_pmu_set_ldo_mv(uint16_t ldo, int mv)
@@ -1111,52 +1097,11 @@ esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void) { return &s_fake_spk; 
 esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void) { return &s_fake_mic; }
 void esp_codec_dev_set_in_gain(esp_codec_dev_handle_t dev, float db) { (void)dev; (void)db; }
 void esp_codec_dev_close(esp_codec_dev_handle_t dev) { rec(dev == &s_fake_spk ? "spk_close" : "mic_close"); }
-int esp_codec_dev_write_reg(esp_codec_dev_handle_t dev, int reg, int val)
-{
-    if (dev == &s_fake_spk) {
-        assert(reg >= 0 && reg < 0x62);
-        s_aw_regs[reg] = (uint16_t)val;
-        s_aw_writes++;
-    } else if (dev == &s_fake_mic) {
-        assert(reg >= 0 && reg < 0x50);
-        s_es_regs[reg] = (uint8_t)val;
-        s_es_writes++;
-    } else {
-        assert(0);
-    }
-    return ESP_CODEC_DEV_OK;
-}
-int esp_codec_dev_read_reg(esp_codec_dev_handle_t dev, int reg, int *val)
-{
-    assert(dev == &s_fake_mic && reg == 0x08);
-    *val = s_es_regs[reg];
-    return ESP_CODEC_DEV_OK;
-}
-esp_err_t gpio_get_io_config(gpio_num_t pin, gpio_io_config_t *io)
-{
-    *io = (gpio_io_config_t){ .sig_out = s_pins[pin].sig, .ie = s_pins[pin].mode & 1, .oe = s_pins[pin].mode & 2 };
-    return ESP_OK;
-}
-esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level) { s_pins[pin].level = (int)level; return ESP_OK; }
-esp_err_t gpio_set_direction(gpio_num_t pin, gpio_mode_t mode)
-{
-    s_pins[pin].mode = mode;
-    if (mode & GPIO_MODE_OUTPUT) s_pins[pin].sig = 256;
-    return ESP_OK;
-}
-esp_err_t gpio_set_pull_mode(gpio_num_t pin, gpio_pull_mode_t pull) { s_pins[pin].pull = pull; return ESP_OK; }
-void esp_rom_gpio_connect_out_signal(gpio_num_t pin, uint32_t sig, bool inv, bool oen_inv)
-{
-    assert(!inv && !oen_inv && sig != 256);
-    s_pins[pin].sig = sig;
-}
-int64_t esp_timer_get_time(void) { return s_now_us; }
 void vTaskDelay(uint32_t ticks)
 {
     char buf[24];
     snprintf(buf, sizeof(buf), "wait%u", (unsigned)ticks);
     rec(buf);
-    s_now_us += (int64_t)ticks * 1000;
 }
 
 esp_err_t esp_lv_adapter_init(const esp_lv_adapter_config_t *cfg)
@@ -1223,14 +1168,25 @@ bool muse_lvgl_hold(muse_lvgl_holder_t who, bool hold)
 int main(void)
 {
     const muse_board_t *b = muse_board_get();
-    assert(b->panel_sleep && b->display_pause && b->display_lock && b->display_unlock && b->codec_power);
+    assert(b->panel_sleep && b->display_pause && b->display_lock && b->display_unlock);
+    assert(b->codec_power == NULL);   /* ES7210 shares I2C without isolation: never cut ALDO2 */
 
     /* Safe no-op before display_start / init. */
     b->panel_sleep(true);
-    b->codec_power(false);
     assert(s_log[0] == '\0');
 
+    /* Boot init ensures ALDO1=1800mV & ALDO2=3300mV are on before display/audio init. */
     assert(b->init() == ESP_OK);
+    assert(strcmp(s_log, "aldo1=1800,aldo2=3300,ldo_on,wait10") == 0);
+
+    /* Boot rail failure logs and still lets init() succeed. */
+    s_log[0] = '\0';
+    s_ldo_ret = ESP_FAIL;
+    assert(b->init() == ESP_OK);
+    assert(strcmp(s_log, "aldo1=1800,aldo2=3300") == 0);
+    s_ldo_ret = ESP_OK;
+
+    s_log[0] = '\0';
     lv_indev_t *touch = NULL;
     assert(b->display_start(&touch) == &s_fake_disp && touch == &s_fake_touch);
     assert(strcmp(s_log, "lv_init,disp_new,disp_on,reg_disp,tp_new,reg_tp,lv_start") == 0);
@@ -1248,59 +1204,8 @@ int main(void)
     b->panel_sleep(false);
     assert(strcmp(s_log, "lv_unlock,slpin,hold,release,slpout") == 0);
 
-    /* Boot codec_power(true) before audio_init powers ALDO1=1800mV & ALDO2=3300mV. */
-    s_log[0] = '\0';
-    b->codec_power(true);
-    assert(strcmp(s_log, "aldo1=1800,aldo2=3300,ldo_on,wait10") == 0);
-
-    const gpio_num_t outs[] = { BSP_I2S_MCLK, BSP_I2S_SCLK, BSP_I2S_LCLK, BSP_I2S_DOUT };
-    const uint32_t sigs[] = { 23, 24, 25, 26 };
-    for (int i = 0; i < 4; i++) {
-        s_pins[outs[i]].mode = GPIO_MODE_OUTPUT;
-        s_pins[outs[i]].sig = sigs[i];
-        s_pins[outs[i]].level = 1;
-    }
-    s_pins[BSP_I2S_DSIN].mode = GPIO_MODE_INPUT;
     esp_codec_dev_handle_t spk = NULL, mic = NULL;
     assert(b->audio_init(&spk, &mic) == ESP_OK);
-
-    /* Sleep: parks I2S outputs low, asserts AW_RST=0, cuts ALDO1/ALDO2; repeat is no-op. */
-    s_log[0] = '\0';
-    b->codec_power(false);
-    assert(strcmp(s_log, "aw_rst=0,ldo_off") == 0);
-    for (int i = 0; i < 4; i++) {
-        assert(s_pins[outs[i]].level == 0 && s_pins[outs[i]].mode == GPIO_MODE_OUTPUT &&
-               s_pins[outs[i]].sig == 256 && s_pins[outs[i]].pull == GPIO_FLOATING);
-    }
-    assert(s_pins[BSP_I2S_DSIN].mode == GPIO_MODE_INPUT && s_pins[BSP_I2S_DSIN].pull == GPIO_FLOATING);
-    b->codec_power(false);
-    assert(strcmp(s_log, "aw_rst=0,ldo_off") == 0);
-
-    /* Failed PMU enable keeps s_codec_off=true so the next wake retries. */
-    s_now_us += 20000;
-    s_log[0] = '\0';
-    s_ldo_ret = ESP_FAIL;
-    b->codec_power(true);
-    assert(strcmp(s_log, "wait31,aldo1=1800,aldo2=3300") == 0);
-    s_ldo_ret = ESP_OK;
-
-    /* Wake: enables ALDO1/ALDO2, releases AW_RST, restores I2S, re-initializes AW88298 & ES7210. */
-    s_log[0] = '\0';
-    s_aw_writes = s_es_writes = 0;
-    s_es_regs[0x08] = 0x05;   /* slave-mode bit0 must be cleared while keeping bits [7:1] */
-    b->codec_power(true);
-    assert(strcmp(s_log, "aldo1=1800,aldo2=3300,ldo_on,wait10,aw_rst=1,wait10") == 0);
-    for (int i = 0; i < 4; i++) {
-        assert(s_pins[outs[i]].sig == sigs[i] && s_pins[outs[i]].mode == GPIO_MODE_OUTPUT);
-    }
-    assert(s_aw_writes == 6 && s_aw_regs[0x00] == 0x55aa && s_aw_regs[0x04] == 0x4040 &&
-           s_aw_regs[0x05] == 0x0008 && s_aw_regs[0x06] == 0x3CC8 && s_aw_regs[0x61] == 0x0673);
-    assert(s_es_writes == 15 && s_es_regs[0x08] == 0x04 && s_es_regs[0x40] == 0x43 &&
-           s_es_regs[0x41] == 0x70 && s_es_regs[0x42] == 0x70 && s_es_regs[0x02] == 0xc1);
-    /* Already on -> no-op. */
-    s_log[0] = '\0';
-    b->codec_power(true);
-    assert(s_log[0] == '\0');
 
     /* Failed PMU power-off restores panel and LVGL so UI can report the error. */
     s_log[0] = '\0';
@@ -1316,14 +1221,11 @@ int main(void)
             "bsp/display.h",
             "bsp/esp-bsp.h",
             "bsp/touch.h",
-            "driver/gpio.h",
             "esp_check.h",
             "esp_heap_caps.h",
             "esp_lcd_panel_ops.h",
             "esp_log.h",
             "esp_lv_adapter.h",
-            "esp_rom_gpio.h",
-            "esp_timer.h",
             "freertos/FreeRTOS.h",
             "freertos/task.h",
             "muse_audio.h",

@@ -1350,7 +1350,7 @@ static void set_resting(bool rest)
         return;
     }
     s_resting = rest;
-    bool audio_off = rest && muse_settings_sleep_audio_off();
+    bool audio_off = rest && (!muse_board->codec_power || muse_settings_sleep_audio_off());
     if (audio_off) {
         AT("codecs off (rest)");
         muse_audio_power(false);

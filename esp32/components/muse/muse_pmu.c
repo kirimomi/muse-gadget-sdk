@@ -75,7 +75,8 @@ static const char *TAG = "muse_pmu";
 #define CFG_COMMANDS 0x03u
 
 static i2c_master_dev_handle_t s_dev;
-static bool s_16s_cleared;   /* REG10[2] was on, and the hold in progress cleared it */
+static bool s_16s_cleared;            /* REG10[2] was on, and the hold in progress cleared it */
+static bool s_key_shutdown_restore;   /* a key_shutdown(true) failed: retry on next PMU poll */
 
 static esp_err_t rd(uint8_t reg, uint8_t *val)
 {
@@ -256,10 +257,12 @@ esp_err_t muse_pmu_set_key_shutdown(bool on)
             s_16s_cleared = err16 == ESP_OK;
         }
     }
-    if (err != ESP_OK || err16 != ESP_OK) {
-        ESP_LOGW(TAG, "key shutdown %s: %s", on ? "on" : "off", esp_err_to_name(err != ESP_OK ? err : err16));
+    esp_err_t res = err != ESP_OK ? err : err16;
+    s_key_shutdown_restore = on && res != ESP_OK;
+    if (res != ESP_OK) {
+        ESP_LOGW(TAG, "key shutdown %s: %s", on ? "on" : "off", esp_err_to_name(res));
     }
-    return err != ESP_OK ? err : err16;
+    return res;
 }
 
 unsigned muse_pmu_poll_key(void)
@@ -270,6 +273,9 @@ unsigned muse_pmu_poll_key(void)
     }
     sts &= PKEY_ALL;
     if (!sts) {
+        if (s_key_shutdown_restore) {
+            (void)muse_pmu_set_key_shutdown(true);
+        }
         return 0;
     }
     wr(REG_INTSTS2, sts);   /* write-1-to-clear */

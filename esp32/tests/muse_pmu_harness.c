@@ -27,6 +27,7 @@
 #define COMMON_CFG 0x10
 #define PWROFF_EN 0x22
 #define IRQ_LEVEL 0x27
+#define INTSTS2 0x49
 #define LDO_ONOFF0 0x90
 #define LDO_ONOFF1 0x91
 #define ALDO1_VOL 0x92
@@ -286,6 +287,48 @@ static void ldo_voltage_registers(void)
     s_fail_write = -1;
 }
 
+/* A failed muse_pmu_set_key_shutdown(true) retries on the next healthy idle
+ * muse_pmu_poll_key(), skips retrying while I2C is failing, and is cancelled
+ * by a new press (set_key_shutdown(false)). */
+static void key_shutdown_restore_retries_on_poll(void)
+{
+    assert(muse_pmu_init(&s_bus, true) == ESP_OK);
+    s_regs[PWROFF_EN] = 0x06;
+    s_regs[COMMON_CFG] = 0x34;
+    s_regs[INTSTS2] = 0x00;
+
+    /* Hold disables both 10 s and 16 s shutdowns. */
+    assert(muse_pmu_set_key_shutdown(false) == ESP_OK);
+    assert(s_regs[PWROFF_EN] == 0x04 && s_regs[COMMON_CFG] == 0x30);
+
+    /* Release fails on REG_PWROFF_EN: retry stays armed. */
+    s_fail_write = PWROFF_EN;
+    assert(muse_pmu_set_key_shutdown(true) == ESP_ERR_TIMEOUT);
+    assert(s_regs[PWROFF_EN] == 0x04 && s_regs[COMMON_CFG] == 0x34);
+
+    /* While I2C is still failing on poll, no spurious writes happen. */
+    memset(s_writes, 0, sizeof(s_writes));
+    s_fail_read = INTSTS2;
+    assert(muse_pmu_poll_key() == 0 && total_writes() == 0);
+    s_fail_read = -1;
+    s_fail_write = -1;
+
+    /* First healthy idle poll restores REG_PWROFF_EN bit 1 once. */
+    assert(muse_pmu_poll_key() == 0);
+    assert(s_regs[PWROFF_EN] == 0x06 && s_writes[PWROFF_EN] == 1);
+    /* Subsequent idle polls do not write again. */
+    assert(muse_pmu_poll_key() == 0 && s_writes[PWROFF_EN] == 1);
+
+    /* A failed release followed by a new press cancels the pending restore. */
+    assert(muse_pmu_set_key_shutdown(false) == ESP_OK);
+    s_fail_write = PWROFF_EN;
+    assert(muse_pmu_set_key_shutdown(true) == ESP_ERR_TIMEOUT);
+    s_fail_write = -1;
+    assert(muse_pmu_set_key_shutdown(false) == ESP_OK);
+    memset(s_writes, 0, sizeof(s_writes));
+    assert(muse_pmu_poll_key() == 0 && s_regs[PWROFF_EN] == 0x04 && total_writes() == 0);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -298,6 +341,7 @@ int main(int argc, char **argv)
     case 5: sixteen_second_errors(); break;
     case 6: ldo_onoff_changes_only_selected_bits(); break;
     case 7: ldo_voltage_registers(); break;
+    case 8: key_shutdown_restore_retries_on_poll(); break;
     default: return 2;
     }
     return 0;

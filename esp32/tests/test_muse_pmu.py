@@ -91,6 +91,9 @@ class MusePmu(unittest.TestCase):
     def test_ldo_voltage_registers(self):
         self.run_case(7)
 
+    def test_key_shutdown_restore_retries_on_poll(self):
+        self.run_case(8)
+
 
 # Fakes for the boards' poll_buttons(): GPIO buttons and the PMU's latched key
 # edges, one queued per poll, and every muse_pmu_set_key_shutdown() call.
@@ -235,6 +238,13 @@ int main(void) {
     /* The PMU not answering doesn't stop the talk. */
     set_err = ESP_FAIL;
     assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS && calls == 5);
+    set_err = ESP_OK;
+    /* Lost release edge: 20 s without a release re-enables 10 s hardware power-off. */
+    shutdown_on = false;
+    for (int i = 0; i < 999; i++) assert(poll_pmu(0) == 0);
+    assert(calls == 5 && !shutdown_on);
+    assert(poll_pmu(0) == 0);
+    assert(calls == 6 && shutdown_on);
     return 0;
 }
 ''')
