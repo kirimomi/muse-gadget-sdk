@@ -77,6 +77,8 @@ static const unsigned char M14_W[95] = {4,4,6,10,9,12,10,3,5,5,6,8,3,5,3,5,9,5,8
 static const unsigned char M16_W[95] = {4,4,6,11,10,14,11,3,5,5,6,9,4,6,4,6,11,6,9,9,11,9,10,10,10,10,4,4,9,9,9,9,17,12,12,12,13,11,10,12,13,5,8,12,10,15,13,13,12,13,12,10,9,13,11,18,11,10,11,5,6,5,9,8,10,10,11,9,11,10,6,11,11,4,5,10,4,17,11,10,11,11,7,8,7,11,9,14,9,9,8,6,5,6,9};
 static const unsigned char M20_W[95] = {5,5,8,14,12,17,14,4,7,7,8,12,5,8,5,7,13,7,12,11,13,12,12,12,13,12,5,5,12,12,12,11,21,15,15,14,17,13,13,15,16,6,10,14,12,19,16,17,14,17,15,12,12,16,14,23,13,13,13,7,7,7,12,10,12,12,14,11,14,12,7,14,14,6,6,12,6,21,14,13,14,14,8,10,8,14,11,18,11,11,10,7,6,7,12};
 static const unsigned char M28_W[95] = {8,8,11,20,17,24,19,6,9,9,11,16,6,11,6,10,19,10,16,16,19,16,17,17,18,17,6,6,16,16,16,16,29,21,21,20,23,19,18,22,23,9,14,20,17,27,23,24,20,24,20,17,16,22,20,32,19,18,18,9,10,9,16,14,17,17,19,16,19,17,10,19,19,8,8,17,8,30,19,18,19,19,12,14,12,19,16,25,15,16,15,10,8,10,16};
+/* Noto Sans CJK JP Regular 16 px ASCII advances, ' ' to '~' (M is 13 px, CJK is 16 px). */
+static const unsigned char NOTO_JP_W[95] = {4,5,8,9,9,15,11,4,5,5,8,9,4,6,4,6,9,9,9,9,9,9,9,9,9,9,4,4,9,9,9,8,15,10,11,10,11,9,9,11,12,5,9,10,9,13,12,12,10,12,10,10,10,12,9,14,9,9,10,5,6,5,9,9,10,9,10,8,10,9,5,9,10,4,4,9,5,15,10,10,10,10,6,8,6,10,8,13,8,8,8,5,4,5,9};
 /* wide: glyphs past ASCII (CJK, accented letters) are in the font. */
 typedef struct { int line_h, glyph_w; const unsigned char *adv; bool wide; } lv_font_t;
 static const lv_font_t lv_font_unscii_8 = { 9, 8, NULL, false };
@@ -85,7 +87,11 @@ static const lv_font_t lv_font_montserrat_14 = { 16, 10, M14_W, false };
 static const lv_font_t lv_font_montserrat_16 = { 18, 11, M16_W, false };
 static const lv_font_t lv_font_montserrat_20 = { 22, 14, M20_W, false };
 static const lv_font_t lv_font_montserrat_28 = { 30, 19, M28_W, false };
+#if CONFIG_MUSE_CJK_FONT_NOTO_JP
+static const lv_font_t cjk_font = { 22, 16, NOTO_JP_W, true };   /* Noto Sans CJK JP primary (ASCII + 16 px CJK) */
+#else
 static const lv_font_t cjk_font = { 17, 16, NULL, true };   /* unscii-16 with the CJK fallback */
+#endif
 static const lv_font_t muse_font_latin_16 = { 16, 8, NULL, true };   /* Unifont's 8x16 */
 static const lv_font_t *caption_font(void) { return &cjk_font; }
 static int lv_font_get_line_height(const lv_font_t *f) { return f->line_h; }
@@ -545,7 +551,7 @@ def extract(source: str) -> str:
 
 @unittest.skipUnless(shutil.which(shlex.split(os.environ.get("CC", "cc"))[0]), "C compiler not available")
 class FullReplyTest(unittest.TestCase):
-    def run_harness(self, cjk: bool, latin: bool, spotpear: bool = False) -> None:
+    def run_harness(self, cjk: bool, latin: bool, spotpear: bool = False, noto_jp: bool = False) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp)
             (stage / "esp_err.h").write_text("#pragma once\ntypedef int esp_err_t;\n")
@@ -560,6 +566,7 @@ class FullReplyTest(unittest.TestCase):
                  "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                  "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
                  "-DCONFIG_MUSE_SMALL_FULL_REPLY=1", f"-DCONFIG_MUSE_CJK_FONT={int(cjk)}",
+                 f"-DCONFIG_MUSE_CJK_FONT_NOTO_JP={int(noto_jp)}",
                  f"-DCONFIG_MUSE_LATIN_FONT={int(latin)}",
                  f"-DCONFIG_MUSE_BOARD_SPOTPEAR_ESP32_AI_128={int(spotpear)}",
                  "-I", str(stage), "-I", str(MUSE), str(stage / "harness.c"),
@@ -578,6 +585,10 @@ class FullReplyTest(unittest.TestCase):
 
     def test_with_cjk_font(self) -> None:
         self.run_harness(cjk=True, latin=False)
+
+    def test_with_noto_jp_font(self) -> None:
+        """Proportional ASCII + 16 px CJK primary font (M is narrower than CJK)."""
+        self.run_harness(cjk=True, latin=False, noto_jp=True)
 
     def test_with_latin_font(self) -> None:
         self.run_harness(cjk=False, latin=True)

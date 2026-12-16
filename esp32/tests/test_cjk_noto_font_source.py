@@ -20,6 +20,7 @@ PATH."""
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +29,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tools" / "muse" / "gen_cjk_noto_font.sh"
+JP_SCRIPT = ROOT / "tools" / "muse" / "gen_cjk_noto_jp_font.sh"
+JP_FONT = ROOT / "components" / "muse" / "fonts" / "muse_font_cjk_noto_jp_16.c"
 
 # Each writes its -o file: curl a "font" that isn't the pinned one, npx a font.c.
 TAKE_OUT = '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
@@ -59,6 +62,38 @@ class NotoFontSourceTest(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn("SHA-256", p.stderr)
             self.assertEqual(font.read_bytes(), b"/* the checked-in font */\n")
+
+    def test_a_different_jp_download_leaves_the_font_as_it_was(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            (tree / "tools" / "muse").mkdir(parents=True)
+            shutil.copy(JP_SCRIPT, tree / "tools" / "muse" / JP_SCRIPT.name)
+            font = tree / "components" / "muse" / "fonts" / "muse_font_cjk_noto_jp_16.c"
+            font.parent.mkdir(parents=True)
+            font.write_bytes(b"/* the checked-in jp font */\n")
+            bin_dir = tree / "bin"
+            bin_dir.mkdir()
+            for name, body in (("curl", FAKE_CURL), ("npx", FAKE_NPX)):
+                (bin_dir / name).write_text(body)
+                (bin_dir / name).chmod(0o755)
+            p = subprocess.run(["sh", str(tree / "tools" / "muse" / JP_SCRIPT.name)], capture_output=True,
+                               text=True, env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": tmp},
+                               timeout=60)
+            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("SHA-256", p.stderr)
+            self.assertEqual(font.read_bytes(), b"/* the checked-in jp font */\n")
+
+    def test_noto_jp_font_has_ascii_and_compact_line_height(self) -> None:
+        src = JP_FONT.read_text(encoding="utf-8")
+        cps = {int(cp, 16) for cp in re.findall(r"/\* U\+([0-9A-F]+) ", src)}
+        missing_ascii = sorted(set(range(0x20, 0x7F)) - cps)
+        self.assertEqual(missing_ascii, [], "Noto JP primary font must include printable ASCII")
+        self.assertNotIn(0x3031, cps, "U+3031 inflates line_height to 31 px")
+        self.assertNotIn(0x3032, cps, "U+3032 inflates line_height to 31 px")
+        self.assertIn(0x4E00, cps, "U+4E00 must exist for cjk_cell_w() measurement")
+        lh = re.search(r"\.line_height\s*=\s*(\d+)", src)
+        self.assertIsNotNone(lh)
+        self.assertLessEqual(int(lh.group(1)), 22, f"line_height too tall: {lh.group(1)}")
 
 
 if __name__ == "__main__":

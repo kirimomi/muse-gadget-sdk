@@ -45,9 +45,9 @@ void muse_audio_set_volume(int volume);          /* 0..100 */
  * the effective volume changes; no-op on boards without a battery cap. */
 void muse_audio_refresh_volume(void);
 
-/* Effective speaker volume (0..100): clamped to battery_max_volume when
- * running without USB power on a board that sets a battery ceiling (> 0).
- * USB-powered operation keeps the full 0..100 range. */
+/* Effective speaker volume (0..100): clamped to battery_max_volume on a
+ * board that sets a ceiling (> 0), regardless of USB/battery power.
+ * USB-powered operation was also observed to cut out at 100% (#27). */
 static inline int muse_audio_effective_volume(int volume, int battery_max_volume, bool usb_powered)
 {
     if (volume < 0) {
@@ -55,7 +55,7 @@ static inline int muse_audio_effective_volume(int volume, int battery_max_volume
     } else if (volume > 100) {
         volume = 100;
     }
-    if (!usb_powered && battery_max_volume > 0 && volume > battery_max_volume) {
+    if (battery_max_volume > 0 && volume > battery_max_volume) {
         return battery_max_volume;
     }
     return volume;

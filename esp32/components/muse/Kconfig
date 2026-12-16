@@ -605,10 +605,12 @@ menu "Muse"
         default n
         help
             Anti-aliased Noto Sans CJK JP Regular at 16 px (4 bpp) in place of
-            Unifont's 1-bit bitmaps or Noto Sans SC, using authentic Japanese
-            kanji glyphs (e.g. JIS X 0208 Level 1 & 2 plus Joyo BMP additions,
-            kana, fullwidth forms, and common Japanese punctuation/symbols).
-            Takes precedence over MUSE_CJK_FONT_NOTO when both are enabled.
+            Unifont's 1-bit bitmaps or Noto Sans SC, used as the primary caption
+            font with printable ASCII included so Latin letters, digits and
+            Japanese share one typeface, plus authentic Japanese kanji glyphs
+            (JIS X 0208 Level 1 & 2 plus Joyo BMP additions, kana, fullwidth
+            forms, and common Japanese punctuation/symbols). Takes precedence
+            over MUSE_CJK_FONT_NOTO when both are enabled.
 
     config MUSE_LATIN_FONT
         bool "Show Vietnamese and other accented letters in captions"

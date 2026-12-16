@@ -206,6 +206,10 @@ class CoreS3CameraTest(unittest.TestCase):
             src = (MUSE / fname).read_text()
             self.assertIn("#if CONFIG_MUSE_CJK_FONT_NOTO_JP", src, fname)
             self.assertIn("LV_FONT_DECLARE(muse_font_cjk_noto_jp_16)", src, fname)
+        muse_ui = (MUSE / "muse_ui.c").read_text()
+        self.assertIn("static int cjk_cell_w(void)", muse_ui)
+        self.assertIn("lv_font_get_glyph_width(font, 0x4E00, 0)", muse_ui)
+        self.assertIn("return &CJK_FONT;", muse_ui)
 
     def test_camera_beep_and_shutter_audio(self) -> None:
         cc = shlex.split(os.environ.get("CC", "cc"))

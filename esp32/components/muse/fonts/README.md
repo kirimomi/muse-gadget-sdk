@@ -83,6 +83,16 @@ fullwidth forms. It has no Hangul, so Korean shows as boxes with it.
 2.004 at a fixed noto-cjk commit, and stops if the download's SHA-256 is not
 the one it names.
 
+`muse_font_cjk_noto_jp_16.c` is the Japanese anti-aliased alternative, built in
+instead with `CONFIG_MUSE_CJK_FONT_NOTO_JP`: Noto Sans CJK JP Regular at 16 px,
+4 bpp, used as the primary caption font with printable ASCII (`0x20-0x7E`),
+CJK punctuation and kana (excluding the tall vertical repeat marks U+3031 and
+U+3032 to keep `line_height` compact at 22 px), fullwidth forms, common
+Japanese symbols, and 6,358 Japanese kanji (JIS X 0208 Level 1 & 2 plus 2010
+Joyo BMP additions) so ASCII and Japanese share one typeface.
+`tools/muse/gen_cjk_noto_jp_font.sh` regenerates it from Noto Sans CJK JP
+Regular 2.004 at the same pinned noto-cjk commit with SHA-256 verification.
+
 Noto Sans SC is by Adobe and Google (https://github.com/notofonts/noto-cjk),
 licensed under the SIL Open Font License, version 1.1. This file is a
 conversion of an unaltered subset of the font; it carries Adobe's copyright

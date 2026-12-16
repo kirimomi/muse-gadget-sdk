@@ -640,9 +640,10 @@ const lv_font_t *muse_lang_label_font(const char *text, const lv_font_t *plain)
 {
 #if CONFIG_MUSE_CJK_FONT
     if (muse_text_has_cjk(text)) {
-        /* The CJK font has no ASCII: a copy that falls back to unscii-16,
-         * or with CONFIG_MUSE_LATIN_FONT to the accented font (ASCII
-         * included), draws a mixed label's other letters too. */
+        /* Unifont and Noto SC CJK fonts have no ASCII: a copy that falls back
+         * to unscii-16, or with CONFIG_MUSE_LATIN_FONT to the accented font
+         * (ASCII included), draws a mixed label's other letters too. Noto JP
+         * carries ASCII directly and only falls back for accented letters. */
         static lv_font_t cjk_fb;
         if (!cjk_fb.get_glyph_dsc) {
             cjk_fb = LABEL_CJK_FONT;

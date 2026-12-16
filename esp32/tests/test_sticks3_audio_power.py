@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""StickS3 audio power safety (Issue #27): battery-only effective speaker
-volume clamping, ES8311 hw_gain / sdkconfig tuning, and even-capacity PCM
+"""StickS3 audio power safety (Issue #27): always-on effective speaker volume
+clamping, ES8311 hw_gain / sdkconfig tuning, and even-capacity PCM
 StreamBuffers.
 """
 
@@ -145,30 +145,36 @@ static muse_board_t s_board = {
     .audio_init = audio_init,
     .read_power = fake_read_power,
     .mic_slot = 0,
-    .battery_max_volume = 55,
+    .battery_max_volume = 70,
 };
 const muse_board_t *muse_board = &s_board;
 
 static void test_pure_helper(void)
 {
-    /* USB powered: never clamped, only bounded to 0..100. */
-    assert(muse_audio_effective_volume(100, 55, true) == 100);
-    assert(muse_audio_effective_volume(85, 55, true) == 85);
-    assert(muse_audio_effective_volume(0, 55, true) == 0);
-    assert(muse_audio_effective_volume(-5, 55, true) == 0);
-    assert(muse_audio_effective_volume(120, 55, true) == 100);
+    /* USB powered with cap=70: always clamped to ceiling (> 70 -> 70), bounded to 0..100. */
+    assert(muse_audio_effective_volume(100, 70, true) == 70);
+    assert(muse_audio_effective_volume(85, 70, true) == 70);
+    assert(muse_audio_effective_volume(71, 70, true) == 70);
+    assert(muse_audio_effective_volume(70, 70, true) == 70);
+    assert(muse_audio_effective_volume(40, 70, true) == 40);
+    assert(muse_audio_effective_volume(0, 70, true) == 0);
+    assert(muse_audio_effective_volume(-5, 70, true) == 0);
+    assert(muse_audio_effective_volume(120, 70, true) == 70);
 
-    /* Battery powered with cap=55: values > 55 clamped, <= 55 unchanged. */
-    assert(muse_audio_effective_volume(100, 55, false) == 55);
-    assert(muse_audio_effective_volume(70, 55, false) == 55);
-    assert(muse_audio_effective_volume(56, 55, false) == 55);
-    assert(muse_audio_effective_volume(55, 55, false) == 55);
-    assert(muse_audio_effective_volume(40, 55, false) == 40);
-    assert(muse_audio_effective_volume(0, 55, false) == 0);
-    assert(muse_audio_effective_volume(-3, 55, false) == 0);
-    assert(muse_audio_effective_volume(150, 55, false) == 55);
+    /* Battery powered with cap=70: values > 70 clamped, <= 70 unchanged. */
+    assert(muse_audio_effective_volume(100, 70, false) == 70);
+    assert(muse_audio_effective_volume(85, 70, false) == 70);
+    assert(muse_audio_effective_volume(71, 70, false) == 70);
+    assert(muse_audio_effective_volume(70, 70, false) == 70);
+    assert(muse_audio_effective_volume(40, 70, false) == 40);
+    assert(muse_audio_effective_volume(0, 70, false) == 0);
+    assert(muse_audio_effective_volume(-3, 70, false) == 0);
+    assert(muse_audio_effective_volume(150, 70, false) == 70);
 
-    /* Board with no cap (0): never clamped on battery. */
+    /* Board with no cap (0): never clamped on USB or battery, only bounded to 0..100. */
+    assert(muse_audio_effective_volume(100, 0, true) == 100);
+    assert(muse_audio_effective_volume(120, 0, true) == 100);
+    assert(muse_audio_effective_volume(-5, 0, true) == 0);
     assert(muse_audio_effective_volume(100, 0, false) == 100);
     assert(muse_audio_effective_volume(70, 0, false) == 70);
 }
@@ -177,16 +183,16 @@ int main(void)
 {
     test_pure_helper();
 
-    /* 1. Boot before first read_power() (usb=false): safely clamped to 55%. */
+    /* 1. Boot before first read_power() (usb=false): clamped to 70%. */
     assert(muse_audio_init(s_saved_vol, 24) == ESP_OK);
-    assert(s_last_vol == 55);
+    assert(s_last_vol == 70);
     int writes = s_vol_writes;
 
-    /* 2. First read_power() confirms USB: refresh restores full 85% without altering setting. */
+    /* 2. First read_power() confirms USB: remains clamped to 70% with no redundant I2C write. */
     s_power = (muse_power_t){ .battery_pct = 80, .usb = true };
     muse_audio_refresh_volume();
-    assert(s_last_vol == 85);
-    assert(s_vol_writes == writes + 1);
+    assert(s_last_vol == 70);
+    assert(s_vol_writes == writes);
     assert(s_saved_vol == 85);
 
     /* 3. Repeated refresh while USB stays connected does no redundant I2C writes. */
@@ -195,17 +201,17 @@ int main(void)
     muse_audio_refresh_volume();
     assert(s_vol_writes == writes);
 
-    /* 4. On USB: volume 100% passes straight through uncapped ("爆音"). */
+    /* 4. On USB: volume 100% is still clamped to 70%. */
     s_saved_vol = 100;
     muse_audio_set_volume(100);
-    assert(s_last_vol == 100);
+    assert(s_last_vol == 70);
 
-    /* 5. Unplug USB: refresh immediately clamps effective volume to 55%, saved volume stays 100%. */
+    /* 5. Unplug USB: stays clamped to 70% with no redundant I2C write, saved volume stays 100%. */
     writes = s_vol_writes;
     s_power = (muse_power_t){ .battery_pct = 80, .usb = false };
     muse_audio_refresh_volume();
-    assert(s_last_vol == 55);
-    assert(s_vol_writes == writes + 1);
+    assert(s_last_vol == 70);
+    assert(s_vol_writes == writes);
     assert(s_saved_vol == 100);
 
     /* 6. Repeated refresh on battery does no redundant I2C writes. */
@@ -213,23 +219,25 @@ int main(void)
     muse_audio_refresh_volume();
     assert(s_vol_writes == writes);
 
-    /* 7. Adjusting volume on battery: below cap passes through, above cap clamps, 0 stays muted. */
+    /* 7. Adjusting volume: below/at cap passes through, above cap clamps, 0 stays muted. */
     muse_audio_set_volume(40);
     assert(s_last_vol == 40);
     muse_audio_set_volume(70);
-    assert(s_last_vol == 55);
+    assert(s_last_vol == 70);
+    muse_audio_set_volume(90);
+    assert(s_last_vol == 70);
     muse_audio_set_volume(0);
     assert(s_last_vol == 0);
 
-    /* 8. Rest and wake re-applies saved volume (100%) clamped on battery, uncapped on USB. */
+    /* 8. Rest and wake re-applies saved volume (100%) clamped to 70% on both battery and USB. */
     muse_audio_power(false);
     muse_audio_power(true);
-    assert(s_last_vol == 55);
+    assert(s_last_vol == 70);
 
     s_power = (muse_power_t){ .battery_pct = 80, .usb = true };
     muse_audio_power(false);
     muse_audio_power(true);
-    assert(s_last_vol == 100);
+    assert(s_last_vol == 70);
 
     /* 9. Board with battery_max_volume = 0 (e.g. CoreS3): never clamped on battery. */
     s_board.battery_max_volume = 0;
@@ -240,11 +248,11 @@ int main(void)
     muse_audio_refresh_volume();
     assert(s_vol_writes == writes);
 
-    /* 10. Board without read_power: never clamped even if battery_max_volume > 0. */
-    s_board.battery_max_volume = 55;
+    /* 10. Board without read_power: still clamped when battery_max_volume > 0. */
+    s_board.battery_max_volume = 70;
     s_board.read_power = NULL;
     muse_audio_set_volume(90);
-    assert(s_last_vol == 90);
+    assert(s_last_vol == 70);
 
     printf("ok\n");
     return 0;
@@ -253,7 +261,7 @@ int main(void)
 
 
 class StickS3AudioPowerTest(unittest.TestCase):
-    def test_battery_only_effective_volume_clamp_runtime(self) -> None:
+    def test_effective_volume_clamp_runtime(self) -> None:
         cc = shlex.split(os.environ.get("CC", "cc"))
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp)
@@ -301,7 +309,7 @@ class StickS3AudioPowerTest(unittest.TestCase):
         self.assertIsNotNone(m_cap, "StickS3 must set battery_max_volume")
         cap = int(m_cap.group(1))
         self.assertGreaterEqual(cap, 40)
-        self.assertLessEqual(cap, 65)
+        self.assertLessEqual(cap, 70)
         self.assertIn(".read_power = read_power", board)
 
         cfg = (DEVICES / "sdkconfig.muse-m5stack-sticks3").read_text()

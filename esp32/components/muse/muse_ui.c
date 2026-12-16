@@ -1139,11 +1139,28 @@ static const lv_font_t *latin_caption_font(void)
 
 /* unscii-16 for captions and replies; with CONFIG_MUSE_CJK_FONT, a copy that
  * falls back to Unifont's 16x16 CJK, the same cell, for what unscii lacks.
+ * With CONFIG_MUSE_CJK_FONT_NOTO_JP, Noto Sans CJK JP carries ASCII too and
+ * is the primary font so Latin letters, digits and Japanese share one face.
  * With CONFIG_MUSE_EMOJI, the last fallback is the emoji, 16 px images two
  * cells wide. */
 static const lv_font_t *caption_font(void)
 {
-#if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
+#if CONFIG_MUSE_CJK_FONT_NOTO_JP
+#if CONFIG_MUSE_LATIN_FONT || CONFIG_MUSE_EMOJI
+    static lv_font_t font;
+    if (!font.get_glyph_dsc) {
+        font = CJK_FONT;
+#if CONFIG_MUSE_LATIN_FONT
+        font.fallback = latin_caption_font();
+#else
+        font.fallback = &muse_font_emoji_16;
+#endif
+    }
+    return &font;
+#else
+    return &CJK_FONT;
+#endif
+#elif CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
         font = lv_font_unscii_16;
@@ -1214,6 +1231,17 @@ static const lv_font_t *caption_font_for(const char *text)
 #define CJK_BAND_PAD 6          /* px each side of a CJK caption on a small screen */
 #define CJK_LINE_SPACE 4
 static int s_cjk_lines;         /* lines of CJK the small screen's caption band holds */
+
+/* Fullwidth CJK cell width in caption_font(). A proportional primary font
+ * (CONFIG_MUSE_CJK_FONT_NOTO_JP) draws 'M' narrower than its 16 px CJK glyphs,
+ * so CJK column counts measure a CJK ideograph (U+4E00) rather than 'M' alone. */
+static int cjk_cell_w(void)
+{
+    const lv_font_t *font = caption_font();
+    int cjk = lv_font_get_glyph_width(font, 0x4E00, 0);
+    int latin = lv_font_get_glyph_width(font, 'M', ' ');
+    return cjk > latin ? cjk : latin;
+}
 #endif
 
 /* The small screen's band: two lines of unscii-8, or s_cjk_lines of the 16 px
@@ -1798,7 +1826,7 @@ static void apply_text_size(void)
      * bytes of the caption a character at most, but its pages without any
      * show in the Text size font, so no more of its rows than that has. */
 #if CONFIG_MUSE_CJK_FONT
-    int cjk_cols = (s_w - 6) / lv_font_get_glyph_width(caption_font(), 'M', ' ');
+    int cjk_cols = (s_w - 6) / cjk_cell_w();
     int cjk_lines = full_rows(caption_font(), CJK_LINE_SPACE);
     cjk_lines = cjk_lines < lines ? cjk_lines : lines;
     while (cjk_lines > 1 && (3 * cjk_cols + 1) * cjk_lines > MUSE_CAPTION_MAX - 1) {
@@ -2078,7 +2106,7 @@ static void build_screen(void)
      * whose blank bottom rows can tuck in behind the meter.
      */
     int ring_in = (s_w < s_h ? s_w : s_h) / 2 - 10;   /* the ring's inner edge */
-    int cap_h = 2 * lv_font_get_line_height(&lv_font_unscii_16) + CAPTION_LINE_SPACE;
+    int cap_h = 2 * lv_font_get_line_height(caption_font()) + CAPTION_LINE_SPACE;
     int cap_bottom = 179;                              /* a 466 px circle's; fine for rectangles */
     if (muse_board->round) {
         cap_bottom = (int)sqrtf((float)(ring_in * ring_in - CAPTION_W * CAPTION_W / 4)) - 3;
@@ -2210,7 +2238,7 @@ static void build_screen(void)
          * on a landscape screen with the height for them, such as the
          * BOX-3's 320x240 (set_caption_font). */
         s_cjk_lines = !s_tall && s_h >= 200 ? 2 : 1;
-        muse_state_set_cjk_page((SMALL_BAND_W - 2 * CJK_BAND_PAD) / lv_font_get_glyph_width(caption_font(), 'M', ' '),
+        muse_state_set_cjk_page((SMALL_BAND_W - 2 * CJK_BAND_PAD) / cjk_cell_w(),
                                 s_cjk_lines);
 #endif
 #if CONFIG_MUSE_LATIN_FONT
@@ -2258,7 +2286,7 @@ static void build_screen(void)
              * but its pages without any show in Montserrat, so every page keeps
              * Montserrat's rows, and the pager its pixel widths too. */
 #if CONFIG_MUSE_CJK_FONT
-            muse_state_set_cjk_page(w / lv_font_get_glyph_width(caption_font(), 'M', ' '), lines);
+            muse_state_set_cjk_page(w / cjk_cell_w(), lines);
 #endif
 #if CONFIG_MUSE_LATIN_FONT
             muse_state_set_latin_page(w / lv_font_get_glyph_width(&muse_font_latin_16, 'M', ' '), lines);
