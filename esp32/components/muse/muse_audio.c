@@ -34,6 +34,7 @@
 #include "muse_mem.h"
 #include "muse_mirror_audio.h"
 #include "muse_settings.h"
+#include "muse_state.h"
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 #include "boards/board_wxm_wg1200.h"
 #endif
@@ -122,10 +123,28 @@ static bool codecs_reachable(void)
     return s_open || !muse_board->codec_power;
 }
 
+/* Last requested volume (0..100, -1 unset) and last effective volume written
+ * to the speaker codec (-1 unknown / closed). Kept in .data (internal RAM). */
+static int s_requested_vol = -1;
+static int s_applied_vol = -1;
+
+static int effective_volume(int volume)
+{
+    bool usb = !muse_board->read_power || muse_state_power().usb;
+    return muse_audio_effective_volume(volume, muse_board->battery_max_volume, usb);
+}
+
 static void apply_volume(int volume)
 {
+    int clamped = volume < 0 ? 0 : (volume > 100 ? 100 : volume);
+    s_requested_vol = clamped;
     if (s_spk && codecs_reachable()) {
-        esp_codec_dev_set_out_vol(s_spk, volume);
+        int eff = effective_volume(clamped);
+        esp_codec_dev_set_out_vol(s_spk, eff);
+        if (eff != clamped && eff != s_applied_vol) {
+            ESP_LOGI(TAG, "volume %d%% clamped to %d%% on battery", clamped, eff);
+        }
+        s_applied_vol = eff;
     }
 }
 
@@ -380,6 +399,7 @@ void muse_audio_power(bool on)
             esp_codec_dev_close(s_mic);
         }
         s_open = false;
+        s_applied_vol = -1;
         codec_power(false);
     }
     esp_log_level_set("i2s_common", lvl);
@@ -424,6 +444,25 @@ void muse_audio_set_volume(int volume)
 {
     LOCK();
     apply_volume(volume);
+    unlock();
+}
+
+void muse_audio_refresh_volume(void)
+{
+    if (!muse_board || !muse_board->battery_max_volume || !s_spk) {
+        return;
+    }
+    LOCK();
+    if (s_spk && codecs_reachable() && s_requested_vol >= 0) {
+        bool usb = !muse_board->read_power || muse_state_power().usb;
+        int eff = muse_audio_effective_volume(s_requested_vol, muse_board->battery_max_volume, usb);
+        if (eff != s_applied_vol) {
+            esp_codec_dev_set_out_vol(s_spk, eff);
+            s_applied_vol = eff;
+            ESP_LOGI(TAG, "effective volume -> %d%% (setting %d%%, %s)",
+                     eff, s_requested_vol, usb ? "USB" : "battery");
+        }
+    }
     unlock();
 }
 

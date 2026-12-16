@@ -231,6 +231,7 @@ void muse_audio_selftest(void) {}
 void muse_audio_chirp(int v) { (void)v; }
 void muse_audio_write_end(void) {}   /* the speech chain's tail (hatch_reply) */
 void muse_audio_loopback_test(int v) { (void)v; }
+void muse_audio_refresh_volume(void) {}
 size_t muse_hatch_mp3_selftest(int16_t **p) { *p=NULL; return 0; }
 float muse_audio_dbfs(const int16_t *p,size_t n) { (void)n; return (float)p[0]/100-50; }
 float muse_audio_level(const int16_t *p,size_t n) { assert(n); return (float)p[0]/1000; }

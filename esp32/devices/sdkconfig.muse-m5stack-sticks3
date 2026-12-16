@@ -43,11 +43,16 @@ CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
 # Internal RAM is tight once Wi-Fi, BLE and both VM sessions are up, and code
 # and rodata run from PSRAM, so, as on the StopWatch:
+# - eligible Muse static buffers (avatar, audio, UI) and long-lived app task
+#   stacks go to PSRAM (code/rodata already run from octal PSRAM above),
+#   preserving internal DMA-capable RAM for I2S audio, Wi-Fi, BLE and TTS TLS;
 # - setup task stacks (pairing, provisioning, the Muse VM lookup) go to PSRAM;
 # - allocations of 1 KB and up try PSRAM first (sdkconfig.muse: 4 KB), leaving
 #   the 16 KB of DMA-capable RAM Link waits for before it sends link.register.
 #   Without it the control session comes up but the registration stays
 #   queued, so Muse lists the StickS3 as offline and the tunnel never opens.
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+CONFIG_MUSE_STACKS_IN_PSRAM=y
 CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
 # Two-button menu.
@@ -72,3 +77,8 @@ CONFIG_MUSE_SMALL_FULL_REPLY=y
 CONFIG_MUSE_CJK_FONT=y
 CONFIG_MUSE_CJK_FONT_NOTO_JP=y
 CONFIG_MUSE_GEMINI_TTS=y
+# The AW8737 speaker amp is already loud and draws heavy peaks from the small
+# LiPo cell: default to 55% (matching a menu step and the battery-mode ceiling)
+# and 0 dB TTS digital gain instead of CoreS3's +6 dB soft-clipping boost.
+CONFIG_MUSE_DEFAULT_VOLUME=55
+CONFIG_MUSE_TTS_GAIN_DB=0

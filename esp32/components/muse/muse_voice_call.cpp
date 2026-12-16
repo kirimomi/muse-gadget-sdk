@@ -1346,8 +1346,10 @@ bool muse_voice_call_init(void)
     }
     muse_vc_call_init(&s_call, &limits, s_turns);
     s_events = xQueueCreateWithCaps(16, sizeof(call_ev_t), MALLOC_CAP_SPIRAM);
-    s_in = xStreamBufferCreateWithCaps(CALL_IN_BYTES, 1, MALLOC_CAP_SPIRAM);
-    s_out = xStreamBufferCreateWithCaps(CALL_OUT_BYTES, 1, MALLOC_CAP_SPIRAM);
+    /* +1: xStreamBufferCreateWithCaps uses static creation which keeps 1 byte
+     * back, so CALL_*_BYTES + 1 gives an even usable capacity for 16-bit PCM. */
+    s_in = xStreamBufferCreateWithCaps(CALL_IN_BYTES + 1, 1, MALLOC_CAP_SPIRAM);
+    s_out = xStreamBufferCreateWithCaps(CALL_OUT_BYTES + 1, 1, MALLOC_CAP_SPIRAM);
     s_line_buf = static_cast<char *>(big_alloc(MUSE_VC_LINE_MAX));
     s_caption_text = static_cast<char *>(big_alloc(MUSE_VC_LINE_MAX));
     s_caption_cues = static_cast<uint32_t *>(big_alloc(CUE_COUNT * sizeof(*s_caption_cues)));

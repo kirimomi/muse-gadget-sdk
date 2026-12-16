@@ -3619,9 +3619,9 @@ extern "C" void muse_hatch_start(void)
     }
     /* A byte over: a stream buffer made with caps keeps one back (FreeRTOS's
      * static buffers do), and with an odd room left, a send that fills it stops
-     * halfway through a sample. */
+     * halfway through a 16-bit sample. Keep both s_in and s_out even. */
     s_in = xStreamBufferCreateWithCaps(IN_BYTES + 1, 1, MALLOC_CAP_SPIRAM);
-    s_out = xStreamBufferCreateWithCaps(OUT_BYTES, 1, MALLOC_CAP_SPIRAM);
+    s_out = xStreamBufferCreateWithCaps(OUT_BYTES + 1, 1, MALLOC_CAP_SPIRAM);
     s_turn.chunk = static_cast<uint8_t *>(psram_alloc(DICT_CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL)));
     s_turn.mp3 = static_cast<uint8_t *>(psram_alloc(MP3_BUF));
     s_turn.note = VOICE_NOTE ? static_cast<uint8_t *>(psram_alloc(NOTE_PART_BYTES)) : nullptr;

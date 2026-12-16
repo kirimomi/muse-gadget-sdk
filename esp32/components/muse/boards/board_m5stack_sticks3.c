@@ -332,13 +332,18 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
     const audio_codec_ctrl_if_t *ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
     ESP_RETURN_ON_FALSE(data_if && ctrl_if, ESP_ERR_NO_MEM, TAG, "codec interfaces");
 
+    /* The PMIC's 5 V output is off (above) and the AW8737 amp runs off the
+     * battery/3.3 V rail, not 5 V. Matching pa_voltage to codec_dac_voltage
+     * sets hw_gain = 0 dB instead of subtracting -3.6 dB (which added +3.6 dB
+     * of ES8311 digital boost and drove high volumes into clipping and battery
+     * voltage sag). */
     es8311_codec_cfg_t es_cfg = {
         .ctrl_if = ctrl_if,
         .gpio_if = &s_pmic_gpio,
         .codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH,
         .pa_pin = SPK_PA_PIN,
         .use_mclk = true,
-        .hw_gain = { .pa_voltage = 5.0, .codec_dac_voltage = 3.3 },
+        .hw_gain = { .pa_voltage = 3.3, .codec_dac_voltage = 3.3 },
     };
     const audio_codec_if_t *codec = es8311_codec_new(&es_cfg);
     ESP_RETURN_ON_FALSE(codec, ESP_FAIL, TAG, "ES8311 not responding");
@@ -429,6 +434,9 @@ static const muse_board_t s_board = {
     .talk_hint = { LV_ALIGN_BOTTOM_MID, 0, -4 },    /* the front button is under the screen */
     .aux_hint = { LV_ALIGN_RIGHT_MID, -2, 61 },     /* the side button spans y 142-229 */
     .frame_ms = 40,
+    /* Cap effective speaker volume on battery so AW8737 peaks don't sag the
+     * small LiPo rail (USB power keeps full 0..100%). */
+    .battery_max_volume = 70,
     .init = init,
     .display_start = display_start,
     .display_lock = display_lock,

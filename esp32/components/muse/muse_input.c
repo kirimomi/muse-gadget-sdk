@@ -1959,6 +1959,7 @@ static void input_task(void *arg)
                 bool ok = muse_board->read_power(&p) == ESP_OK;
                 if (ok) {
                     muse_state_set_power(&p);
+                    muse_audio_refresh_volume();
                     muse_battery_note_power(&p, muse_state_on_battery());
                 }
                 note_power(&p, ok);

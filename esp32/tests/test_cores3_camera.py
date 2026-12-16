@@ -292,6 +292,7 @@ int esp_codec_dev_set_in_gain(esp_codec_dev_handle_t h, float db) { (void)h; (vo
 int muse_settings_volume(void) { return 100; }
 bool muse_settings_speaker_on(void) { return s_speaker_on; }
 int muse_settings_mic_gain(void) { return 24; }
+muse_power_t muse_state_power(void) { return (muse_power_t){ .battery_pct = -1 }; }
 size_t muse_audio_tx_note_begin(size_t frames) { return frames; }
 void muse_audio_tx_note_write(const int16_t *mono, size_t frames, bool mute) { (void)mono; (void)frames; (void)mute; }
 

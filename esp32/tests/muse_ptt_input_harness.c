@@ -140,6 +140,7 @@ static void reading(bool usb, int pct, bool done) { muse_power_t p=pw(usb,pct,do
 /* What one poll of the input task reaches (input_poll): quiet, on battery, nothing else under way. */
 void esp_restart(void) { assert(0); }
 const char *muse_audio_lock_holder(void) { return NULL; }
+void muse_audio_refresh_volume(void) {}
 void muse_battery_note_power(const muse_power_t *p, bool on) { (void)p; (void)on; }
 void muse_battery_note_state(bool screen_off, bool resting) { (void)screen_off; (void)resting; }
 void muse_state_set_as_if_battery(bool on) { (void)on; }

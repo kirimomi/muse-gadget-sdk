@@ -378,8 +378,17 @@ static struct {
     bool i2s_ready_at_init;
     int (*mic_power)(bool);
     int (*mic_read)(int16_t *, size_t);
+    int (*read_power)(void *);
+    uint8_t battery_max_volume;
 } board = { .audio_init = board_audio_init, .audio_power = board_audio_power,
             .codec_power = board_codec_power }, *muse_board = &board;
+typedef struct { int battery_pct; bool usb; } muse_power_t;
+static muse_power_t muse_state_power(void) { muse_power_t p = { -1, false }; return p; }
+static int muse_audio_effective_volume(int volume, int battery_max_volume, bool usb_powered) {
+    if (volume < 0) volume = 0; else if (volume > 100) volume = 100;
+    if (!usb_powered && battery_max_volume > 0 && volume > battery_max_volume) return battery_max_volume;
+    return volume;
+}
 #include <math.h>
 #define CHANNELS 2
 #define HPF_HZ 80.0f
@@ -391,10 +400,13 @@ static esp_codec_dev_handle_t s_mic;
 static bool s_open;
 static bool s_want_open;
 static bool s_short;
+static int s_requested_vol = -1;
+static int s_applied_vol = -1;
 static volatile int s_mic_gain_override = -1;
 static volatile bool s_mic_gain_dirty;
 #define MUSE_MIC_GAIN_MAX 36
 static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_spk_lock;
 /* Who holds the lock (muse_audio_lock_holder): each caller names itself. */
 static const char *volatile s_lock_what;
 #define LOCK() do { lock(); s_lock_what = __func__; } while (0)
@@ -406,7 +418,7 @@ static fake_dma_t dma_budget(void) { fake_dma_t b = { 960, 12512 }; return b; }
 /* The speaker's speech chain (the ESP-Mosaico's, test_muse_spk_dsp.py): none on this board. */
 static void speech_chain_init(void) {}
 ''' + "\n".join(function(audio, n) for n in (
-            "lock", "unlock", "codec_power", "codecs_reachable", "apply_volume", "muse_audio_mic_gain", "apply_mic_gain", "open_codecs",
+            "lock", "unlock", "codec_power", "codecs_reachable", "effective_volume", "apply_volume", "muse_audio_mic_gain", "apply_mic_gain", "open_codecs",
             "muse_audio_set_volume", "muse_audio_set_mic_gain", "muse_audio_mic_gain_override", "muse_audio_init", "open_locked",
             "muse_audio_power")) + r'''
 static void expect(const char *want) {

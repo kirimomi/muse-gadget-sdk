@@ -1383,10 +1383,12 @@ bool muse_tts_init(void)
         s_job_lock = xSemaphoreCreateMutex();
     }
     if (!s_pcm_sb) {
-        /* One extra byte so TTS_PCM_BUF_BYTES (even) is usable without splitting a 16-bit sample. */
+        /* xStreamBufferCreateWithCaps uses FreeRTOS static creation (keeps one
+         * byte back), so +1 yields TTS_PCM_BUF_BYTES (even) usable bytes.
+         * Dynamic xStreamBufferCreate already adds the sentinel byte itself. */
         s_pcm_sb = xStreamBufferCreateWithCaps(TTS_PCM_BUF_BYTES + 1, 1, MALLOC_CAP_SPIRAM);
         if (!s_pcm_sb) {
-            s_pcm_sb = xStreamBufferCreate(TTS_PCM_BUF_FALLBACK_BYTES + 1, 1);
+            s_pcm_sb = xStreamBufferCreate(TTS_PCM_BUF_FALLBACK_BYTES, 1);
         }
     }
     if (!s_pending_text) {

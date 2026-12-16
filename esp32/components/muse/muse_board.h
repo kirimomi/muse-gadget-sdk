@@ -135,6 +135,12 @@ typedef struct {
      * (muse_audio_write). The ESP-Mosaico (its volume curve tops at DAC -5
      * dB, the amp's clip). false: audio reaches the codec as it comes. */
     bool speaker_speech_chain;
+    /* Maximum effective speaker volume (1..100) while running without USB
+     * power: prevents speaker-amp current peaks from sagging the battery rail
+     * and glitching the codec (M5Stack StickS3). The saved Settings volume is
+     * never modified; USB power lifts the cap and unplugging reapplies it.
+     * 0: no battery cap. */
+    uint8_t battery_max_volume;
     int avatar_px;          /* optional avatar canvas size; 0 uses the UI default */
 
     /* Power rails, buses, expanders. Runs first. */

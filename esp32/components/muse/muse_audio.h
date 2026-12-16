@@ -40,6 +40,26 @@ void muse_audio_power(bool on);
 const char *muse_audio_lock_holder(void);
 
 void muse_audio_set_volume(int volume);          /* 0..100 */
+/* Re-evaluates the effective speaker volume against the current USB/battery
+ * power state (muse_board_t.battery_max_volume). Updates the codec only when
+ * the effective volume changes; no-op on boards without a battery cap. */
+void muse_audio_refresh_volume(void);
+
+/* Effective speaker volume (0..100): clamped to battery_max_volume when
+ * running without USB power on a board that sets a battery ceiling (> 0).
+ * USB-powered operation keeps the full 0..100 range. */
+static inline int muse_audio_effective_volume(int volume, int battery_max_volume, bool usb_powered)
+{
+    if (volume < 0) {
+        volume = 0;
+    } else if (volume > 100) {
+        volume = 100;
+    }
+    if (!usb_powered && battery_max_volume > 0 && volume > battery_max_volume) {
+        return battery_max_volume;
+    }
+    return volume;
+}
 void muse_audio_set_mic_gain(int db);            /* 0..MUSE_MIC_GAIN_MAX, applied now */
 /* A client's set_mic_gain for its connection's captures (mgcommands.h): db,
  * or -1 to go back to the user's Settings gain (muse_settings_mic_gain, the
