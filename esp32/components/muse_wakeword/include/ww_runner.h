@@ -84,6 +84,7 @@ void ww_runner_reset(ww_runner_t *r);
 ww_event_t ww_runner_feed(ww_runner_t *r, const int16_t *pcm, size_t frames);
 void ww_runner_set_listening(ww_runner_t *r, bool on);
 void ww_runner_set_suppressed(ww_runner_t *r, bool on);
+void ww_runner_set_sensitivity(ww_runner_t *r, ww_sensitivity_t sensitivity);
 /* False while the runner cannot detect anything (its model failed to
  * load or run); reset() retries. Lets "listening" mean listening. */
 bool ww_runner_ok(ww_runner_t *r);

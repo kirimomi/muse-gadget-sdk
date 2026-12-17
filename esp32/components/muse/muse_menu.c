@@ -80,6 +80,8 @@ typedef enum {
     ITEM_MIC,
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     ITEM_WAKE,
+    ITEM_WAKE_SENS,
+    ITEM_WAKE_END,
 #endif
     ITEM_SLEEP,
     ITEM_AUTO_OFF,
@@ -114,6 +116,8 @@ static const char *const ITEM_NAMES[ITEM_COUNT] = {
     [ITEM_MIC] = "Mic gain",
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     [ITEM_WAKE] = "Wake word",
+    [ITEM_WAKE_SENS] = "Wake sens",
+    [ITEM_WAKE_END] = "End silence",
 #endif
     [ITEM_SLEEP] = "Auto-sleep",
     [ITEM_AUTO_OFF] = "Auto-off",
@@ -148,6 +152,8 @@ static const char *const ITEM_ACTIONS[ITEM_COUNT] = {
     [ITEM_MIC] = "Change",
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     [ITEM_WAKE] = "Toggle",
+    [ITEM_WAKE_SENS] = "Change",
+    [ITEM_WAKE_END] = "Change",
 #endif
     [ITEM_SLEEP] = "Change",
     [ITEM_AUTO_OFF] = "Change",
@@ -178,6 +184,9 @@ static const char *const ITEM_ACTIONS[ITEM_COUNT] = {
 static const int VOLUME_STEPS[] = { 10, 25, 40, 55, 70, 85, 100 };
 static const int BRIGHT_STEPS[] = { 10, 25, 50, 75, 100 };
 static const int GAIN_STEPS[] = { 0, 6, 12, 18, 24, 30, 36 };
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+static const int WAKE_END_STEPS[] = { 500, 700, 1000, 1200, 1500, 2000, 3000 };
+#endif
 static const int SLEEP_STEPS[] = { 0, 30, 60, 120, 300, 600 };
 static const char *const SLEEP_NAMES[] = { "Never", "30 s", "1 min", "2 min", "5 min", "10 min" };
 static const int AUTO_OFF_STEPS[] = { 0, 300, 600, 1800, 3600 };
@@ -349,6 +358,14 @@ static void value_text(int item, char *buf, size_t n)
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     case ITEM_WAKE:
         strlcpy(buf, muse_wakeword_enabled() ? "On" : "Off", n);
+        break;
+    case ITEM_WAKE_SENS: {
+        muse_ww_sensitivity_t sens = muse_settings_wakeword_sensitivity();
+        strlcpy(buf, sens == MUSE_WW_SENS_LOW ? "Low" : sens == MUSE_WW_SENS_DEFAULT ? "Medium" : "High", n);
+        break;
+    }
+    case ITEM_WAKE_END:
+        snprintf(buf, n, "%d ms", muse_settings_wakeword_end_silence_ms());
         break;
 #endif
     case ITEM_SLEEP:
@@ -611,6 +628,16 @@ static void activate(int item, int direction)
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     case ITEM_WAKE:
         muse_wakeword_set_enabled(!muse_wakeword_enabled());
+        break;
+    case ITEM_WAKE_SENS: {
+        int sens = (int)muse_settings_wakeword_sensitivity();
+        sens = (sens + (direction < 0 ? 2 : 1)) % 3;
+        muse_wakeword_set_sensitivity(sens);
+        break;
+    }
+    case ITEM_WAKE_END:
+        muse_wakeword_set_end_silence_ms(
+            value_step(WAKE_END_STEPS, COUNT(WAKE_END_STEPS), muse_settings_wakeword_end_silence_ms(), direction));
         break;
 #endif
     case ITEM_SLEEP:

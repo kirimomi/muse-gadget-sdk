@@ -68,7 +68,7 @@ typedef struct {
     bool energy_endpointing;         /* judge speech from `voiced`, not just runner events */
 } muse_wakeword_config_t;
 
-/* Defaults: 2.5 s / 700 ms / 15 s at 20 ms chunks, rounded up. */
+/* Defaults: 2.5 s / 1200 ms / 15 s at 20 ms chunks, rounded up. */
 muse_wakeword_config_t muse_wakeword_default_config(void);
 
 /* Milliseconds to whole 20 ms chunks, rounded up (0 stays 0). */
@@ -102,6 +102,8 @@ typedef struct {
 
 void muse_wakeword_core_init(muse_wakeword_core_t *core, const muse_wakeword_config_t *cfg);
 void muse_wakeword_core_reset(muse_wakeword_core_t *core);
+/* Update trailing silence threshold (20 ms chunks; 0 clamped to 1). */
+void muse_wakeword_core_set_end_silence(muse_wakeword_core_t *core, uint32_t end_silence_chunks);
 /* One chunk through the state machine; returns MUSE_WW_ACTION_* flags. */
 uint32_t muse_wakeword_core_tick(muse_wakeword_core_t *core, const muse_wakeword_input_t *in);
 /* The turn a POST_PTT_DOWN asked for could not be opened (the input queue
@@ -116,6 +118,15 @@ muse_wakeword_stats_t muse_wakeword_core_stats(const muse_wakeword_core_t *core)
  * bit for bit. An empty chunk is never voiced.
  */
 #define MUSE_WAKEWORD_ENERGY_RMS_DEFAULT 512   /* about -36 dBFS */
+/*
+ * Gain-compensated RMS threshold for speech detection: when mic_gain_db is
+ * below ref_gain_db (the tuned default, 30 dB), scales base_rms down by
+ * 10^((mic_gain_db - ref_gain_db) / 20) in integer arithmetic so speech at
+ * lower mic gain still triggers speech start and endpointing. At or above
+ * ref_gain_db, returns base_rms unchanged. Always returns at least 1 for a
+ * positive base_rms so digital silence never reads as voiced.
+ */
+int32_t muse_wakeword_energy_rms_for_gain(int32_t base_rms, int mic_gain_db, int ref_gain_db);
 bool muse_wakeword_energy_voiced(const int16_t *pcm, size_t frames, int32_t rms_threshold);
 
 /*

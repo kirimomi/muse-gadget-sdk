@@ -46,6 +46,8 @@ typedef struct {
     bool listening;
     const char *runner;
     int state;   /* muse_ww_state_t, kept as int to stay dependency-free */
+    int sensitivity;       /* muse_ww_sensitivity_t (Low=0, Default=1, High=2) */
+    int end_silence_ms;    /* trailing silence threshold in ms */
     uint32_t wakes, cancels, submits, conversions, suppressed_wakes;
     uint32_t dropped_frames;   /* ring overload evidence */
 } muse_wakeword_status_t;
@@ -70,6 +72,10 @@ void muse_wakeword_note_ptt(bool down);
  * tick (disabling closes any hands-free capture in progress). */
 void muse_wakeword_set_enabled(bool on);
 bool muse_wakeword_enabled(void);
+void muse_wakeword_set_sensitivity(int sensitivity);
+int muse_wakeword_sensitivity(void);
+void muse_wakeword_set_end_silence_ms(int ms);
+int muse_wakeword_end_silence_ms(void);
 /* Whether a hands-free turn whose press carries `disables` may still go:
  * false once listening was turned off after its wake was heard. */
 bool muse_wakeword_turn_wanted(uint32_t disables);
@@ -122,6 +128,10 @@ static inline void muse_wakeword_on_audio(const int16_t *pcm, size_t frames)
 static inline void muse_wakeword_note_ptt(bool down) { (void)down; }
 static inline void muse_wakeword_set_enabled(bool on) { (void)on; }
 static inline bool muse_wakeword_enabled(void) { return false; }
+static inline void muse_wakeword_set_sensitivity(int sensitivity) { (void)sensitivity; }
+static inline int muse_wakeword_sensitivity(void) { return 0; }
+static inline void muse_wakeword_set_end_silence_ms(int ms) { (void)ms; }
+static inline int muse_wakeword_end_silence_ms(void) { return 0; }
 static inline bool muse_wakeword_turn_wanted(uint32_t disables) { (void)disables; return false; }
 static inline bool muse_wakeword_listening(void) { return false; }
 static inline void muse_wakeword_set_playback(bool on) { (void)on; }

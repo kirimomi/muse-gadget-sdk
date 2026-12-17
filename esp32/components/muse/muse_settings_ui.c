@@ -318,7 +318,7 @@ static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row whil
 static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
-static lv_obj_t *s_wake_sw;
+static lv_obj_t *s_wake_sw, *s_wake_sens, *s_wake_end;
 #endif
 #if CONFIG_MUSE_CORES3_CAMERA
 static lv_obj_t *s_cam_cd_sl, *s_cam_cd_val;
@@ -1888,12 +1888,56 @@ static void on_notes_sw(lv_event_t *e)
 }
 #endif
 
+static void tick_sound(void);
+
 #if CONFIG_MUSE_WAKEWORD_ENABLE
+static const int WAKE_END_CHOICES[] = { 500, 700, 1000, 1200, 1500, 2000, 3000 };
+#define WAKE_END_COUNT (int)(sizeof(WAKE_END_CHOICES) / sizeof(WAKE_END_CHOICES[0]))
+
+static const char *wake_sens_label(muse_ww_sensitivity_t sens)
+{
+    switch (sens) {
+    case MUSE_WW_SENS_LOW:
+        return "Low";
+    case MUSE_WW_SENS_DEFAULT:
+        return "Medium";
+    case MUSE_WW_SENS_HIGH:
+    default:
+        return "High";
+    }
+}
+
 /* The listening opt-in, shared with wake.on and the quick menu, and persisted
  * by muse_wakeword_set_enabled. */
 static void on_wake_sw(lv_event_t *e)
 {
     muse_wakeword_set_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
+static void on_wake_sens(lv_event_t *e)
+{
+    (void)e;
+    muse_ww_sensitivity_t cur = muse_settings_wakeword_sensitivity();
+    muse_ww_sensitivity_t next = cur == MUSE_WW_SENS_LOW     ? MUSE_WW_SENS_DEFAULT
+                               : cur == MUSE_WW_SENS_DEFAULT ? MUSE_WW_SENS_HIGH
+                                                             : MUSE_WW_SENS_LOW;
+    muse_wakeword_set_sensitivity((int)next);
+    tick_sound();
+}
+
+static void on_wake_end(lv_event_t *e)
+{
+    (void)e;
+    int cur = muse_settings_wakeword_end_silence_ms();
+    int next = WAKE_END_CHOICES[0];
+    for (int i = 0; i < WAKE_END_COUNT; i++) {
+        if (WAKE_END_CHOICES[i] > cur) {
+            next = WAKE_END_CHOICES[i];
+            break;
+        }
+    }
+    muse_wakeword_set_end_silence_ms(next);
+    tick_sound();
 }
 #endif
 
@@ -1908,7 +1952,6 @@ static void build_sound_page(lv_obj_t *tile);
 static const page_t SOUND = { &s_sound, build_sound_page, NULL };
 
 #if CONFIG_MUSE_GEMINI_TTS
-static void tick_sound(void);
 static void tick_cartesia_voice(void);
 static void build_cartesia_voice_page(lv_obj_t *tile);
 static const page_t CARTESIA_VOICE = { &s_cartesia_voice_p, build_cartesia_voice_page, &SOUND };
@@ -2321,6 +2364,8 @@ static void build_sound_page(lv_obj_t *tile)
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     s_wake_sw = switch_row(list, "Wake word", muse_wakeword_enabled(), on_wake_sw);
+    row(list, NULL, "Wake sensitivity", &s_wake_sens, on_wake_sens, NULL);
+    row(list, NULL, "End silence", &s_wake_end, on_wake_end, NULL);
     note(list, "Listens for \"Hey Muse\" so you can start a voice note without holding the talk button.");
 #endif
 #if CONFIG_MUSE_CORES3_CAMERA
@@ -2349,6 +2394,10 @@ static void build_sound_page(lv_obj_t *tile)
 #endif
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
     set_val(s_gain_val, "%d dB", muse_settings_mic_gain() / 3 * 3);
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    if (s_wake_sens) set_text(s_wake_sens, wake_sens_label(muse_settings_wakeword_sensitivity()));
+    if (s_wake_end) set_val(s_wake_end, "%d ms", muse_settings_wakeword_end_silence_ms());
+#endif
 #if CONFIG_MUSE_GEMINI_TTS
     if (s_tts_gain_val) set_val(s_tts_gain_val, "+%d dB", muse_settings_tts_gain_db());
 #endif
@@ -2367,6 +2416,12 @@ static void tick_sound(void)
     bool wake_on = muse_wakeword_enabled();   /* also toggled by the menu, serial, wakeword.disable */
     if (s_wake_sw && wake_on != lv_obj_has_state(s_wake_sw, LV_STATE_CHECKED)) {
         lv_obj_set_state(s_wake_sw, LV_STATE_CHECKED, wake_on);
+    }
+    if (s_wake_sens) {
+        set_text(s_wake_sens, wake_sens_label(muse_settings_wakeword_sensitivity()));
+    }
+    if (s_wake_end) {
+        set_val(s_wake_end, "%d ms", muse_settings_wakeword_end_silence_ms());
     }
 #endif
     if (s_spk_mute) {   /* muted for as long as it lasts */
@@ -3403,6 +3458,10 @@ static void forget_controls(lv_obj_t *p)
         s_face_avatar_lbl = s_face_size = s_face_size_val = NULL;
     } else if (p == s_tests) {
         s_tests_vib = s_tests_img = s_tests_img_lbl = s_tests_img_note = NULL;
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    } else if (p == s_sound) {
+        s_wake_sw = s_wake_sens = s_wake_end = NULL;
+#endif
 #if MUSE_VIB_TESTS
     } else if (p == s_vib) {
         s_vib_status = s_vib_budget = s_vib_str_val = s_vib_minus = s_vib_plus = s_vib_stop = s_vib_ring_val = NULL;

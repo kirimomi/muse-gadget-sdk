@@ -646,4 +646,13 @@ void ww_runner_set_suppressed(ww_runner_t *r, bool on)
     }
 }
 
+void ww_runner_set_sensitivity(ww_runner_t *r, ww_sensitivity_t sensitivity)
+{
+    if (r != nullptr && r->cfg.sensitivity != sensitivity) {
+        r->cfg.sensitivity = sensitivity;
+        ww_detector_set_sensitivity(&r->detector, sensitivity);
+        WW_LOGI("sensitivity updated: cutoff %.2f", (double)r->detector.cutoff);
+    }
+}
+
 } // extern "C"

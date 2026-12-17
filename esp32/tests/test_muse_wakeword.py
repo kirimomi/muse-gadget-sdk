@@ -21,7 +21,9 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -322,6 +324,58 @@ class WakeWordCore(unittest.TestCase):
         self.run_energy([-4000] * 320, 512)
         self.run_energy([100] * 319 + [9000], 512)   # one loud sample is not speech energy
 
+    def run_gain_rms(self, base_rms, mic_gain_db, ref_gain_db=30):
+        ran = subprocess.run(
+            [str(self.binary), 'gain_rms', str(base_rms), str(mic_gain_db), str(ref_gain_db)],
+            capture_output=True, text=True, env=ENV)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        return int(ran.stdout.strip())
+
+    def test_default_config_uses_1200ms_end_silence(self):
+        ran = subprocess.run([str(self.binary), 'defaults'], capture_output=True, text=True, env=ENV)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        start, end, cap, energy = map(int, ran.stdout.split())
+        self.assertEqual(start, 125)   # 2500 ms / 20 ms
+        self.assertEqual(end, 60)      # 1200 ms / 20 ms
+        self.assertEqual(cap, 750)     # 15000 ms / 20 ms
+        self.assertEqual(energy, 1)
+
+    def test_set_end_silence_updates_live_and_survives_reset(self):
+        ran = subprocess.run([str(self.binary), 'end_silence_update'], capture_output=True, text=True, env=ENV)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertEqual(ran.stdout.strip(), 'end_silence ok')
+
+    def test_energy_rms_compensated_for_lower_mic_gain(self):
+        prev = 0
+        for gain in range(0, 37):
+            got = self.run_gain_rms(512, gain, 30)
+            if gain >= 30:
+                self.assertEqual(got, 512, f'gain={gain}')
+            else:
+                expected = max(1, round(512 * (10.0 ** ((gain - 30) / 20.0))))
+                self.assertEqual(got, expected, f'gain={gain}')
+                self.assertLess(got, 512)
+            self.assertGreaterEqual(got, prev)
+            prev = got
+        # Edge cases: non-positive base returns 0; extreme low gain floors at 1.
+        self.assertEqual(self.run_gain_rms(0, 18, 30), 0)
+        self.assertEqual(self.run_gain_rms(-10, 18, 30), 0)
+        self.assertEqual(self.run_gain_rms(512, -100, 30), 1)
+
+    def test_energy_voiced_with_gain_compensated_threshold(self):
+        # At 18 dB (-12 dB vs 30 dB), threshold drops from 512 to 129:
+        # amplitude 200 fails uncompensated 512 but succeeds at compensated 129.
+        thr_18 = self.run_gain_rms(512, 18, 30)
+        self.assertEqual(thr_18, 129)
+        self.run_energy([200] * 320, 512)
+        self.run_energy([200] * 320, thr_18)
+        self.run_energy([128] * 320, thr_18)
+        self.run_energy([129] * 320, thr_18)
+        # Even at 0 dB gain (threshold=16), digital silence must not read as voiced.
+        thr_0 = self.run_gain_rms(512, 0, 30)
+        self.assertEqual(thr_0, 16)
+        self.run_energy([0] * 320, thr_0)
+
 
 def between(source, start, end):
     at = source.index(start)
@@ -398,6 +452,37 @@ class WakeWordFirmwareContract(unittest.TestCase):
         enable = between(kconfig, 'config MUSE_WAKEWORD_ENABLE', 'choice MUSE_WAKEWORD_SENSITIVITY')
         self.assertIn('default n', enable)
 
+    def test_kconfig_defaults_sensitivity_high_and_end_silence_1200ms(self):
+        kconfig = (WW / 'Kconfig').read_text()
+        sens = between(kconfig, 'choice MUSE_WAKEWORD_SENSITIVITY', 'endchoice')
+        self.assertIn('default MUSE_WAKEWORD_SENSITIVITY_HIGH', sens)
+        end_sil = between(kconfig, 'config MUSE_WAKEWORD_END_SILENCE_MS', 'config MUSE_WAKEWORD_MAX_CAPTURE_MS')
+        self.assertIn('default 1200', end_sil)
+
+    def test_sound_settings_ui_menu_and_glue_wiring(self):
+        ui = (ROOT / 'components/muse/muse_settings_ui.c').read_text()
+        self.assertIn('"Wake sensitivity"', ui)
+        self.assertIn('"End silence"', ui)
+        self.assertIn('muse_wakeword_set_sensitivity', ui)
+        self.assertIn('muse_wakeword_set_end_silence_ms', ui)
+        self.assertIn('muse_settings_wakeword_sensitivity', ui)
+        self.assertIn('muse_settings_wakeword_end_silence_ms', ui)
+
+        menu = (ROOT / 'components/muse/muse_menu.c').read_text()
+        self.assertIn('ITEM_WAKE_SENS', menu)
+        self.assertIn('ITEM_WAKE_END', menu)
+        self.assertIn('muse_wakeword_set_sensitivity', menu)
+        self.assertIn('muse_wakeword_set_end_silence_ms', menu)
+
+        glue = (ROOT / 'components/muse/muse_wakeword_glue.c').read_text()
+        self.assertIn('muse_settings_wakeword_sensitivity()', glue)
+        self.assertIn('muse_settings_wakeword_end_silence_ms()', glue)
+        self.assertIn('ww_runner_set_sensitivity(', glue)
+        self.assertIn('muse_wakeword_core_set_end_silence(', glue)
+        self.assertIn('muse_wakeword_energy_rms_for_gain(', glue)
+        self.assertIn('muse_audio_mic_gain()', glue)
+        self.assertIn('MUSE_MIC_GAIN_TUNED', glue)
+
 
 DETECTOR_HARNESS = r"""
 #include <stdio.h>
@@ -418,6 +503,13 @@ int main(int argc, char **argv) {
     while (fgets(line, sizeof line, stdin)) {
         if (!strncmp(line, "reset", 5)) {
             ww_detector_reset(&det);
+            continue;
+        }
+        if (!strncmp(line, "sens ", 5)) {
+            ww_sensitivity_t next = !strncmp(line + 5, "low", 3) ? WW_SENSITIVITY_LOW
+                                  : !strncmp(line + 5, "high", 4) ? WW_SENSITIVITY_HIGH
+                                  : WW_SENSITIVITY_DEFAULT;
+            ww_detector_set_sensitivity(&det, next);
             continue;
         }
         if (ww_detector_push(&det, strtof(line, NULL))) printf("%d\n", i);
@@ -495,6 +587,20 @@ class WakeWordDetector(unittest.TestCase):
     def test_reset_clears_the_window_and_the_refractory(self):
         _, fired = self.run_detector(['1.0'] * 5 + ['reset'] + ['1.0'] * 5)
         self.assertEqual(fired, [4, 9])
+
+    def test_set_sensitivity_updates_cutoff_live(self):
+        # Start Low (cutoff 0.26): 0.20 never fires. Switch to High (0.13): fires immediately.
+        # Reset and switch to Default (0.22): 0.20 does not fire, 0.23 does.
+        lines = (
+            ['0.20'] * 5
+            + ['sens high', '0.20']
+            + ['reset', 'sens default']
+            + ['0.20'] * 5
+            + ['reset']
+            + ['0.23'] * 5
+        )
+        _, fired = self.run_detector(lines, 'low')
+        self.assertEqual(fired, [5, 15])
 
     def test_matches_the_restated_rule_on_a_long_random_stream(self):
         state, probs = 7, []
@@ -1214,6 +1320,510 @@ class WakeWordHandoff(unittest.TestCase):
         out = self.run_mode()
         self.assertIn('lag 24 backlog 26 seed 50', out)   # a full tap behind: nothing lost
         self.assertIn('lag 0 backlog 2 seed 50', out)
+
+
+WAKEWORD_SETTINGS_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "esp_log.h"
+#ifndef ESP_ERR_NVS_NOT_FOUND
+#define ESP_ERR_NVS_NOT_FOUND 0x1102
+#endif
+#ifndef ESP_ERR_NVS_REMOVE_FAILED
+#define ESP_ERR_NVS_REMOVE_FAILED 0x1108
+#endif
+#undef ESP_LOGI
+#undef ESP_LOGW
+#undef ESP_LOGE
+#define ESP_LOGI(tag, ...) ((void)(tag))
+#define ESP_LOGW(tag, ...) ((void)(tag))
+#define ESP_LOGE(tag, ...) ((void)(tag))
+#include "muse_settings.c"
+
+typedef struct {
+    char key[16];
+    uint8_t kind;   /* 1=u8, 2=u16, 3=str */
+    uint8_t u8;
+    uint16_t u16;
+    char str[64];
+} nv_entry_t;
+
+static nv_entry_t nv[16];
+static int commits;
+
+static int nv_find(const char *key) {
+    for (int i = 0; i < 16; i++) {
+        if (nv[i].kind && !strcmp(nv[i].key, key)) return i;
+    }
+    return -1;
+}
+static int nv_slot(const char *key) {
+    int i = nv_find(key);
+    if (i >= 0) return i;
+    for (int j = 0; j < 16; j++) {
+        if (!nv[j].kind) {
+            strncpy(nv[j].key, key, sizeof(nv[j].key) - 1);
+            nv[j].key[sizeof(nv[j].key) - 1] = '\0';
+            return j;
+        }
+    }
+    assert(!"nv full");
+    return -1;
+}
+
+esp_err_t nvs_flash_init(void) { return ESP_OK; }
+esp_err_t nvs_flash_erase(void) { return ESP_OK; }
+esp_err_t nvs_open(const char *ns, nvs_open_mode_t mode, nvs_handle_t *h) {
+    (void)ns; (void)mode; *h = 1; return ESP_OK;
+}
+esp_err_t nvs_get_u8(nvs_handle_t h, const char *key, uint8_t *v) {
+    (void)h;
+    int i = nv_find(key);
+    if (i < 0 || nv[i].kind != 1) return ESP_ERR_NVS_NOT_FOUND;
+    *v = nv[i].u8;
+    return ESP_OK;
+}
+esp_err_t nvs_set_u8(nvs_handle_t h, const char *key, uint8_t v) {
+    (void)h;
+    int i = nv_slot(key);
+    nv[i].kind = 1;
+    nv[i].u8 = v;
+    return ESP_OK;
+}
+esp_err_t nvs_get_u16(nvs_handle_t h, const char *key, uint16_t *v) {
+    (void)h;
+    int i = nv_find(key);
+    if (i < 0 || nv[i].kind != 2) return ESP_ERR_NVS_NOT_FOUND;
+    *v = nv[i].u16;
+    return ESP_OK;
+}
+esp_err_t nvs_set_u16(nvs_handle_t h, const char *key, uint16_t v) {
+    (void)h;
+    int i = nv_slot(key);
+    nv[i].kind = 2;
+    nv[i].u16 = v;
+    return ESP_OK;
+}
+esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *v, size_t *n) {
+    (void)h;
+    int i = nv_find(key);
+    if (i < 0 || nv[i].kind != 3) return ESP_ERR_NVS_NOT_FOUND;
+    if (!v) { *n = strlen(nv[i].str) + 1; return ESP_OK; }
+    strcpy(v, nv[i].str);
+    return ESP_OK;
+}
+esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *v) {
+    (void)h;
+    int i = nv_slot(key);
+    nv[i].kind = 3;
+    strncpy(nv[i].str, v, sizeof(nv[i].str) - 1);
+    nv[i].str[sizeof(nv[i].str) - 1] = '\0';
+    return ESP_OK;
+}
+esp_err_t nvs_erase_key(nvs_handle_t h, const char *key) {
+    (void)h;
+    int i = nv_find(key);
+    if (i < 0) return ESP_ERR_NVS_NOT_FOUND;
+    memset(&nv[i], 0, sizeof(nv[i]));
+    return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t h) { (void)h; commits++; return ESP_OK; }
+void nvs_close(nvs_handle_t h) { (void)h; }
+SemaphoreHandle_t xSemaphoreCreateMutex(void) { return (void *)1; }
+BaseType_t xSemaphoreTake(SemaphoreHandle_t h, TickType_t w) { (void)h; (void)w; return pdTRUE; }
+BaseType_t xSemaphoreGive(SemaphoreHandle_t h) { (void)h; return pdTRUE; }
+
+static void reboot_sim(const __typeof__(s) *at_boot) {
+    s = *at_boot;
+    atomic_store(&s_wakeword_sens, DEFAULT_WW_SENSITIVITY);
+    atomic_store(&s_wakeword_end_ms, DEFAULT_WW_END_SILENCE_MS);
+    assert(muse_settings_init() == ESP_OK);
+}
+
+int main(void) {
+    const __typeof__(s) at_boot = s;
+
+    /* Fresh boot (empty NVS): defaults are High sensitivity and 1200 ms end silence. */
+    assert(muse_settings_init() == ESP_OK);
+    assert(muse_settings_wakeword_sensitivity() == MUSE_WW_SENS_HIGH);
+    assert(muse_settings_wakeword_end_silence_ms() == 1200);
+    assert(nv_find(MUSE_SETTINGS_KEY_WAKEWORD_SENS) < 0);
+    assert(nv_find(MUSE_SETTINGS_KEY_WAKEWORD_END_MS) < 0);
+
+    /* Change sensitivity to Low and end silence to 2000 ms: persisted in NVS and kept across reboot. */
+    int before_commits = commits;
+    muse_settings_set_wakeword_sensitivity(MUSE_WW_SENS_LOW);
+    muse_settings_set_wakeword_end_silence_ms(2000);
+    assert(commits == before_commits + 2);
+    assert(muse_settings_wakeword_sensitivity() == MUSE_WW_SENS_LOW);
+    assert(muse_settings_wakeword_end_silence_ms() == 2000);
+    assert(nv_find(MUSE_SETTINGS_KEY_WAKEWORD_SENS) >= 0);
+    assert(nv_find(MUSE_SETTINGS_KEY_WAKEWORD_END_MS) >= 0);
+
+    reboot_sim(&at_boot);
+    assert(muse_settings_wakeword_sensitivity() == MUSE_WW_SENS_LOW);
+    assert(muse_settings_wakeword_end_silence_ms() == 2000);
+
+    /* Change to Default sensitivity and 700 ms: survives reboot. */
+    muse_settings_set_wakeword_sensitivity(MUSE_WW_SENS_DEFAULT);
+    muse_settings_set_wakeword_end_silence_ms(700);
+    reboot_sim(&at_boot);
+    assert(muse_settings_wakeword_sensitivity() == MUSE_WW_SENS_DEFAULT);
+    assert(muse_settings_wakeword_end_silence_ms() == 700);
+
+    /* Out-of-range setters clamp cleanly. */
+    muse_settings_set_wakeword_sensitivity((muse_ww_sensitivity_t)99);
+    assert(muse_settings_wakeword_sensitivity() == MUSE_WW_SENS_HIGH);
+    muse_settings_set_wakeword_end_silence_ms(10);
+    assert(muse_settings_wakeword_end_silence_ms() == MUSE_WAKEWORD_END_SILENCE_MIN_MS);
+    muse_settings_set_wakeword_end_silence_ms(9999);
+    assert(muse_settings_wakeword_end_silence_ms() == MUSE_WAKEWORD_END_SILENCE_MAX_MS);
+    reboot_sim(&at_boot);
+    assert(muse_settings_wakeword_sensitivity() == MUSE_WW_SENS_HIGH);
+    assert(muse_settings_wakeword_end_silence_ms() == MUSE_WAKEWORD_END_SILENCE_MAX_MS);
+
+    /* Corrupt NVS values fall back / clamp safely on boot. */
+    nvs_set_u8(1, MUSE_SETTINGS_KEY_WAKEWORD_SENS, 77);
+    nvs_set_u16(1, MUSE_SETTINGS_KEY_WAKEWORD_END_MS, 5);
+    reboot_sim(&at_boot);
+    assert(muse_settings_wakeword_sensitivity() == MUSE_WW_SENS_HIGH);
+    assert(muse_settings_wakeword_end_silence_ms() == MUSE_WAKEWORD_END_SILENCE_MIN_MS);
+
+    /* Owner-change NVS wipe restores defaults after reboot. */
+    memset(nv, 0, sizeof(nv));
+    reboot_sim(&at_boot);
+    assert(muse_settings_wakeword_sensitivity() == MUSE_WW_SENS_HIGH);
+    assert(muse_settings_wakeword_end_silence_ms() == 1200);
+
+    puts("wakeword settings ok");
+    return 0;
+}
+"""
+
+
+class WakeWordSettings(unittest.TestCase):
+    """NVS persistence, reboot retention, clamping, and Settings > Sound UI cycling
+    for wake word sensitivity and end silence."""
+
+    def test_nvs_persistence_defaults_and_reboot_retention(self):
+        muse = ROOT / 'components/muse'
+        fake_headers = (
+            'esp_err.h', 'esp_log.h', 'freertos/FreeRTOS.h', 'freertos/semphr.h',
+            'nvs.h', 'nvs_flash.h',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            for source in muse.glob('*.h'):
+                shutil.copyfile(source, stage / source.name)
+            shutil.copyfile(muse / 'muse_settings.c', stage / 'muse_settings.c')
+            shutil.copyfile(ROOT / 'tests/muse_ptt_ui_fakes.h', stage / 'muse_ptt_ui_fakes.h')
+            for name in fake_headers:
+                p = stage / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('#include "muse_ptt_ui_fakes.h"\n')
+            (stage / 'sdkconfig.h').write_text(
+                '#define CONFIG_MUSE_DEFAULT_VOLUME 20\n'
+                '#define CONFIG_MUSE_WAKEWORD_ENABLE 1\n'
+            )
+            harness = stage / 'ww_settings_harness.c'
+            harness.write_text(WAKEWORD_SETTINGS_HARNESS)
+            exe = stage / 'ww_settings'
+            cc = shlex.split(os.environ.get('CC', 'cc'))
+            link_gc = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections']
+            built = subprocess.run(
+                [*cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                 '-Wno-unused-parameter', '-Wno-unused-function',
+                 '-DESP_ERR_INVALID_ARG=0x102', '-ffunction-sections', '-fdata-sections',
+                 *link_gc, *SANITIZE,
+                 '-include', str(ROOT / 'tests/host_compat.h'),
+                 '-I', str(stage), str(harness), '-o', str(exe)],
+                capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(exe)], capture_output=True, text=True, env=ENV)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            self.assertEqual(ran.stdout.strip(), 'wakeword settings ok')
+
+    def test_sound_ui_cycling_logic(self):
+        ui = (ROOT / 'components/muse/muse_settings_ui.c').read_text()
+
+        def extract_fn(src, prefix):
+            start = src.index(prefix)
+            brace = src.index('{', start)
+            depth, end = 1, brace + 1
+            while depth:
+                depth += (src[end] == '{') - (src[end] == '}')
+                end += 1
+            return src[start:end]
+
+        choices = re.search(r'static const int WAKE_END_CHOICES\[\] = \{.*?\};', ui)[0]
+        label_fn = extract_fn(ui, 'static const char *wake_sens_label(')
+        on_sens_fn = extract_fn(ui, 'static void on_wake_sens(')
+        on_end_fn = extract_fn(ui, 'static void on_wake_end(')
+
+        c_src = (
+            r"""
+#include <assert.h>
+#include <string.h>
+typedef int lv_event_t;
+typedef enum { MUSE_WW_SENS_LOW = 0, MUSE_WW_SENS_DEFAULT = 1, MUSE_WW_SENS_HIGH = 2 } muse_ww_sensitivity_t;
+static muse_ww_sensitivity_t g_sens = MUSE_WW_SENS_HIGH;
+static int g_end_ms = 1200;
+static int g_ticks = 0;
+static muse_ww_sensitivity_t muse_settings_wakeword_sensitivity(void) { return g_sens; }
+static int muse_settings_wakeword_end_silence_ms(void) { return g_end_ms; }
+static void muse_wakeword_set_sensitivity(int s) { g_sens = (muse_ww_sensitivity_t)s; }
+static void muse_wakeword_set_end_silence_ms(int ms) { g_end_ms = ms; }
+static void tick_sound(void) { g_ticks++; }
+"""
+            + choices
+            + '\n#define WAKE_END_COUNT (int)(sizeof(WAKE_END_CHOICES) / sizeof(WAKE_END_CHOICES[0]))\n'
+            + label_fn + '\n' + on_sens_fn + '\n' + on_end_fn + '\n'
+            + r"""
+int main(void) {
+    assert(!strcmp(wake_sens_label(MUSE_WW_SENS_LOW), "Low"));
+    assert(!strcmp(wake_sens_label(MUSE_WW_SENS_DEFAULT), "Medium"));
+    assert(!strcmp(wake_sens_label(MUSE_WW_SENS_HIGH), "High"));
+
+    /* High -> Low -> Medium -> High */
+    on_wake_sens(NULL); assert(g_sens == MUSE_WW_SENS_LOW);
+    on_wake_sens(NULL); assert(g_sens == MUSE_WW_SENS_DEFAULT);
+    on_wake_sens(NULL); assert(g_sens == MUSE_WW_SENS_HIGH);
+
+    /* 1200 -> 1500 -> 2000 -> 3000 -> 500 -> 700 -> 1000 -> 1200 */
+    const int seq[] = { 1500, 2000, 3000, 500, 700, 1000, 1200 };
+    for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+        on_wake_end(NULL);
+        assert(g_end_ms == seq[i]);
+    }
+    /* Custom value advances to next higher preset; above max wraps to 500. */
+    g_end_ms = 850;
+    on_wake_end(NULL);
+    assert(g_end_ms == 1000);
+    g_end_ms = 4000;
+    on_wake_end(NULL);
+    assert(g_end_ms == 500);
+    assert(g_ticks == 12);
+    return 0;
+}
+"""
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'ui_cycle.c'
+            exe = Path(tmp) / 'ui_cycle'
+            src.write_text(c_src)
+            cc = shlex.split(os.environ.get('CC', 'cc'))
+            built = subprocess.run(
+                [*cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', *SANITIZE,
+                 '-include', str(ROOT / 'tests/host_compat.h'), str(src), '-o', str(exe)],
+                capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(exe)], capture_output=True, text=True, env=ENV)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+
+    def test_glue_runtime_updates_and_mic_gain_compensation(self):
+        glue_harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "muse_wakeword_glue.c"
+
+static ww_sensitivity_t g_runner_init_sens = WW_SENSITIVITY_LOW;
+static ww_sensitivity_t g_runner_live_sens = WW_SENSITIVITY_LOW;
+static int g_runner_sens_calls = 0;
+static int g_mic_gain_db = MUSE_MIC_GAIN_TUNED;
+static bool g_ww_on = false;
+static muse_ww_sensitivity_t g_ww_sens = MUSE_WW_SENS_HIGH;
+static int g_ww_end_ms = MUSE_WAKEWORD_END_SILENCE_DEFAULT_MS;
+
+int muse_audio_mic_gain(void) { return g_mic_gain_db; }
+bool muse_settings_wakeword_on(void) { return g_ww_on; }
+void muse_settings_set_wakeword_on(bool on) { g_ww_on = on; }
+muse_ww_sensitivity_t muse_settings_wakeword_sensitivity(void) { return g_ww_sens; }
+void muse_settings_set_wakeword_sensitivity(muse_ww_sensitivity_t sens) {
+    if (sens < MUSE_WW_SENS_LOW) sens = MUSE_WW_SENS_LOW;
+    if (sens > MUSE_WW_SENS_HIGH) sens = MUSE_WW_SENS_HIGH;
+    g_ww_sens = sens;
+}
+int muse_settings_wakeword_end_silence_ms(void) { return g_ww_end_ms; }
+void muse_settings_set_wakeword_end_silence_ms(int ms) {
+    if (ms < MUSE_WAKEWORD_END_SILENCE_MIN_MS) ms = MUSE_WAKEWORD_END_SILENCE_MIN_MS;
+    if (ms > MUSE_WAKEWORD_END_SILENCE_MAX_MS) ms = MUSE_WAKEWORD_END_SILENCE_MAX_MS;
+    g_ww_end_ms = ms;
+}
+
+ww_runner_t *ww_runner_create(const ww_config_t *cfg) {
+    g_runner_init_sens = cfg->sensitivity;
+    g_runner_live_sens = cfg->sensitivity;
+    return (ww_runner_t *)1;
+}
+void ww_runner_destroy(ww_runner_t *r) { (void)r; }
+void ww_runner_reset(ww_runner_t *r) { (void)r; }
+ww_event_t ww_runner_feed(ww_runner_t *r, const int16_t *pcm, size_t frames) {
+    (void)r; (void)pcm; (void)frames; return WW_EVENT_NONE;
+}
+void ww_runner_set_listening(ww_runner_t *r, bool on) { (void)r; (void)on; }
+void ww_runner_set_suppressed(ww_runner_t *r, bool on) { (void)r; (void)on; }
+void ww_runner_set_sensitivity(ww_runner_t *r, ww_sensitivity_t s) {
+    (void)r; g_runner_live_sens = s; g_runner_sens_calls++;
+}
+bool ww_runner_ok(ww_runner_t *r) { (void)r; return true; }
+
+int main(void) {
+    assert(muse_wakeword_init((QueueHandle_t)1) == ESP_OK);
+    /* Init applies persisted/default sensitivity (High) and end silence (1200 ms = 60 chunks). */
+    assert(g_runner_init_sens == WW_SENSITIVITY_HIGH);
+    assert(s_core.cfg.end_silence_chunks == 60);
+
+    muse_wakeword_status_t st;
+    muse_wakeword_status(&st);
+    assert(st.sensitivity == MUSE_WW_SENS_HIGH && st.end_silence_ms == 1200);
+
+    /* Live settings change propagates to runner and core on apply_requests(). */
+    muse_wakeword_set_sensitivity(MUSE_WW_SENS_LOW);
+    muse_wakeword_set_end_silence_ms(2000);
+    apply_requests();
+    assert(g_runner_sens_calls == 1 && g_runner_live_sens == WW_SENSITIVITY_LOW);
+    assert(s_core.cfg.end_silence_chunks == 100);
+    muse_wakeword_status(&st);
+    assert(st.sensitivity == MUSE_WW_SENS_LOW && st.end_silence_ms == 2000);
+
+    /* Mic gain compensation in next_input(): amplitude 200 fails at 30 dB (thr=512)
+     * but passes at 18 dB (thr=129); silence stays unvoiced even at 0 dB (thr=16). */
+    int16_t quiet_speech[MUSE_AUDIO_CHUNK];
+    int16_t silence[MUSE_AUDIO_CHUNK];
+    for (int i = 0; i < MUSE_AUDIO_CHUNK; i++) {
+        quiet_speech[i] = 200;
+        silence[i] = 0;
+    }
+    g_mic_gain_db = 30;
+    assert(!next_input(quiet_speech).voiced);
+    g_mic_gain_db = 36;
+    assert(!next_input(quiet_speech).voiced);
+    g_mic_gain_db = 18;
+    assert(next_input(quiet_speech).voiced);
+    g_mic_gain_db = 0;
+    assert(!next_input(silence).voiced);
+
+    puts("glue ok");
+    return 0;
+}
+"""
+        fakes_h = r"""
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_ERR_NO_MEM 0x101
+#define ESP_ERR_NOT_SUPPORTED 0x106
+#define ESP_LOGI(tag, ...) ((void)(tag))
+#define ESP_LOGW(tag, ...) ((void)(tag))
+#define ESP_LOGE(tag, ...) ((void)(tag))
+
+typedef void *QueueHandle_t;
+typedef void *StreamBufferHandle_t;
+typedef int BaseType_t;
+typedef uint32_t TickType_t;
+#define pdPASS 1
+#define pdTRUE 1
+#define pdMS_TO_TICKS(ms) (ms)
+
+#define MUSE_AUDIO_RATE 16000
+#define MUSE_AUDIO_CHUNK 320
+#define MUSE_AUDIO_CORE 0
+#define MUSE_BIG_CAPS 0
+#define MUSE_MIC_GAIN_TUNED 30
+
+#define CONFIG_MUSE_WAKEWORD_ENABLE 1
+#define CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS 2500
+#define CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS 15000
+
+typedef enum { MUSE_WW_SENS_LOW = 0, MUSE_WW_SENS_DEFAULT = 1, MUSE_WW_SENS_HIGH = 2 } muse_ww_sensitivity_t;
+#define MUSE_WAKEWORD_END_SILENCE_MIN_MS 100
+#define MUSE_WAKEWORD_END_SILENCE_MAX_MS 5000
+#define MUSE_WAKEWORD_END_SILENCE_DEFAULT_MS 1200
+
+typedef enum { MUSE_PTT_DOWN = 1, MUSE_PTT_UP = 2 } muse_ptt_t;
+typedef struct { muse_ptt_t type; bool synthetic; uint32_t epoch; int64_t at_us; uint32_t disables; } muse_input_event_t;
+typedef enum { MUSE_MODE_IDLE = 0, MUSE_MODE_LISTENING = 1 } muse_mode_t;
+
+static inline void *heap_caps_malloc(size_t n, uint32_t caps) { (void)caps; return malloc(n); }
+static inline int64_t esp_timer_get_time(void) { return 0; }
+static inline StreamBufferHandle_t xStreamBufferCreateWithCaps(size_t n, size_t trig, uint32_t caps) {
+    (void)n; (void)trig; (void)caps; return (StreamBufferHandle_t)1;
+}
+static inline void vStreamBufferDeleteWithCaps(StreamBufferHandle_t sb) { (void)sb; }
+static inline size_t xStreamBufferSpacesAvailable(StreamBufferHandle_t sb) { (void)sb; return 1024; }
+static inline size_t xStreamBufferSend(StreamBufferHandle_t sb, const void *d, size_t n, TickType_t t) {
+    (void)sb; (void)d; (void)t; return n;
+}
+static inline size_t xStreamBufferReceive(StreamBufferHandle_t sb, void *d, size_t n, TickType_t t) {
+    (void)sb; (void)d; (void)n; (void)t; return 0;
+}
+static inline BaseType_t xStreamBufferReset(StreamBufferHandle_t sb) { (void)sb; return pdPASS; }
+static inline BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*fn)(void *), const char *name, uint32_t stack,
+                                                         void *arg, int prio, void *h, int core, uint32_t caps) {
+    (void)fn; (void)name; (void)stack; (void)arg; (void)prio; (void)h; (void)core; (void)caps; return pdPASS;
+}
+static inline BaseType_t xQueueSend(QueueHandle_t q, const void *ev, TickType_t t) {
+    (void)q; (void)ev; (void)t; return pdTRUE;
+}
+
+int muse_audio_mic_gain(void);
+static inline uint32_t muse_input_call_epoch(void) { return 0; }
+bool muse_settings_wakeword_on(void);
+void muse_settings_set_wakeword_on(bool on);
+muse_ww_sensitivity_t muse_settings_wakeword_sensitivity(void);
+void muse_settings_set_wakeword_sensitivity(muse_ww_sensitivity_t sens);
+int muse_settings_wakeword_end_silence_ms(void);
+void muse_settings_set_wakeword_end_silence_ms(int ms);
+static inline void muse_state_set_asleep(bool a) { (void)a; }
+static inline void muse_state_set_caption(const char *fmt, ...) { (void)fmt; }
+static inline void muse_state_set_mode(muse_mode_t m) { (void)m; }
+static inline muse_mode_t muse_state_mode(void *p) { (void)p; return MUSE_MODE_IDLE; }
+static inline void muse_state_nudge(void) {}
+static inline bool muse_voice_resting(void) { return false; }
+static inline void muse_voice_seed_preroll(const int16_t *pcm, size_t frames) { (void)pcm; (void)frames; }
+"""
+        fake_headers = (
+            'sdkconfig.h', 'esp_err.h', 'esp_heap_caps.h', 'esp_log.h', 'esp_timer.h',
+            'freertos/FreeRTOS.h', 'freertos/queue.h', 'freertos/idf_additions.h',
+            'freertos/stream_buffer.h', 'freertos/task.h',
+            'muse_audio.h', 'muse_input.h', 'muse_mem.h', 'muse_settings.h',
+            'muse_state.h', 'muse_voice.h',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            (stage / 'glue_fakes.h').write_text(fakes_h)
+            for name in fake_headers:
+                p = stage / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('#include "glue_fakes.h"\n')
+            shutil.copyfile(ROOT / 'components/muse/muse_wakeword_glue.h', stage / 'muse_wakeword_glue.h')
+            shutil.copyfile(ROOT / 'components/muse/muse_wakeword_glue.c', stage / 'muse_wakeword_glue.c')
+            harness = stage / 'glue_harness.c'
+            harness.write_text(glue_harness)
+            exe = stage / 'glue_test'
+            cc = shlex.split(os.environ.get('CC', 'cc'))
+            built = subprocess.run(
+                [*cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                 '-Wno-unused-function', *SANITIZE,
+                 '-include', str(ROOT / 'tests/host_compat.h'),
+                 '-I', str(stage), '-I', str(WW / 'include'),
+                 str(harness), str(WW / 'muse_wakeword_core.c'), '-o', str(exe)],
+                capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(exe)], capture_output=True, text=True, env=ENV)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            self.assertEqual(ran.stdout.strip(), 'glue ok')
 
 
 if __name__ == '__main__':

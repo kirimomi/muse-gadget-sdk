@@ -52,6 +52,7 @@ typedef struct {
 
 float ww_detector_cutoff(ww_sensitivity_t sensitivity);
 void ww_detector_init(ww_detector_t *detector, ww_sensitivity_t sensitivity);
+void ww_detector_set_sensitivity(ww_detector_t *detector, ww_sensitivity_t sensitivity);
 void ww_detector_reset(ww_detector_t *detector);
 
 /* Feed one inference's probability (0..1); true exactly on the firing one. */

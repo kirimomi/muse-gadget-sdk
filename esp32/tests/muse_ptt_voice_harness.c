@@ -40,6 +40,10 @@ static int note_ptt_calls;
 void muse_wakeword_note_ptt(bool down) { (void)down; note_ptt_calls++; }
 void muse_wakeword_set_enabled(bool on) { (void)on; }
 bool muse_wakeword_enabled(void) { return false; }
+void muse_wakeword_set_sensitivity(int sensitivity) { (void)sensitivity; }
+int muse_wakeword_sensitivity(void) { return MUSE_WW_SENS_HIGH; }
+void muse_wakeword_set_end_silence_ms(int ms) { (void)ms; }
+int muse_wakeword_end_silence_ms(void) { return MUSE_WAKEWORD_END_SILENCE_DEFAULT_MS; }
 /* Scenarios 100 and 101 turn listening off (the disable generation moves). */
 static bool turn_wanted=true;
 static uint32_t wanted_disables;

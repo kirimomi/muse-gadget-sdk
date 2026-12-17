@@ -3223,15 +3223,45 @@ static bool console_command(char *line, bool whole)
     }
 #endif
 #if CONFIG_MUSE_WAKEWORD_ENABLE
-    if (!strcmp(line, "wake") || !strcmp(line, "wake.on") || !strcmp(line, "wake.off")) {
-        if (line[4] == '.') {
-            muse_wakeword_set_enabled(!strcmp(line, "wake.on"));
+    if (!strcmp(line, "wake") || !strcmp(line, "wake.on") || !strcmp(line, "wake.off") ||
+        !strncmp(line, "wake.sens=", 10) || !strncmp(line, "wake.end_silence=", 17)) {
+        if (!strcmp(line, "wake.on")) {
+            muse_wakeword_set_enabled(true);
+        } else if (!strcmp(line, "wake.off")) {
+            muse_wakeword_set_enabled(false);
+        } else if (!strncmp(line, "wake.sens=", 10)) {
+            const char *v = line + 10;
+            if (!strcmp(v, "low")) {
+                muse_wakeword_set_sensitivity(MUSE_WW_SENS_LOW);
+            } else if (!strcmp(v, "default") || !strcmp(v, "medium")) {
+                muse_wakeword_set_sensitivity(MUSE_WW_SENS_DEFAULT);
+            } else if (!strcmp(v, "high")) {
+                muse_wakeword_set_sensitivity(MUSE_WW_SENS_HIGH);
+            } else {
+                printf("@wake error invalid sensitivity\n");
+                fflush(stdout);
+                return true;
+            }
+        } else if (!strncmp(line, "wake.end_silence=", 17)) {
+            char *end = NULL;
+            long ms = strtol(line + 17, &end, 10);
+            if (line[17] == '\0' || !end || *end != '\0' ||
+                ms < MUSE_WAKEWORD_END_SILENCE_MIN_MS || ms > MUSE_WAKEWORD_END_SILENCE_MAX_MS) {
+                printf("@wake error invalid end_silence\n");
+                fflush(stdout);
+                return true;
+            }
+            muse_wakeword_set_end_silence_ms((int)ms);
         }
         muse_wakeword_status_t st;
         muse_wakeword_status(&st);
-        printf("@wake {\"enabled\":%s,\"listening\":%s,\"runner\":\"%s\",\"wakes\":%u,\"cancels\":%u,"
-               "\"submits\":%u,\"drops\":%u}\n",
+        const char *sens_name = st.sensitivity == MUSE_WW_SENS_LOW     ? "low"
+                              : st.sensitivity == MUSE_WW_SENS_DEFAULT ? "default"
+                                                                       : "high";
+        printf("@wake {\"enabled\":%s,\"listening\":%s,\"runner\":\"%s\",\"sensitivity\":\"%s\","
+               "\"end_silence_ms\":%d,\"wakes\":%u,\"cancels\":%u,\"submits\":%u,\"drops\":%u}\n",
                st.enabled ? "true" : "false", st.listening ? "true" : "false", st.runner,
+               sens_name, st.end_silence_ms,
                (unsigned)st.wakes, (unsigned)st.cancels, (unsigned)st.submits,
                (unsigned)st.dropped_frames);
         fflush(stdout);

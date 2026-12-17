@@ -91,6 +91,20 @@ static const char *TAG = "muse_settings";
 #define DEFAULT_CAMERA_COUNTDOWN_MS MUSE_CAMERA_COUNTDOWN_DEFAULT_MS
 #endif
 #endif
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+#if defined(CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW) && CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW
+#define DEFAULT_WW_SENSITIVITY MUSE_WW_SENS_LOW
+#elif defined(CONFIG_MUSE_WAKEWORD_SENSITIVITY_DEFAULT) && CONFIG_MUSE_WAKEWORD_SENSITIVITY_DEFAULT
+#define DEFAULT_WW_SENSITIVITY MUSE_WW_SENS_DEFAULT
+#else
+#define DEFAULT_WW_SENSITIVITY MUSE_WW_SENS_HIGH
+#endif
+#ifdef CONFIG_MUSE_WAKEWORD_END_SILENCE_MS
+#define DEFAULT_WW_END_SILENCE_MS CONFIG_MUSE_WAKEWORD_END_SILENCE_MS
+#else
+#define DEFAULT_WW_END_SILENCE_MS MUSE_WAKEWORD_END_SILENCE_DEFAULT_MS
+#endif
+#endif
 
 static struct {
     uint8_t volume;
@@ -180,6 +194,10 @@ static atomic_uint s_avatar_source;
 #if CONFIG_MUSE_GEMINI_TTS
 static atomic_uint s_tts_gain_db = DEFAULT_TTS_GAIN_DB;
 static atomic_uint s_cartesia_idle_s = DEFAULT_CARTESIA_IDLE_S;
+#endif
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+static atomic_uint s_wakeword_sens = DEFAULT_WW_SENSITIVITY;
+static atomic_uint s_wakeword_end_ms = DEFAULT_WW_END_SILENCE_MS;
 #endif
 static muse_setting_cb_t s_observer;   /* a second listener: the musegadgets client's reports */
 static void (*s_token_observer)(bool stored);   /* the hand-set token was stored (true) or cleared */
@@ -418,6 +436,20 @@ esp_err_t muse_settings_init(void)
     } else {
         s.camera_countdown_ms = DEFAULT_CAMERA_COUNTDOWN_MS;
     }
+#endif
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    uint8_t ww_sens = DEFAULT_WW_SENSITIVITY;
+    if (nvs_get_u8(s_nvs, MUSE_SETTINGS_KEY_WAKEWORD_SENS, &b) == ESP_OK && b <= MUSE_WW_SENS_HIGH) {
+        ww_sens = b;
+    }
+    atomic_store(&s_wakeword_sens, ww_sens);
+    uint16_t ww_end_ms = DEFAULT_WW_END_SILENCE_MS;
+    if (nvs_get_u16(s_nvs, MUSE_SETTINGS_KEY_WAKEWORD_END_MS, &ww_end_ms) == ESP_OK) {
+        ww_end_ms = (uint16_t)clampi(ww_end_ms, MUSE_WAKEWORD_END_SILENCE_MIN_MS, MUSE_WAKEWORD_END_SILENCE_MAX_MS);
+    } else {
+        ww_end_ms = DEFAULT_WW_END_SILENCE_MS;
+    }
+    atomic_store(&s_wakeword_end_ms, ww_end_ms);
 #endif
 
     s.volume = clampi(s.volume, 0, 100);
@@ -944,6 +976,33 @@ void muse_settings_set_wakeword_on(bool on)
         erase_key(MUSE_SETTINGS_KEY_WAKEWORD);
     }
     notify(MUSE_SETTING_WAKEWORD);
+}
+
+muse_ww_sensitivity_t muse_settings_wakeword_sensitivity(void)
+{
+    unsigned v = atomic_load(&s_wakeword_sens);
+    return v <= MUSE_WW_SENS_HIGH ? (muse_ww_sensitivity_t)v : DEFAULT_WW_SENSITIVITY;
+}
+
+void muse_settings_set_wakeword_sensitivity(muse_ww_sensitivity_t sens)
+{
+    uint8_t v = (uint8_t)clampi((int)sens, MUSE_WW_SENS_LOW, MUSE_WW_SENS_HIGH);
+    atomic_store(&s_wakeword_sens, v);
+    save_u8(MUSE_SETTINGS_KEY_WAKEWORD_SENS, v);
+}
+
+int muse_settings_wakeword_end_silence_ms(void)
+{
+    int v = (int)atomic_load(&s_wakeword_end_ms);
+    return clampi(v, MUSE_WAKEWORD_END_SILENCE_MIN_MS, MUSE_WAKEWORD_END_SILENCE_MAX_MS);
+}
+
+void muse_settings_set_wakeword_end_silence_ms(int ms)
+{
+    uint16_t v = (uint16_t)clampi(ms, MUSE_WAKEWORD_END_SILENCE_MIN_MS, MUSE_WAKEWORD_END_SILENCE_MAX_MS);
+    atomic_store(&s_wakeword_end_ms, v);
+    nvs_set_u16(s_nvs, MUSE_SETTINGS_KEY_WAKEWORD_END_MS, v);
+    nvs_commit(s_nvs);
 }
 #endif
 

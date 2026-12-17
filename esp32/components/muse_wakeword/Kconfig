@@ -63,7 +63,7 @@ menu "Muse wake word"
 
     choice MUSE_WAKEWORD_SENSITIVITY
         prompt "Wake word sensitivity"
-        default MUSE_WAKEWORD_SENSITIVITY_DEFAULT
+        default MUSE_WAKEWORD_SENSITIVITY_HIGH
         depends on MUSE_WAKEWORD_ENABLE
         help
             The detector's cutoff on the mean of the model's last five
@@ -111,7 +111,7 @@ menu "Muse wake word"
 
     config MUSE_WAKEWORD_END_SILENCE_MS
         int "Trailing silence that ends a hands-free turn (ms)"
-        default 700
+        default 1200
         range 100 5000
         depends on MUSE_WAKEWORD_ENABLE
 

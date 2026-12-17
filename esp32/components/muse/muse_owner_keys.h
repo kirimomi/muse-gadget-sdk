@@ -31,6 +31,8 @@
 #define MUSE_SETTINGS_KEY_TOKEN "token"
 #define MUSE_SETTINGS_KEY_DEVELOPER "developer"
 #define MUSE_SETTINGS_KEY_WAKEWORD "ww_on"
+#define MUSE_SETTINGS_KEY_WAKEWORD_SENS "ww_sens"
+#define MUSE_SETTINGS_KEY_WAKEWORD_END_MS "ww_end_ms"
 #define MUSE_SETTINGS_KEY_PHOTO_NOTES "photo_notes"
 #define MUSE_SETTINGS_KEY_CAMERA_COUNTDOWN_MS "cam_cd_ms"
 #define MUSE_SETTINGS_KEY_SLEEP_WIFI_OFF "sleep_wifi"

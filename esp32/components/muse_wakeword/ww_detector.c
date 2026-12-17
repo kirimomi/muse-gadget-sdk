@@ -40,6 +40,14 @@ void ww_detector_init(ww_detector_t *detector, ww_sensitivity_t sensitivity)
     detector->cutoff = ww_detector_cutoff(sensitivity);
 }
 
+void ww_detector_set_sensitivity(ww_detector_t *detector, ww_sensitivity_t sensitivity)
+{
+    if (detector == NULL) {
+        return;
+    }
+    detector->cutoff = ww_detector_cutoff(sensitivity);
+}
+
 void ww_detector_reset(ww_detector_t *detector)
 {
     if (detector == NULL) {

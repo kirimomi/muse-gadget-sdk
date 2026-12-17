@@ -168,6 +168,73 @@ static int energy_main(int argc, char **argv)
     return 0;
 }
 
+static int gain_rms_main(int argc, char **argv)
+{
+    if (argc != 5) {
+        return 2;
+    }
+    int32_t base = (int32_t)strtol(argv[2], NULL, 10);
+    int gain = (int)strtol(argv[3], NULL, 10);
+    int ref = (int)strtol(argv[4], NULL, 10);
+    printf("%ld\n", (long)muse_wakeword_energy_rms_for_gain(base, gain, ref));
+    return 0;
+}
+
+static int defaults_main(void)
+{
+    muse_wakeword_config_t cfg = muse_wakeword_default_config();
+    printf("%u %u %u %d\n", (unsigned)cfg.start_timeout_chunks, (unsigned)cfg.end_silence_chunks,
+           (unsigned)cfg.max_capture_chunks, cfg.energy_endpointing ? 1 : 0);
+    return 0;
+}
+
+static int end_silence_update_main(void)
+{
+    muse_wakeword_core_t core;
+    muse_wakeword_core_init(&core, NULL);
+    if (core.cfg.end_silence_chunks != muse_wakeword_ms_to_chunks(1200)) {
+        return 10;
+    }
+    /* Lower end silence live to 2 chunks; capture must submit on the 2nd silent chunk. */
+    muse_wakeword_core_set_end_silence(&core, 2);
+    muse_wakeword_input_t wake = { .event = WW_EVENT_WAKE, .enabled = true };
+    muse_wakeword_input_t talk = { .voiced = true, .enabled = true };
+    muse_wakeword_input_t quiet = { .enabled = true };
+    muse_wakeword_core_tick(&core, &wake);
+    if (!(muse_wakeword_core_tick(&core, &talk) & MUSE_WW_ACTION_POST_PTT_DOWN)) {
+        return 11;
+    }
+    if (muse_wakeword_core_tick(&core, &quiet) != MUSE_WW_ACTION_NONE) {
+        return 12;
+    }
+    if (!(muse_wakeword_core_tick(&core, &quiet) & MUSE_WW_ACTION_SUBMITTED)) {
+        return 13;
+    }
+    /* Zero clamps to 1 chunk. */
+    muse_wakeword_core_set_end_silence(&core, 0);
+    if (core.cfg.end_silence_chunks != 1) {
+        return 14;
+    }
+    /* Updating to 5 chunks persists across reset(). */
+    muse_wakeword_core_set_end_silence(&core, 5);
+    muse_wakeword_core_reset(&core);
+    if (core.cfg.end_silence_chunks != 5) {
+        return 15;
+    }
+    muse_wakeword_core_tick(&core, &wake);
+    muse_wakeword_core_tick(&core, &talk);
+    for (int i = 0; i < 4; i++) {
+        if (muse_wakeword_core_tick(&core, &quiet) != MUSE_WW_ACTION_NONE) {
+            return 16;
+        }
+    }
+    if (!(muse_wakeword_core_tick(&core, &quiet) & MUSE_WW_ACTION_SUBMITTED)) {
+        return 17;
+    }
+    printf("end_silence ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -181,6 +248,15 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "energy")) {
         return energy_main(argc, argv);
+    }
+    if (!strcmp(argv[1], "gain_rms")) {
+        return gain_rms_main(argc, argv);
+    }
+    if (!strcmp(argv[1], "defaults")) {
+        return defaults_main();
+    }
+    if (!strcmp(argv[1], "end_silence_update")) {
+        return end_silence_update_main();
     }
     return 2;
 }

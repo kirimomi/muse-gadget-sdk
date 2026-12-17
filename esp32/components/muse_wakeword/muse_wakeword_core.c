@@ -30,7 +30,7 @@ muse_wakeword_config_t muse_wakeword_default_config(void)
 {
     return (muse_wakeword_config_t){
         .start_timeout_chunks = muse_wakeword_ms_to_chunks(2500),
-        .end_silence_chunks = muse_wakeword_ms_to_chunks(700),
+        .end_silence_chunks = muse_wakeword_ms_to_chunks(1200),
         .max_capture_chunks = muse_wakeword_ms_to_chunks(15000),
         .energy_endpointing = true,
     };
@@ -64,6 +64,14 @@ void muse_wakeword_core_reset(muse_wakeword_core_t *core)
     }
     muse_wakeword_config_t cfg = core->cfg;
     muse_wakeword_core_init(core, &cfg);
+}
+
+void muse_wakeword_core_set_end_silence(muse_wakeword_core_t *core, uint32_t end_silence_chunks)
+{
+    if (!core) {
+        return;
+    }
+    core->cfg.end_silence_chunks = end_silence_chunks ? end_silence_chunks : 1;
 }
 
 muse_ww_state_t muse_wakeword_core_state(const muse_wakeword_core_t *core)
@@ -239,6 +247,27 @@ uint32_t muse_wakeword_core_tick(muse_wakeword_core_t *core, const muse_wakeword
         return MUSE_WW_ACTION_NONE;
     }
     return MUSE_WW_ACTION_NONE;
+}
+
+int32_t muse_wakeword_energy_rms_for_gain(int32_t base_rms, int mic_gain_db, int ref_gain_db)
+{
+    /* round(32768 * 10^(-d / 20)) for d = 0..19 dB */
+    static const uint16_t q15_atten[20] = {
+        32768, 29205, 26029, 23198, 20675, 18427, 16423, 14637, 13045, 11627,
+        10362,  9235,  8231,  7336,  6538,  5827,  5193,  4629,  4125,  3677,
+    };
+    if (base_rms <= 0) {
+        return 0;
+    }
+    if (mic_gain_db >= ref_gain_db) {
+        return base_rms;
+    }
+    int64_t drop_db = (int64_t)ref_gain_db - (int64_t)mic_gain_db;
+    int64_t scaled = ((int64_t)base_rms * q15_atten[drop_db % 20] + 16384) >> 15;
+    for (int64_t decades = drop_db / 20; decades > 0 && scaled > 1; decades--) {
+        scaled = (scaled + 5) / 10;
+    }
+    return scaled < 1 ? 1 : (int32_t)scaled;
 }
 
 bool muse_wakeword_energy_voiced(const int16_t *pcm, size_t frames, int32_t rms_threshold)

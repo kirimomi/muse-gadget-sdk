@@ -52,6 +52,10 @@ _Static_assert(MUSE_WAKEWORD_BACKLOG_CHUNKS >= TAP_CHUNKS + 2,
                "the recorder's backlog must cover a full tap plus the chunks read before it starts");
 _Static_assert((MUSE_WAKEWORD_BACKLOG_CHUNKS & (MUSE_WAKEWORD_BACKLOG_CHUNKS - 1)) == 0,
                "a power of two keeps the history's slots continuous across the number wrap");
+_Static_assert((int)MUSE_WW_SENS_LOW == (int)WW_SENSITIVITY_LOW &&
+               (int)MUSE_WW_SENS_DEFAULT == (int)WW_SENSITIVITY_DEFAULT &&
+               (int)MUSE_WW_SENS_HIGH == (int)WW_SENSITIVITY_HIGH,
+               "muse_settings and ww_runner sensitivity enums must match");
 #define PRE_FRAMES (MUSE_AUDIO_RATE)                   /* 1 s of upload pre-roll */
 #define WAKE_TASK_STACK 8192
 #define WAKE_TASK_PRIO 5                               /* below muse_voice (6) */
@@ -99,6 +103,10 @@ static atomic_bool s_pending_down, s_pending_up;   /* physical, from muse_voice 
 static volatile bool s_applied_enabled;   /* wake task applies; taps/status read */
 static bool s_applied_playback;           /* wake task only */
 static bool s_applied_ptt_turn;           /* wake task only */
+static atomic_int s_sensitivity;          /* desired sensitivity (muse_ww_sensitivity_t) */
+static int s_applied_sensitivity;         /* wake task only */
+static atomic_int s_end_silence_ms;       /* desired trailing silence (ms) */
+static int s_applied_end_silence_ms;      /* wake task only */
 static muse_wakeword_stats_t s_stats_snap;   /* wake task writes, status reads */
 static int s_state_snap;
 static volatile bool s_runner_ok = true;   /* wake task writes: the runner can detect */
@@ -225,6 +233,28 @@ void muse_wakeword_set_enabled(bool on)
     /* A voice task resting asleep on battery re-checks now rather than at
      * its 60 s backstop: listening keeps the codecs on. */
     muse_state_nudge();
+}
+
+void muse_wakeword_set_sensitivity(int sensitivity)
+{
+    muse_settings_set_wakeword_sensitivity((muse_ww_sensitivity_t)sensitivity);
+    atomic_store(&s_sensitivity, (int)muse_settings_wakeword_sensitivity());
+}
+
+int muse_wakeword_sensitivity(void)
+{
+    return (int)muse_settings_wakeword_sensitivity();
+}
+
+void muse_wakeword_set_end_silence_ms(int ms)
+{
+    muse_settings_set_wakeword_end_silence_ms(ms);
+    atomic_store(&s_end_silence_ms, muse_settings_wakeword_end_silence_ms());
+}
+
+int muse_wakeword_end_silence_ms(void)
+{
+    return muse_settings_wakeword_end_silence_ms();
 }
 
 static bool post_ptt(muse_ptt_t type)
@@ -382,6 +412,18 @@ static void apply_requests(void)
             ww_runner_reset(s_runner);
         }
     }
+    int sens = atomic_load(&s_sensitivity);
+    if (sens != s_applied_sensitivity) {
+        s_applied_sensitivity = sens;
+        ww_runner_set_sensitivity(s_runner, (ww_sensitivity_t)sens);
+        ESP_LOGI(TAG, "sensitivity -> %d", sens);
+    }
+    int end_ms = atomic_load(&s_end_silence_ms);
+    if (end_ms != s_applied_end_silence_ms) {
+        s_applied_end_silence_ms = end_ms;
+        muse_wakeword_core_set_end_silence(&s_core, muse_wakeword_ms_to_chunks((uint32_t)end_ms));
+        ESP_LOGI(TAG, "end silence -> %d ms", end_ms);
+    }
 }
 
 static void snapshot_status(void)
@@ -404,8 +446,10 @@ static muse_wakeword_input_t next_input(const int16_t *pcm)
     /* One suppression gate for the core: own-voice playback and a
      * physical turn both mean "discard wakes". Runner listening and
      * suppression were applied with the transitions above. */
+    int32_t rms_threshold = muse_wakeword_energy_rms_for_gain(
+        MUSE_WAKEWORD_ENERGY_RMS_DEFAULT, muse_audio_mic_gain(), MUSE_MIC_GAIN_TUNED);
     muse_wakeword_input_t in = {
-        .voiced = muse_wakeword_energy_voiced(pcm, MUSE_AUDIO_CHUNK, MUSE_WAKEWORD_ENERGY_RMS_DEFAULT),
+        .voiced = muse_wakeword_energy_voiced(pcm, MUSE_AUDIO_CHUNK, rms_threshold),
         /* Read and clear at once: a press noted in between must not be lost. */
         .ptt_down = atomic_exchange(&s_pending_down, false),
         .ptt_up = atomic_exchange(&s_pending_up, false),
@@ -477,15 +521,11 @@ esp_err_t muse_wakeword_init(QueueHandle_t queue)
     s_hist_slots = heap_caps_malloc(MUSE_WAKEWORD_BACKLOG_CHUNKS * sizeof(*s_hist_slots), MUSE_BIG_CAPS);
     int16_t *pre_storage = heap_caps_malloc(PRE_FRAMES * sizeof(int16_t), MUSE_BIG_CAPS);
     s_snap = heap_caps_malloc(PRE_FRAMES * sizeof(int16_t), MUSE_BIG_CAPS);
+    muse_ww_sensitivity_t sens = muse_settings_wakeword_sensitivity();
+    int end_silence_ms = muse_settings_wakeword_end_silence_ms();
     ww_config_t cfg = {
         .sample_rate_hz = MUSE_AUDIO_RATE,
-#if CONFIG_MUSE_WAKEWORD_SENSITIVITY_LOW
-        .sensitivity = WW_SENSITIVITY_LOW,
-#elif CONFIG_MUSE_WAKEWORD_SENSITIVITY_HIGH
-        .sensitivity = WW_SENSITIVITY_HIGH,
-#else
-        .sensitivity = WW_SENSITIVITY_DEFAULT,
-#endif
+        .sensitivity = (ww_sensitivity_t)sens,
         .vad = WW_VAD_ENERGY,
     };
     s_runner = (s_tap && s_hist_slots && pre_storage && s_snap) ? ww_runner_create(&cfg) : NULL;
@@ -506,11 +546,15 @@ esp_err_t muse_wakeword_init(QueueHandle_t queue)
     muse_ww_history_init(&s_hist, s_hist_slots, MUSE_WAKEWORD_BACKLOG_CHUNKS);
     muse_wakeword_config_t core_cfg = {
         .start_timeout_chunks = muse_wakeword_ms_to_chunks(CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS),
-        .end_silence_chunks = muse_wakeword_ms_to_chunks(CONFIG_MUSE_WAKEWORD_END_SILENCE_MS),
+        .end_silence_chunks = muse_wakeword_ms_to_chunks((uint32_t)end_silence_ms),
         .max_capture_chunks = muse_wakeword_ms_to_chunks(CONFIG_MUSE_WAKEWORD_MAX_CAPTURE_MS),
         .energy_endpointing = true,
     };
     muse_wakeword_core_init(&s_core, &core_cfg);
+    atomic_store(&s_sensitivity, (int)sens);
+    s_applied_sensitivity = (int)sens;
+    atomic_store(&s_end_silence_ms, end_silence_ms);
+    s_applied_end_silence_ms = end_silence_ms;
     s_enabled = s_applied_enabled = muse_settings_wakeword_on();
     ww_runner_set_listening(s_runner, s_applied_enabled);
     if (xTaskCreatePinnedToCoreWithCaps(wake_task, "muse_wake", WAKE_TASK_STACK, NULL,
@@ -531,7 +575,8 @@ esp_err_t muse_wakeword_init(QueueHandle_t queue)
         return ESP_ERR_NO_MEM;   /* s_started stays false: every hook no-ops */
     }
     s_started = true;
-    ESP_LOGI(TAG, "wake word ready: runner=%s, listening %s", muse_wakeword_runner_kind(),
+    ESP_LOGI(TAG, "wake word ready: runner=%s, sensitivity=%d, end_silence=%d ms, listening %s",
+             muse_wakeword_runner_kind(), (int)sens, end_silence_ms,
              s_enabled ? "on (saved opt-in)" : "off (Settings > Sound or wake.on turns it on)");
     return ESP_OK;
 }
@@ -548,6 +593,8 @@ void muse_wakeword_status(muse_wakeword_status_t *out)
         .listening = muse_wakeword_listening(),
         .runner = muse_wakeword_runner_kind(),
         .state = s_state_snap,
+        .sensitivity = muse_wakeword_sensitivity(),
+        .end_silence_ms = muse_wakeword_end_silence_ms(),
         .wakes = s_stats_snap.wakes,
         .cancels = s_stats_snap.cancels,
         .submits = s_stats_snap.submits,
