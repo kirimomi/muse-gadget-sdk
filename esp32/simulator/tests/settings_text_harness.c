@@ -95,10 +95,16 @@ esp_err_t muse_settings_set_device_token(const char *s, bool v) { (void)s; (void
 void muse_settings_set_vm_id(const char *s) { (void)s; abort(); }
 void muse_settings_set_mic_gain(int v) { (void)v; abort(); }
 void muse_settings_set_sleep_s(int v) { (void)v; abort(); }
+void muse_settings_set_auto_power_off_s(int v) { (void)v; abort(); }
+void muse_settings_set_sleep_wifi_off(bool v) { (void)v; abort(); }
+void muse_settings_set_sleep_audio_off(bool v) { (void)v; abort(); }
 void muse_settings_set_speaker_on(bool v) { (void)v; abort(); }
 void muse_settings_set_volume(int v) { (void)v; abort(); }
 void muse_settings_set_wifi_on(bool v) { (void)v; abort(); }
 int muse_settings_sleep_s(void) { return 120; }
+int muse_settings_auto_power_off_s(void) { return 0; }
+bool muse_settings_sleep_wifi_off(void) { return true; }
+bool muse_settings_sleep_audio_off(void) { return true; }
 int muse_settings_text_size(void) { return MUSE_TEXT_SMALL; }
 void muse_settings_set_text_size(int v) { (void)v; abort(); }
 bool muse_settings_speaker_on(void) { return true; }

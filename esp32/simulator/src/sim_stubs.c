@@ -55,16 +55,17 @@
 extern unsigned sim_stubs_settings_writes;
 
 static struct {
-    int volume, mic_gain, sleep_s;
+    int volume, mic_gain, sleep_s, auto_power_off_s;
     bool sleep_never_charged;   /* Display > Sleep when charged: Never; Always by default */
+    bool sleep_wifi_off, sleep_audio_off;
     bool ble_on, wifi_on, haptics, developer;
     muse_talk_mode_t talk;
     int rotation;   /* Display > Rotation: clockwise quarter turns */
     bool clock_set, clock_24h;
     int hour, min;
     bool call_available;
-} s = { .volume = 60, .mic_gain = 30, .sleep_s = 120, .ble_on = true, .haptics = true,
-        .talk = MUSE_TALK_BOTH, .call_available = true };
+} s = { .volume = 60, .mic_gain = 30, .sleep_s = 120, .sleep_wifi_off = true, .sleep_audio_off = true,
+        .ble_on = true, .haptics = true, .talk = MUSE_TALK_BOTH, .call_available = true };
 
 void sim_stubs_set_clock(int hour, int min, bool h24)
 {
@@ -124,6 +125,12 @@ int muse_settings_mic_gain(void) { return s.mic_gain; }
 void muse_settings_set_mic_gain(int db) { s.mic_gain = db; sim_stubs_settings_writes++; }
 int muse_settings_sleep_s(void) { return s.sleep_s; }
 void muse_settings_set_sleep_s(int secs) { s.sleep_s = secs; sim_stubs_settings_writes++; }
+int muse_settings_auto_power_off_s(void) { return s.auto_power_off_s; }
+void muse_settings_set_auto_power_off_s(int secs) { s.auto_power_off_s = secs; sim_stubs_settings_writes++; }
+bool muse_settings_sleep_wifi_off(void) { return s.sleep_wifi_off; }
+void muse_settings_set_sleep_wifi_off(bool off) { s.sleep_wifi_off = off; sim_stubs_settings_writes++; }
+bool muse_settings_sleep_audio_off(void) { return s.sleep_audio_off; }
+void muse_settings_set_sleep_audio_off(bool off) { s.sleep_audio_off = off; sim_stubs_settings_writes++; }
 bool muse_settings_sleep_when_charged(void) { return !s.sleep_never_charged; }
 void muse_settings_set_sleep_when_charged(bool always) { s.sleep_never_charged = !always; sim_stubs_settings_writes++; }
 int muse_settings_rotation(void) { return s.rotation; }

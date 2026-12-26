@@ -106,6 +106,7 @@ bool muse_settings_speaker_on(void) { return true; }
 int muse_settings_brightness(void) { return 80; }
 int muse_settings_mic_gain(void) { return 24; }
 int muse_settings_sleep_s(void) { return 60; }
+int muse_settings_auto_power_off_s(void) { return 0; }
 bool muse_settings_ble_on(void) { return false; }
 bool muse_settings_wifi_on(void) { return true; }
 void muse_settings_set_volume(int v) { (void)v; }
@@ -113,6 +114,7 @@ void muse_settings_set_speaker_on(bool v) { (void)v; }
 void muse_settings_set_brightness(int v) { (void)v; }
 void muse_settings_set_mic_gain(int v) { (void)v; }
 void muse_settings_set_sleep_s(int v) { (void)v; }
+void muse_settings_set_auto_power_off_s(int v) { (void)v; }
 void muse_settings_set_ble_on(bool v) { (void)v; }
 void muse_ble_phone_setup(bool on) { muse_settings_set_ble_on(on); }
 void muse_settings_set_wifi_on(bool v) { (void)v; }
