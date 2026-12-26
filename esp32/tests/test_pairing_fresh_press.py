@@ -3827,6 +3827,8 @@ static bool pmu_fail;
 static int pmu_reads;
 static int pmu_rd(uint8_t reg, uint8_t *val) { (void)reg; pmu_reads++; if (pmu_fail) return -1; *val = pmu_sts; return ESP_OK; }
 static int pmu_wr(uint8_t reg, uint8_t val) { (void)reg; if (pmu_fail) return -1; pmu_sts &= ~val; return ESP_OK; }
+static bool s_key_shutdown_restore;
+static int muse_pmu_set_key_shutdown(bool on);
 static muse_gpio_button_t s175_boot;
 '''
 
