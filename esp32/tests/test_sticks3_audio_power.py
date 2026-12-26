@@ -323,7 +323,7 @@ class StickS3AudioPowerTest(unittest.TestCase):
         inp = (MUSE / "muse_input.c").read_text()
         self.assertRegex(
             inp,
-            r"muse_state_set_power\(&p\);\s*muse_audio_refresh_volume\(\);",
+            r"muse_state_set_power\(&?p\);\s*muse_audio_refresh_volume\(\);",
             "muse_input.c must refresh effective volume after updating power state",
         )
 

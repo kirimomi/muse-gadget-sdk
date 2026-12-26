@@ -47,7 +47,7 @@ static const char *TAG = "muse_tts";
 #define TTS_REQ_MAX (TTS_TEXT_MAX * 4 + 512)
 #define TTS_RX_BUF 1024
 #define TTS_SSE_RX_SLICE 512              /* <= TTS_RX_BUF: low-latency SSE read slice (~8 ms @ 24 kHz) */
-#if defined(CONFIG_MUSE_HATCH_COMPACT_BUFFERS) && CONFIG_MUSE_HATCH_COMPACT_BUFFERS
+#if defined(CONFIG_MUSE_VOICE_SESSION_COMPACT_BUFFERS) && CONFIG_MUSE_VOICE_SESSION_COMPACT_BUFFERS
 #define TTS_PCM_BUF_BYTES (64 * 1024)     /* ~1.36 s of 24 kHz / ~2.0 s of 16 kHz mono PCM16 */
 #else
 #define TTS_PCM_BUF_BYTES (256 * 1024)    /* ~5.46 s of 24 kHz / ~8.19 s of 16 kHz mono PCM16 */

@@ -19,7 +19,7 @@ set(GADGET_SRCS
     "ble_basic.c"
     "ble_central.c"
     "ble_client.c"
-    "ble_commands.c"
+    "ble_commands_task.c"
     "ble_coex.c"
     "pipeline_bench.cpp"
     "ghash32.c"
@@ -41,10 +41,13 @@ set(GADGET_SRCS
     "image_fetch.c"
     "camera_chat_upload.c"
     "session_image.c"
+    "sound_play.c"
     "mg_face.c"
     "mg_face_core.c"
     "mg_face_jpeg.c"
     "session_image_core.c"
+    "daily_wake.c"
+    "daily_wake_core.c"
     "../avatar/happy_anim.c"
     "pixel_font.c"
     "button.c"
@@ -63,7 +66,17 @@ if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)
     list(APPEND GADGET_SRCS "sdk_token_console.c")
 endif()
 
+# The ble.* commands, shared with the other firmwares (xplat/ble_commands).
+if(CONFIG_HOMEHUB_BLE_COMMANDS)
+    list(APPEND GADGET_SRCS "../../xplat/ble_commands/src/ble_commands.c")
+endif()
+
+if(CONFIG_HOMEHUB_PAIR_CONFIRM_CONSOLE)
+    list(APPEND GADGET_SRCS "pair_confirm_console.c")
+endif()
+
 set(GADGET_REQUIRES
+    muse_wakeword   # empty unless MUSE_WAKEWORD_ENABLE (wake_word.c)
     nvs_flash
     network_proxy
     muse_restart
@@ -192,7 +205,7 @@ if(IDF_TARGET STREQUAL "esp32p4")
     list(APPEND GADGET_REQUIRES esp_driver_jpeg)
 endif()
 
-if(CONFIG_HOMEHUB_LED_BACKEND_DEVKIT_GPIO27 OR CONFIG_HOMEHUB_LED_BACKEND_VOICE_RING OR CONFIG_HOMEHUB_LED_BACKEND_RESPEAKER_LITE)
+if(CONFIG_HOMEHUB_LED_BACKEND_DEVKIT_GPIO27 OR CONFIG_HOMEHUB_LED_BACKEND_VOICE_RING OR CONFIG_HOMEHUB_LED_BACKEND_RESPEAKER_LITE OR CONFIG_HOMEHUB_LED_BACKEND_SATELLITE1)
     list(APPEND GADGET_REQUIRES led_strip)
 endif()
 
@@ -221,14 +234,25 @@ if(CONFIG_HOMEHUB_VOICE)
         "voice_player.c"
     )
     include("voice_board_select.cmake")
+    if(CONFIG_MUSE_WAKEWORD_ENABLE AND NOT CONFIG_MUSE_ENABLED)
+        # "Hey Muse" on the Link voice path: the runner and session helpers
+        # come from components/muse_wakeword (it registers empty when the
+        # wake word is off, so the requirement below is always safe).
+        list(APPEND GADGET_SRCS "wake_word.c")
+    endif()
 endif()
 
 idf_component_register(
     SRCS ${GADGET_SRCS}
     INCLUDE_DIRS "."
-    PRIV_INCLUDE_DIRS "../avatar"
+    PRIV_INCLUDE_DIRS "../avatar" "../../xplat/ble_commands/include"
     REQUIRES ${GADGET_REQUIRES}
 )
+
+if(CONFIG_MUSE_WIFI_PORTAL)
+    target_sources(${COMPONENT_LIB} PRIVATE "wifi_portal.c" "portal_wire.c" "portal_server.c")
+    target_add_binary_data(${COMPONENT_LIB} "wifi_portal.html" TEXT)
+endif()
 
 # Apply only to main; the selected component exports the include directories.
 if(control_component)
@@ -246,6 +270,11 @@ if(CONFIG_HOMEHUB_LED_BACKEND_OLIGHKER_AIO_01_EPD420_4C)
     target_add_binary_data(${COMPONENT_LIB}
         "boards/olighker-esp32-aio-01-epd420-4c-muse/epd420_cjk.bin" BINARY)
 endif()
+
+# One global TJpgDec per image, the ROM's, for everything built against
+# rom/tjpgd.h: checked from here, so a product's build is checked too, at
+# configure time and on the linked image (cmake/rom_tjpgd.cmake).
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/rom_tjpgd.cmake")
 
 # A peer must not be able to resize an established TCP connection below the
 # output already queued for it: lwIP asserts in its writer and the chip

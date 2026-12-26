@@ -198,7 +198,7 @@ typedef int esp_err_t;
 
 typedef enum { MUSE_LINE_WIRED = 0, MUSE_LINE_WIRELESS = 1 } muse_line_origin_t;
 typedef struct { int state; char ssid[33]; char ip[16]; int rssi; } muse_wifi_status_t;
-typedef struct { int state; } muse_hatch_status_t;
+typedef struct { int state; } muse_chat_status_t;
 typedef struct { int battery_pct; } muse_power_t;
 typedef struct { const char *version; } esp_app_desc_t;
 
@@ -212,11 +212,11 @@ static int64_t s_window_until_us = 0;
 
 static void muse_wifi_status(muse_wifi_status_t *w) { memset(w, 0, sizeof(*w)); }
 static const char *wifi_state_name(int s) { (void)s; return "connected"; }
-static void muse_hatch_status(muse_hatch_status_t *h) { memset(h, 0, sizeof(*h)); }
-static const char *muse_hatch_state_name(int s) { (void)s; return "online"; }
+static void muse_chat_status(muse_chat_status_t *h) { memset(h, 0, sizeof(*h)); }
+static const char *muse_chat_state_name(int s) { (void)s; return "online"; }
 static muse_power_t muse_state_power(void) { return (muse_power_t){ .battery_pct = 80 }; }
 static const esp_app_desc_t *esp_app_get_description(void) { static const esp_app_desc_t d = { "1.0" }; return &d; }
-static bool muse_link_hatch_linked(void) { return true; }
+static bool muse_link_vm_linked(void) { return true; }
 static int muse_link_state(void) { return 0; }
 static const char *muse_link_state_name(int s) { (void)s; return "online"; }
 static void json_str(char *out, size_t n, const char *in) { snprintf(out, n, "%s", in); }
@@ -237,23 +237,24 @@ static void report(const char *cmd, const char *v, const char *res) {
 }
 
 static bool muse_settings_wifi_on(void) { return true; }
-static void muse_settings_hatch_host(char out[MUSE_HOST_MAX + 1]) { strcpy(out, "hatch.metaaivm.com"); }
-static void muse_settings_hatch_vm(char out[MUSE_VM_MAX + 1]) { out[0] = '\0'; }
-static size_t muse_settings_hatch_token_len(void) { return 1; }
+static void muse_settings_server_host(char out[MUSE_HOST_MAX + 1]) { strcpy(out, "hatch.metaaivm.com"); }
+static void muse_settings_vm_id(char out[MUSE_VM_MAX + 1]) { out[0] = '\0'; }
+static size_t muse_settings_device_token_len(void) { return 1; }
 static int muse_settings_volume(void) { return 80; }
 static bool muse_settings_speaker_on(void) { return true; }
 static int muse_settings_mic_gain(void) { return 30; }
 static int muse_settings_brightness(void) { return 100; }
+static int muse_settings_brightness_min(void) { return 10; }
 static int muse_settings_sleep_s(void) { return 120; }
 static int s_auto_off_s = 0;
 static int muse_settings_auto_power_off_s(void) { return s_auto_off_s; }
 static void muse_settings_set_wifi_on(bool on) { (void)on; }
 static void muse_settings_set_wifi(const char *s, const char *p) { (void)s; (void)p; }
 static void muse_wifi_forget(const char *s) { (void)s; }
-static bool muse_settings_set_hatch_host(const char *h) { (void)h; return true; }
-static void muse_settings_set_hatch_vm(const char *v) { (void)v; }
-static esp_err_t muse_settings_set_hatch_token(const char *t, bool a) { (void)t; (void)a; return ESP_OK; }
-static void muse_hatch_test(void) {}
+static bool muse_settings_set_server_host(const char *h) { (void)h; return true; }
+static void muse_settings_set_vm_id(const char *v) { (void)v; }
+static esp_err_t muse_settings_set_device_token(const char *t, bool a) { (void)t; (void)a; return ESP_OK; }
+static void muse_chat_test(void) {}
 static void muse_voice_request_loopback(void) {}
 static void muse_settings_set_volume_by(int v, int by) { (void)v; (void)by; }
 static void muse_settings_set_speaker_on_by(int v, int by) { (void)v; (void)by; }

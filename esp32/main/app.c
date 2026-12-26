@@ -51,6 +51,9 @@
 #if CONFIG_GADGET_SDK_TOKEN_CONSOLE
 #include "sdk_token_console.h"
 #endif
+#if CONFIG_HOMEHUB_PAIR_CONFIRM_CONSOLE
+#include "pair_confirm_console.h"
+#endif
 #if CONFIG_MUSE_WASM_APPS
 #include "muse_apps.h"
 #endif
@@ -67,7 +70,7 @@
 #include "customer_product_info.h"
 #include "ble_coex.h"
 #if CONFIG_HOMEHUB_BLE_COMMANDS
-#include "ble_commands.h"
+#include "ble_commands_task.h"
 #endif
 #include "ble_server.h"
 #include "resetup_gap.h"
@@ -85,6 +88,8 @@
 #include "led_status.h"
 #include "camera_chat_upload.h"
 #include "session_image.h"
+#include "daily_wake.h"
+#include "sound_play.h"
 #include "mg_face.h"
 #include "button.h"
 #include "tunnel_netif.h"
@@ -95,8 +100,14 @@
 #include "bug_report.h"
 #include "diagnostic_log.h"
 #include "error_report.h"
+#include "link_events.h"
 #if CONFIG_HOMEHUB_VOICE
 #include "voice.h"
+#include "voice_muse_chat.h"
+#endif
+#if CONFIG_HOMEHUB_VOICE && CONFIG_MUSE_WAKEWORD_ENABLE && !CONFIG_MUSE_ENABLED
+#include "muse_wakeword_glue.h"   // the opt-in API (wakeword.disable), from wake_word.c on this path
+#include "wake_word.h"            // wake_word_disable(): an off that couldn't be saved
 #endif
 #if CONFIG_HOMEHUB_SENSECAP_SENSORS
 #include "sensecap_sensors.h"
@@ -131,6 +142,9 @@
 #elif CONFIG_MUSE_CORES3_CAMERA
 #include "boards/cores3_camera.h"
 #define camera_capture_base64 cores3_camera_capture
+#endif
+#if CONFIG_MUSE_STACKCHAN_COMMANDS
+#include "boards/stackchan_commands.h"
 #endif
 #include "setup_boot.h"
 #if CONFIG_MUSE_ENABLED
@@ -236,6 +250,12 @@ static int64_t s_last_periodic_token_refresh_us = 0;
 static int64_t s_vm_auth_refresh_interval_us = VM_AUTH_REFRESH_RETRY_INTERVAL_US;
 static uint8_t s_vm_auth_refusals = 0;
 static bool s_vm_auth_refresh_pending = false;
+// A device token refresh under way, on the network or storing its pair (ensure_access_token_ready_with_gate_held()).
+// The token service takes the refresh token as the request arrives and takes it once more, never twice, so a planned
+// restart (muse_restart(): an update, a setup, the console) waits for it, at most TOKEN_ROTATION_RESTART_WAIT_MS
+// (token_rotation_drain()).
+#define TOKEN_ROTATION_RESTART_WAIT_MS 8000
+static atomic_bool s_token_rotation_in_flight = ATOMIC_VAR_INIT(false);
 // Deferred to the app task: a factory reset and an unpair forget Wi-Fi with the
 // pairing, and a revoked device token unpairs but keeps the device key.
 static atomic_bool s_setup_reset_pending = ATOMIC_VAR_INIT(false);
@@ -257,6 +277,11 @@ static atomic_uint s_revoked_setup_gen;   // s_setup_gen when the token was refu
 static uint64_t s_refused_refresh_digest;
 // A boot's unpair that couldn't finish: writes held, the app task tries its erase again (run_deferred_resets()).
 static atomic_bool s_boot_unpair_pending = ATOMIC_VAR_INIT(false);
+#if CONFIG_HOMEHUB_DAILY_WAKE
+// Resets under way (a server unpair's worker, the app loop's deferred ones):
+// with the queued ones above, what app_reset_pending() keeps the board up for.
+static atomic_int s_resets_running = ATOMIC_VAR_INIT(0);
+#endif
 // A failed setup left the network it joined (on_provision): Link's heartbeat
 // rejoins the saved networks (link_keep_wifi), as Muse's keeper does.
 static __attribute__((unused)) atomic_bool s_link_wifi_left = ATOMIC_VAR_INIT(false);
@@ -296,6 +321,8 @@ static atomic_uint s_scan_refresh_flags = ATOMIC_VAR_INIT(0);
 
 // Pairing progress (idle->wifi->auth->vm->done, or failed); logged + heartbeat.
 static const char *s_setup_stage = "idle";
+// The stage is "confirm" (setup_stage_set): the pairing prompt's, read without the setup lock (pairing_prompt_up()).
+static atomic_bool s_stage_confirm = ATOMIC_VAR_INIT(false);
 // From a setup's credential check (its auth and VM steps) to its commit or failure: a token refused meanwhile is that
 // setup's own, its failure's to clean up. Set by the setup itself, never read from the stage above (a phone that
 // disconnects mid-check moves that).
@@ -345,6 +372,7 @@ static void setup_stage_set(const char *stage) {
         ESP_LOGI(TAG, "setup stage: %s -> %s", s_setup_stage, stage);
     }
     s_setup_stage = stage;
+    atomic_store(&s_stage_confirm, strcmp(stage, "confirm") == 0);
 }
 
 static void setup_window_lock_take(void) {
@@ -442,6 +470,18 @@ static void auth_lock_take(void) {
 static void auth_lock_give(void) {
     if (s_auth_lock) xSemaphoreGive(s_auth_lock);
 }
+
+#if CONFIG_HOMEHUB_DAILY_WAKE
+// daily_wake.h: the daily wake holds this lock into its deep sleep, so a
+// device-token refresh never loses its rotated refresh token to the sleep.
+bool app_auth_claim(void) {
+    return !s_auth_lock || xSemaphoreTake(s_auth_lock, 0) == pdTRUE;
+}
+
+void app_auth_release(void) {
+    auth_lock_give();
+}
+#endif
 
 // Count one refusal of freshly-obtained VM credentials and widen the floor
 // between refresh attempts accordingly: 1m/2m/4m/8m/16m/30m, each up to a
@@ -1159,7 +1199,7 @@ static bool resume_owner_reset_at_boot(void) {
 // in RAM: Muse's hand-set server, VM and token, its session with them, the voice notes saved to send later and the
 // latest reply (muse_account_forget()), the clock's offset, and the BLE gadget's HID keymap and settings. The VM
 // session and what's kept to resume it go with the setup they ran on (forget_vm_session()). A failed setup's own
-// clean-up leaves all this. False: the bonded phones weren't erased.
+// clean-up leaves all this. False: the bonded phones or the saved connectivity history weren't erased.
 static bool forget_owner_live(bool keep_phone) {
     bool bonds = keep_phone && ble_server_forget_bonds_but_connected();
     if (!bonds) bonds = ble_server_forget_bonds();
@@ -1168,6 +1208,9 @@ static bool forget_owner_live(bool keep_phone) {
     // never reaches the next one's VM. The old owner's control session has ended or ends with this change.
     error_report_discard();
 #endif
+    // So is the connectivity history saved while offline (NVS, and what an earlier boot saved, in RAM): device.health
+    // would show it to the next owner. Nothing this boot recorded so far is saved after this.
+    bool history = link_events_forget_owner();
 #if CONFIG_MUSE_ENABLED
     muse_settings_forget_owner();
     muse_account_forget();
@@ -1176,7 +1219,7 @@ static bool forget_owner_live(bool keep_phone) {
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     mg_glue_owner_forget();
 #endif
-    return bonds;
+    return bonds && history;
 }
 
 static bool clear_setup_credentials(setup_reset_scope_t scope) {
@@ -1368,7 +1411,10 @@ static bool owner_change_forget(const char *why, bool keep_phone, bool owned) {
     bool wiped = owned ? owner_data_forget(why, false)
                        : owner_data_forget_unowned(why) && owner_data_forget_late(false);
     bool bonds = forget_owner_live(keep_phone);
-    if (!bonds) ESP_LOGE(TAG, "owner change not clean (%s): the earlier phones' bonds weren't erased", why);
+    if (!bonds) {
+        ESP_LOGE(TAG, "owner change not clean (%s): the earlier phones' bonds or the saved connectivity history "
+                      "weren't erased", why);
+    }
     if (!wiped) ESP_LOGE(TAG, "owner change not clean (%s): the owner data wipe wasn't recorded", why);
     return bonds && wiped;
 }
@@ -1517,6 +1563,9 @@ static bool s_owner_unpair_deferred, s_setup_unpaired_owner;
 // setup refused before it joined anything has its own.
 static void setup_fail_for_session(const char *stage, const char *status, const char *reason,
                                    uint32_t session_generation) {
+    // The link this setup ran on, read before anything lets it go: the disconnect below (a failure with no session)
+    // never drops a reconnect.
+    uint32_t link = ble_server_link();
     bool wifi_only = strcmp(stage, "wifi") == 0;
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     // Setting a set-up gadget up again (its re-provisioning journal is open):
@@ -1601,6 +1650,7 @@ static void setup_fail_for_session(const char *stage, const char *status, const 
         // first), else writes stay held and the whole unpair is queued (the owner data's record, its own, the erase).
         // (A failed setup's own clean-up keeps its scope for the next try instead: config_clear_failed_setup().)
         if ((forgot || committed) && config_owner_reset_recorded()) {
+            (void)link_events_forget_owner();   // nor the connectivity history saved again by the restart
             restart_after_setup_reset();
         } else {
             // A committed setup never stays set up meanwhile: its marker goes, so a restart before the queued unpair
@@ -1661,7 +1711,7 @@ static void setup_fail_for_session(const char *stage, const char *status, const 
         ble_server_disconnect_pairing_session(session_generation);
     } else {
         link_pairing_reset();
-        ble_server_delayed_disconnect(500);
+        ble_server_delayed_disconnect(link, 500);
     }
 }
 
@@ -1671,11 +1721,23 @@ static bool require_provisioning_pairing_session(uint32_t session_generation) {
     return false;
 }
 
+// Setup stops BLE for good once it's done (the Wi-Fi Link setup): boards that keep BLE for a companion service, a
+// BLE gadget's, or the Muse UI's own (which restarts instead, PAIR_THEN_RESTART) don't.
+#define SETUP_STOPS_BLE (!CONFIG_MUSE_ENABLED && !CONFIG_HOMEHUB_BLE_PERSISTENT && !CONFIG_MUSE_GADGET_BLE_AUDIO)
+
 static void shutdown_ble_task(void *arg) {
     (void)arg;
+#if SETUP_STOPS_BLE
+    // auth_ok is out: BLE goes once the phone has left, or after 1 s at most, and then the VM session may start
+    // (noise_ctrl_hold_start()), so the two never hold internal RAM at once.
+    for (int waited_ms = 0; waited_ms < 1000 && ble_server_has_connection(); waited_ms += 10) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+#else
     vTaskDelay(pdMS_TO_TICKS(1000));
+#endif
     ui_set_ble("off");
-#if CONFIG_MUSE_ENABLED || CONFIG_HOMEHUB_BLE_PERSISTENT || CONFIG_MUSE_GADGET_BLE_AUDIO
+#if !SETUP_STOPS_BLE
     // A companion service shares the server (Muse's phone setup, musegadgets
     // BLE audio, or the basic service that keeps BLE up beside Wi-Fi): stop
     // setup advertising only, and let the companion advertise slowly.
@@ -1687,6 +1749,7 @@ static void shutdown_ble_task(void *arg) {
 #endif
 #else
     ble_server_full_shutdown();
+    noise_ctrl_release_start();
 #endif
     stack_monitor_record(NULL);
     vTaskDelete(NULL);
@@ -1731,17 +1794,54 @@ static bool gadget_commit_prepare(bool token_only, const char *access_token,
 #endif
 
 #if !CONFIG_MUSE_GADGET_BLE_AUDIO
+static bool store_pixel_pair_id(void);
 // A Wi-Fi setup's commit from its staged mark's "commit" on (commit_setup(), or a boot that finds it cut short): what
 // was set by hand goes, then the setup marker, then the staged mark. False: not all of it, and the mark stays for the
 // next boot to finish.
 static bool finish_staged_commit(const char *why) {
     if (!owner_change_forget(why, true, false)) return false;   // no phone connected at boot: all bonds go
+    if (!store_pixel_pair_id()) return false;
     if (!config_mark_setup_complete()) return false;
     (void)config_erase_key(SETUP_STAGED_KEY);   // committed: the marker wins over it at boot
     passcode_forget(why);
     return true;
 }
 #endif
+
+// A new pairing, committed. The voice path's view of it goes along now, not at
+// the next press or restart, so "Hey Muse" listening (which waits for it)
+// arms after a first setup without one. On this task: it reads NVS, which the
+// voice task's PSRAM stack can't.
+static void setup_committed(void) {
+    atomic_fetch_add_explicit(&s_setup_gen, 1, memory_order_acq_rel);
+#if CONFIG_HOMEHUB_VOICE
+    voice_chat_refresh();
+#endif
+}
+
+/* Keep a compiler-visible write when clearing temporary pairing material. */
+static void setup_zeroize(void *data, size_t size) {
+    volatile unsigned char *bytes = data;
+    while (size--) *bytes++ = 0;
+}
+
+/* A new pairing gets a new local-pack identity. Token refresh leaves it in
+ * place, so local assets survive credential rotation and a reboot. */
+static bool store_pixel_pair_id(void) {
+    static const char digits[] = "0123456789abcdef";
+    uint8_t id[32];
+    char text[65];
+    esp_fill_random(id, sizeof(id));
+    for (size_t i = 0; i < sizeof(id); i++) {
+        text[2 * i] = digits[id[i] >> 4];
+        text[2 * i + 1] = digits[id[i] & 0x0f];
+    }
+    text[sizeof(text) - 1] = '\0';
+    bool ok = config_set_str(CONFIG_PIXEL_PAIR_ID_KEY, text);
+    setup_zeroize(id, sizeof(id));
+    setup_zeroize(text, sizeof(text));
+    return ok;
+}
 
 // Runs under the pairing lock (link_pairing_commit_provisioning). The setup
 // marker goes last, so a power cut midway leaves a partial setup that boot
@@ -1788,6 +1888,7 @@ static bool commit_setup(void) {
     // A first setup forgets what was set by hand before it, on every image, before the marker, so a cut never leaves
     // it beside the new setup; a failed erase fails the setup.
     if (!resetup && !owner_change_forget("Link setup", true, false)) return false;
+    if (!store_pixel_pair_id()) return false;
     if (!config_mark_setup_complete()) return false;
     // Closing a re-setup's journal is the commit point; from here the old
     // tokens and proof key are gone.
@@ -1803,13 +1904,17 @@ static bool commit_setup(void) {
     bool saved = true;
 #endif
     if (resetup && links && forgot && saved) (void)config_erase_key(OWNER_WIPE_KEY);
+    // A first setup's late part (a passcode set by hand, the face) has no mark to carry it to a boot: its records not
+    // erased, or the passcode's save not done, fail it the same way.
+    bool late_left = !resetup && !(forgot && saved);
     // A mark still there (an owner change's, a first setup's included when a boot couldn't finish it, or the clips'):
     // no auth_ok. A restart would finish the cleanup with no phone to keep, taking the new phone's bond and what it
     // saved, or forget the clips recorded since, so the setup fails, unpaired (setup_fail_for_session()).
     bool wipe_left = config_key_lookup(OWNER_WIPE_KEY) != CONFIG_KEY_NOT_FOUND;
-    if (wipe_left || config_key_lookup("mg_q_forget") != CONFIG_KEY_NOT_FOUND) {
+    if (wipe_left || late_left || config_key_lookup("mg_q_forget") != CONFIG_KEY_NOT_FOUND) {
         ESP_LOGE(TAG, "set up, but the cleanup before it didn't finish (%s): unpairing",
-                 !wipe_left ? "the clips or their mark" : !resetup ? "an earlier owner change's"
+                 late_left ? (!forgot ? "the passcode or face records" : "the passcode's save")
+                 : !wipe_left ? "the clips or their mark" : !resetup ? "an earlier owner change's"
                  : !links ? "the bonds or owner data" : !forgot ? "the passcode or face records"
                  : !saved ? "the passcode's save" : "the owner change's mark");
         s_owner_change_unfinished = true;
@@ -1820,7 +1925,7 @@ static bool commit_setup(void) {
         ESP_LOGI(TAG, "node id is now %s", identity_node_id());
         noise_ctrl_set_node_id(identity_node_id());
     }
-    atomic_fetch_add_explicit(&s_setup_gen, 1, memory_order_acq_rel);   // a new pairing
+    setup_committed();
     return true;
 #else
     // The setup's credentials are staged (on_provision) and its VM checked where the board checks one: what was set
@@ -1830,7 +1935,7 @@ static bool commit_setup(void) {
     // fails the setup.
     if (!config_mark_setup_committing()) return false;
     if (!finish_staged_commit("Link setup")) return false;
-    atomic_fetch_add_explicit(&s_setup_gen, 1, memory_order_acq_rel);   // a new pairing
+    setup_committed();
     return true;
 #endif
 }
@@ -1839,13 +1944,18 @@ static void stop_setup_ble(const char *reason) {
     setup_window_lock_take();
     advance_confirm_generation_locked();
     setup_window_lock_give();
-    if (!s_ble_started) return;
+    if (!s_ble_started) {
+#if SETUP_STOPS_BLE
+        noise_ctrl_release_start();   // nothing to wait for
+#endif
+        return;
+    }
     ESP_LOGI(TAG, "setup complete via %s; stopping BLE", reason);
     if (xTaskCreate(shutdown_ble_task, "ble_stop", 4096, NULL, 4, NULL) != pdPASS) {
         ESP_LOGW(TAG, "failed to start BLE stop task");
         vTaskDelay(pdMS_TO_TICKS(1000));
         ui_set_ble("off");
-#if CONFIG_MUSE_ENABLED || CONFIG_HOMEHUB_BLE_PERSISTENT || CONFIG_MUSE_GADGET_BLE_AUDIO
+#if !SETUP_STOPS_BLE
         ble_server_stop_advertising(false);
 #if CONFIG_HOMEHUB_BLE_PERSISTENT
         ble_server_set_companion_advertising(true);
@@ -1853,6 +1963,7 @@ static void stop_setup_ble(const char *reason) {
 #endif
 #else
         ble_server_full_shutdown();
+        noise_ctrl_release_start();
 #endif
     }
 }
@@ -1864,8 +1975,12 @@ static bool complete_setup_and_stop_ble(const char *reason, uint32_t session_gen
             return false;
         }
         // An owner change restarts once auth_ok is out (owner_data_restart_owed()): what was written back since its
-        // wipe goes before that answer, so what the new owner's phone writes meanwhile stays.
-        if (owner_data_restart_owed()) owner_data_sweep_before_answer();
+        // wipe goes before that answer, so what the new owner's phone writes meanwhile stays. Not all erased: no
+        // auth_ok (the caller fails the setup).
+        if (owner_data_restart_owed() && !owner_data_sweep_before_answer()) {
+            ESP_LOGE(TAG, "set up, but what the last owner's settings wrote back wasn't all erased");
+            return false;
+        }
         ble_server_send_pairing_status("auth_ok", session_generation);
     } else if (!config_mark_setup_complete()) {
         ESP_LOGW(TAG, "failed to mark setup complete");
@@ -1927,9 +2042,10 @@ static bool store_token_pair_unlocked(const char *access_token,
 // mgcommands.h), from the response's expires_in (the access token's
 // lifetime): now + expires_in while the wall clock is set, else the
 // response's Date + expires_in (the server's clock, used for nothing else),
-// else 0, none (and none without expires_in). Nothing on the gadget runs
-// SNTP: the clock is set only by a phone's set_unix_time (components/muse,
-// muse_clock).
+// else 0, none (and none without expires_in). The clock is set by a phone's
+// set_unix_time (components/muse, muse_clock), by device-key auth's SNTP, and
+// on the daily-wake profile by its own SNTP and the server's Date
+// (daily_wake.c).
 #define WALL_CLOCK_SET_AFTER 1704067200LL  // 2024-01-01: anything earlier was never set
 static uint64_t access_expires_from(int64_t expires_in_s, int64_t server_date_s) {
     if (expires_in_s <= 0) return 0;
@@ -1986,9 +2102,19 @@ static bool store_refreshed_pair_unlocked(const char *access_token, const char *
     if (ok) note_access_token_fresh();
     return ok;
 #else
+    // The token service has taken the refresh token this pair replaces (it takes it once more, never twice), so a
+    // write that fails never erases what's stored, as a setup's does: the refresh token goes first, and a cut or a
+    // refused write leaves the old pair, or the new refresh token beside the old access token, which the next
+    // refresh replaces.
     (void)access_expires_at;
     (void)used_refresh;
-    return store_token_pair_unlocked(access_token, refresh_token);
+    if (!access_token || !*access_token || !refresh_token || !*refresh_token) return false;
+    config_erase_key("tok_update");  // a journalled pair would be finished over this one
+    config_erase_key("tok_exp");     // the old pair's access_expires_at
+    bool ok = config_set_str("refresh_token", refresh_token) && config_set_str("access_token", access_token);
+    config_erase_key("auth_token");  // legacy key from early Link firmware
+    if (ok) note_access_token_fresh();
+    return ok;
 #endif
 }
 
@@ -2076,6 +2202,30 @@ static void handle_device_token_revoked_unlocked(const char *context) {
 static void note_device_token_refused_unlocked(const char *context) {
     ESP_LOGW(TAG, "%s: device credentials refused; keeping them", context);
     count_vm_auth_refusal_unlocked();
+}
+
+// A refresh with no answer kept (VM_API_ERR_UNANSWERED): the token service may have rotated the pair, so the stored
+// refresh token may now be one behind, which it takes once more. Sent again at once, on the link that just lost an
+// answer, a second lost answer would leave it two behind and unpair the device: the pair stays as it is, and its
+// next refresh waits out the backoff a refusal starts, a rejected access token's included.
+static void note_device_token_refresh_unanswered_unlocked(void) {
+    ESP_LOGW(TAG, "device token refresh had no answer the device could keep; keeping the pair, refreshing later");
+    count_vm_auth_refusal_unlocked();
+}
+
+// A planned restart's wait for a device token refresh under way (muse_restart_set_drain()): at most
+// TOKEN_ROTATION_RESTART_WAIT_MS, then it restarts anyway; what's stored is whole either way (the journal on a gadget;
+// elsewhere the old pair, or the new refresh token, never neither).
+static void token_rotation_drain(void) {
+    if (!atomic_load(&s_token_rotation_in_flight)) return;
+    ESP_LOGI(TAG, "restart waits up to %d ms for the device token refresh under way", TOKEN_ROTATION_RESTART_WAIT_MS);
+    int64_t until = esp_timer_get_time() + (int64_t)TOKEN_ROTATION_RESTART_WAIT_MS * 1000;
+    while (atomic_load(&s_token_rotation_in_flight) && esp_timer_get_time() < until) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (atomic_load(&s_token_rotation_in_flight)) {
+        ESP_LOGW(TAG, "restarting with the device token refresh still under way");
+    }
 }
 
 static void defer_unpair_after_revocation(void) {
@@ -2283,15 +2433,24 @@ static bool ensure_access_token_ready_with_gate_held(
         ESP_LOGE(TAG, "no node id for these credentials; no refresh");
         goto done;   // never under a guess: the next attempt reads the id again
     }
+    atomic_store(&s_token_rotation_in_flight, true);   // a planned restart waits for it (token_rotation_drain())
     int rc = vm_api_refresh_device_token(NULL, refresh, node_id, &tokens, &method);
     if (rc == 0) {
+        // Stored before anything else: the token service has already used the token it replaces.
         ok = store_refreshed_pair_unlocked(tokens.access_token, tokens.refresh_token,
                                            access_expires_from(tokens.expires_in_s, tokens.server_date_s), refresh);
+        atomic_store(&s_token_rotation_in_flight, false);
         vm_device_tokens_free(&tokens);
         ESP_LOGI(TAG, "device token refresh %s (method=%d)", ok ? "stored" : "not stored", (int)method);
         goto done;
     }
+    atomic_store(&s_token_rotation_in_flight, false);
     vm_device_tokens_free(&tokens);
+    if (rc == VM_API_ERR_UNANSWERED) {
+        note_device_token_refresh_unanswered_unlocked();
+        ok = allow_stale_on_refresh_failure;
+        goto done;
+    }
     if (rc == VM_API_ERR_AUTH || rc == VM_API_ERR_REVOKED) {
         if (allow_stale_on_refresh_failure) {
             ESP_LOGW(TAG, "device token refresh rejected; keeping stale token");
@@ -2444,6 +2603,20 @@ static void note_bound_vm_connected_with_gate_held(void) {
     s_bound_vm_retry_interval_us = BOUND_VM_RETRY_MIN_INTERVAL_US;
 }
 
+// A VM id as the VM wake keeps it: a hash (FNV-1a), never 0.
+static unsigned vm_wake_hash(const char *vm_id) {
+    unsigned h = 2166136261u;
+    for (const unsigned char *c = (const unsigned char *)vm_id; *c; c++) h = (h ^ *c) * 16777619u;
+    return h ? h : 1;
+}
+
+// The VM the session connects to (vm_wake_hash(); 0: none yet): a VM wake's limits and holds are that VM's
+// (on_vm_unreachable()).
+static atomic_uint s_vm_wake_vm = ATOMIC_VAR_INIT(0);
+static void vm_wake_target(const char *vm_id) {
+    atomic_store(&s_vm_wake_vm, vm_wake_hash(vm_id));
+}
+
 static bool connect_vm_target(const vm_info_t *target) {
     // vm_connect_params() owns the whole admission decision: it refuses an
     // entry that cannot supply both an id and its own token, and there is no
@@ -2478,6 +2651,7 @@ static bool connect_vm_target(const vm_info_t *target) {
         ESP_LOGE(TAG, "noise control start failed for %s", target->vm_url);
         return false;
     }
+    vm_wake_target(vm_id);
     ESP_LOGI(TAG, "connecting to VM %s", vm_id);
     // The data-plane tunnel is multiplexed on the control session (stream 2);
     // no separate connection to start here.
@@ -2629,6 +2803,178 @@ static void schedule_vm_auth_refresh(void) {
     }
 }
 
+// ---- VM wake ---------------------------------------------------------------
+//
+// A suspended VM has no route at the edge, so every connect to it fails until
+// something wakes it. The Muse app wakes it before connecting; a gadget that is
+// the VM's only client has to ask itself (on a 502, 503 or 504 from the edge:
+// noise_upgrade_status_is_vm_unreachable()). At most one wake per
+// VM_WAKE_INTERVAL_US, since the reconnects while the VM resumes fail too, and
+// per VM_WAKE_REFUSED_INTERVAL_US once the API has refused one or has no wake
+// for it (404): asking every 30 s would change nothing. A wake the API limits
+// (429, or 503 with a Retry-After) waits its Retry-After; a 429 without one
+// twice the last such wait, from that floor up to VM_WAKE_LIMITED_MAX_US:
+// wakes every 30 s while the edge can't route would use up the owner's whole
+// wake budget. Every wait runs up to a quarter longer at random (jittered_us()).
+#define VM_WAKE_INTERVAL_US         (30LL * 1000000LL)
+#define VM_WAKE_REFUSED_INTERVAL_US (10LL * 60 * 1000000LL)
+#define VM_WAKE_LIMITED_MAX_US      (60LL * 60 * 1000000LL)
+// The vm_api budget a refused wake's fetch_vms, refresh and second wake run under, from its answer
+// (vm_api_budget_begin()): none of them starts past it, so the gate's non-blocking takers (an unpair, an update, a
+// rejoin) aren't held off by a chain of them. The first wake isn't under it: a slow refusal leaves the check its
+// whole budget.
+#define VM_WAKE_BUDGET_MS 10000
+
+// One wake hold per VM a pairing can list (VM_API_MAX_VMS): a VM past those
+// takes the place of one whose hold has ended, and waits while none has.
+#define VM_WAKE_VMS VM_API_MAX_VMS
+
+// One VM's wake hold.
+typedef struct {
+    bool used;
+    unsigned vm;          // the VM (vm_wake_hash())
+    int64_t due_us;       // no wake of this VM before
+    int64_t backoff_us;   // its last limited wait without a Retry-After (0: none since an answer)
+    bool refusal_logged, missing_logged;
+} vm_wake_hold_t;
+
+// Claimed by on_vm_unreachable() and released by its task; the statics below
+// are touched only by whoever holds it. Not the auth lock: the session task must
+// not wait out a token refresh. The floor and the holds are one pairing's
+// (s_setup_gen): another's start afresh, and an answer that comes back after it
+// changed holds nothing off. Each hold is one VM's, kept while the session
+// moves to another and back.
+static atomic_bool s_vm_wake_pending = ATOMIC_VAR_INIT(false);
+static int64_t s_vm_wake_due_us;   // no wake of any VM before (the floor)
+static vm_wake_hold_t s_vm_wake_holds[VM_WAKE_VMS];
+static unsigned s_vm_wake_for_setup;   // the pairing the floor and the holds are for
+
+// A refused wake may only mean the stored access token expired: it's refreshed
+// when a request is refused, and the session reconnects without fetch_vms.
+// fetch_vms judges it, refreshing it on a 401; with a new token the wake goes
+// once more. VM_API_ERR_AUTH only for a token fetch_vms has just accepted.
+static int vm_wake_refused_with_gate_held(char **access, const char *vm_id, long *retry_after_s) {
+    vm_info_t vms[VM_API_MAX_VMS];
+    int count = fetch_vms_with_refresh_with_gate_held(vms, VM_API_MAX_VMS);
+    if (count < 0) return VM_API_ERR_FAILED;   // no answer, or the token's own trouble: not the wake's
+    vm_list_free(vms, count);
+    char *now = load_token("access_token");
+    if (!now) return VM_API_ERR_FAILED;
+    if (strcmp(now, *access) == 0) {   // the token works: the wake itself was refused
+        free(now);
+        return VM_API_ERR_AUTH;
+    }
+    free(*access);
+    *access = now;
+    return vm_api_wake_vm(*access, vm_id, retry_after_s);
+}
+
+// The VM's hold, from now on kept: its own, an unused one, else one whose hold has ended (one with no backoff
+// running first). NULL while every one holds its VM off still: no wake until one ends.
+static vm_wake_hold_t *vm_wake_hold(unsigned vm, int64_t now) {
+    vm_wake_hold_t *slot = NULL;
+    for (int i = 0; i < VM_WAKE_VMS; i++) {
+        vm_wake_hold_t *hold = &s_vm_wake_holds[i];
+        if (hold->used && hold->vm == vm) return hold;
+        if (slot && !slot->used) continue;
+        if (!hold->used || (hold->due_us <= now && (!slot || (slot->backoff_us && !hold->backoff_us)))) slot = hold;
+    }
+    if (slot) *slot = (vm_wake_hold_t){.used = true, .vm = vm};
+    return slot;
+}
+
+// How long a limited wake (429, or 503 with a Retry-After) holds its VM's next off: its Retry-After, at least the
+// floor and at most VM_WAKE_LIMITED_MAX_US; without one, twice the VM's last such wait (the first: twice the floor).
+static int64_t vm_wake_limited_wait_us(vm_wake_hold_t *hold, long retry_after_s) {
+    if (retry_after_s >= 0) {
+        int64_t us = (int64_t)retry_after_s * 1000000LL;
+        if (us < VM_WAKE_INTERVAL_US) return VM_WAKE_INTERVAL_US;
+        return us > VM_WAKE_LIMITED_MAX_US ? VM_WAKE_LIMITED_MAX_US : us;
+    }
+    int64_t last = hold->backoff_us ? hold->backoff_us : VM_WAKE_INTERVAL_US;
+    hold->backoff_us = last * 2 > VM_WAKE_LIMITED_MAX_US ? VM_WAKE_LIMITED_MAX_US : last * 2;
+    return hold->backoff_us;
+}
+
+// Holds the operation gate for the whole wake, as the credential refresh does,
+// and skips it when another operation has it: the token, the VM and the API
+// base the wake goes to are then one setup's, never a setup's being replaced.
+// The VM is the session's under the gate, its hold checked again there: the
+// session may have moved since on_vm_unreachable() looked.
+static void vm_wake_task(void *arg) {
+    (void)arg;
+    bool have_operation_gate = false;
+    if (s_operation_gate) have_operation_gate = operation_gate_take(0, "VM wake");
+    if (!s_operation_gate || have_operation_gate) {
+        char vm_id[128];
+        char *access = noise_ctrl_is_running() && noise_ctrl_copy_vm_id(vm_id, sizeof(vm_id))
+                       ? load_token("access_token") : NULL;
+        vm_wake_hold_t *hold = access && atomic_load(&s_setup_gen) == s_vm_wake_for_setup
+                               ? vm_wake_hold(vm_wake_hash(vm_id), esp_timer_get_time()) : NULL;
+        if (hold && esp_timer_get_time() < hold->due_us) hold = NULL;   // that VM is held off still
+        if (hold) {
+            ESP_LOGI(TAG, "VM %s unreachable; asking the API to wake it", vm_id);
+            long retry_after_s = -1;
+            int rc = vm_api_wake_vm(access, vm_id, &retry_after_s);
+            if (rc == VM_API_ERR_AUTH && have_operation_gate) {
+                vm_api_budget_begin(VM_WAKE_BUDGET_MS);
+                rc = vm_wake_refused_with_gate_held(&access, vm_id, &retry_after_s);
+                vm_api_budget_end();
+            }
+            // Another pairing's by now: its answer holds nothing off for it.
+            if (atomic_load(&s_setup_gen) != s_vm_wake_for_setup) hold = NULL;
+            if (hold) hold->due_us = 0;   // this answer decides the VM's next hold
+            // None of these is a refused token (only fetch_vms says that): leave the pairing be.
+            if (hold && rc == VM_API_ERR_LIMITED) {
+                int64_t wait_us = vm_wake_limited_wait_us(hold, retry_after_s);
+                hold->due_us = esp_timer_get_time() + jittered_us(wait_us);
+                ESP_LOGW(TAG, "the API limited VM wakes; the next in %lld s or later", (long long)(wait_us / 1000000));
+            } else if (hold && (rc == 0 || rc == VM_API_ERR_AUTH || rc == VM_API_ERR_NOT_FOUND)) {
+                hold->backoff_us = 0;   // an answer that isn't a limit
+            }
+            if (hold && (rc == VM_API_ERR_AUTH || rc == VM_API_ERR_NOT_FOUND)) {
+                hold->due_us = esp_timer_get_time() + jittered_us(VM_WAKE_REFUSED_INTERVAL_US);
+                bool *logged = rc == VM_API_ERR_AUTH ? &hold->refusal_logged : &hold->missing_logged;
+                if (!*logged) {
+                    *logged = true;
+                    ESP_LOGW(TAG, "the API %s; opening the Muse app wakes it",
+                             rc == VM_API_ERR_AUTH ? "refused to wake the VM" : "has no wake for the VM (HTTP 404)");
+                }
+            }
+        }
+        free(access);
+        if (have_operation_gate) operation_gate_give();
+    }
+    atomic_store(&s_vm_wake_pending, false);
+    stack_monitor_record(NULL);
+    helper_task_delete(NULL);
+}
+
+// On the session task (noise_ctrl_set_vm_unreachable_cb()): never blocks.
+static void on_vm_unreachable(void) {
+    bool idle = false;
+    if (!atomic_compare_exchange_strong(&s_vm_wake_pending, &idle, true)) return;
+    unsigned setup = atomic_load(&s_setup_gen);
+    if (setup != s_vm_wake_for_setup) {   // another pairing: none of this was its
+        s_vm_wake_for_setup = setup;
+        s_vm_wake_due_us = 0;
+        memset(s_vm_wake_holds, 0, sizeof(s_vm_wake_holds));
+    }
+    int64_t now = esp_timer_get_time();
+    vm_wake_hold_t *hold = now < s_vm_wake_due_us ? NULL : vm_wake_hold(atomic_load(&s_vm_wake_vm), now);
+    if (!hold || now < hold->due_us) {
+        atomic_store(&s_vm_wake_pending, false);
+        return;
+    }
+    s_vm_wake_due_us = now + jittered_us(VM_WAKE_INTERVAL_US);
+    // Its stack in PSRAM on boards short of internal RAM, like the VM list's
+    // (helper_task.h).
+    if (helper_task_create(vm_wake_task, "vm_wake", 8192, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "failed to start the VM wake task");
+        atomic_store(&s_vm_wake_pending, false);
+    }
+}
+
 // ---- BLE callbacks ---------------------------------------------------------
 
 static void ble_ota_status(const ota_event_t *ev, void *user);
@@ -2752,6 +3098,14 @@ static esp_err_t running_image_rollback_pending(bool *pending) {
     return ESP_OK;
 }
 
+#if CONFIG_HOMEHUB_DAILY_WAKE
+// daily_wake.h: the daily wake never deep-sleeps while the bootloader could
+// still roll the running image back, nor when that can't be told.
+esp_err_t app_image_rollback_pending(bool *pending) {
+    return running_image_rollback_pending(pending);
+}
+#endif
+
 // Commits the running image before a BLE setup stores credentials on it, if
 // the bootloader could still roll it back, and refuses the setup when that
 // can't be told or the commit doesn't hold. Booted and through a confirmed
@@ -2841,6 +3195,18 @@ static bool store_device_key_binding(const device_key_binding_t *device_key) {
 }
 
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
+// A gadget setup's owner change, committed: what the last owner's settings wrote back since its wipe goes before
+// auth_ok (owner_data_sweep_before_answer()). Not all erased: no auth_ok. The setup fails as a commit whose cleanup
+// didn't finish does (commit_setup()), unpaired, since the restart would sweep again and take what the new owner's
+// phone wrote after its answer. False: it failed (setup_fail_for_session() ran).
+static bool sweep_before_answer(uint32_t session_generation) {
+    if (!owner_data_restart_owed() || owner_data_sweep_before_answer()) return true;
+    ESP_LOGE(TAG, "set up, but what the last owner's settings wrote back wasn't all erased: unpairing");
+    s_owner_change_unfinished = true;
+    setup_fail_for_session("storage", "error_storage", "", session_generation);
+    return false;
+}
+
 // Token-only provisioning on a gadget (no ssid): the token pair, the proof
 // key and both setup markers in one commit under this provisioning session,
 // auth_ok only once that commit holds, and no Wi-Fi, VM or wifi_* status.
@@ -2902,14 +3268,14 @@ static bool provision_token_only_with_gate_held(const char *access_token,
     // with the new pair.
     forget_vm_session();
 #endif
+    mg_glue_setup_changed();   // also drops a token proof made with the old key: none writes after the sweep
+    // An owner change's sweep of what was written back goes now, not at the restart: what the new owner's phone
+    // writes once it has auth_ok stays (owner_data_sweep_before_answer()). Before anything shows the setup done.
+    if (!sweep_before_answer(session_generation)) return false;
     setup_stage_set("done");
     ui_set_status("auth_ok");
     led_status_set_state(LED_STATE_AUTH_OK);
-    mg_glue_setup_changed();   // also drops a token proof made with the old key
     session_tokens_release();  // the old setup's device session has ended
-    // An owner change's sweep of what was written back goes now, not at the restart: what the new owner's phone
-    // writes once it has auth_ok stays (owner_data_sweep_before_answer()).
-    if (owner_data_restart_owed()) owner_data_sweep_before_answer();
     ble_server_send_pairing_status("auth_ok", session_generation);
     // Link setup advertising stops; musegadgets advertising goes on.
     stop_setup_ble("token-only provision");
@@ -2945,6 +3311,9 @@ static void on_provision(const char *ssid, const char *password,
     // Checked the VM over its network before the commit (below): its trial
     // ends there; else it runs on after the commit (wifi_trial_tick()).
     bool vm_checked = false;
+#if SETUP_STOPS_BLE
+    bool vm_held = false;   // this setup's VM session waits for BLE to stop (noise_ctrl_hold_start()) until handed on
+#endif
     bool on_trial = false;
     // A trial running from an earlier setup, by its network's name: a setup
     // that fails gives it back.
@@ -3172,7 +3541,9 @@ static void on_provision(const char *ssid, const char *password,
             setup_fail_for_session("storage", "error_storage", "", session_generation);
             goto done;
         }
-        if (!forget_owner_live(true)) ESP_LOGE(TAG, "the last owner's bonded phones weren't erased");
+        if (!forget_owner_live(true)) {
+            ESP_LOGE(TAG, "the last owner's bonded phones or saved connectivity history weren't erased");
+        }
     }
     // What this setup stores from here is staged until its commit: boot drops it, never taking saved tokens and
     // Wi-Fi without the marker for a pair from older firmware (setup_boot.h). What was set by hand on the unset gadget
@@ -3225,6 +3596,14 @@ static void on_provision(const char *ssid, const char *password,
         // Until the commit it isn't the id in use; done: puts that back if the
         // setup fails.
         noise_ctrl_set_node_id(identity_setup_node_id());
+#if SETUP_STOPS_BLE
+        // The session this check starts waits for BLE to stop (shutdown_ble_task): the two don't fit in internal RAM
+        // at once. The check itself (the VM list) runs now, while the phone can still hear how it went.
+        if (s_ble_started) {
+            noise_ctrl_hold_start();
+            vm_held = true;
+        }
+#endif
         int64_t asked_at = esp_timer_get_time();
         if (!connect_preferred_vm_with_gate_held(session_generation)) {
             // Muse asked over this network and not heard at all (a captive
@@ -3265,13 +3644,13 @@ static void on_provision(const char *ssid, const char *password,
     // end, and each starts again on the committed one; on a build that
     // restarts next too, so none runs for the old setup until then.
     if (reprovisioning) forget_vm_session();
+    mg_glue_setup_changed();   // the old key's token proof goes before the sweep: none writes after it
+    if (!sweep_before_answer(session_generation)) goto done;   // as token-only provisioning does, before "done"
     setup_stage_set("done");
     atomic_store(&s_setup_credentials_on_trial, false);   // committed: the pairing's now
     ui_set_status("auth_ok");
     led_status_set_state(LED_STATE_AUTH_OK);
-    mg_glue_setup_changed();
     session_tokens_release();  // the old setup's device session has ended
-    if (owner_data_restart_owed()) owner_data_sweep_before_answer();   // as token-only provisioning does
     ble_server_send_pairing_status("auth_ok", session_generation);
     stop_setup_ble("provision");
     (void)complete_setup_and_stop_ble;   // the flow without gadget support
@@ -3292,6 +3671,9 @@ static void on_provision(const char *ssid, const char *password,
         setup_fail_for_session("storage", "error_storage", "", session_generation);
         goto done;
     }
+#if SETUP_STOPS_BLE
+    vm_held = false;   // stop_setup_ble() lets the session go once BLE is down
+#endif
     commit_setup_wifi(&wifi_before, vm_checked);
     joined = false;
     setup_stage_set("done");
@@ -3319,6 +3701,9 @@ static void on_provision(const char *ssid, const char *password,
 #endif  // !CONFIG_MUSE_GADGET_BLE_STANDALONE
 
 done:
+#if SETUP_STOPS_BLE
+    if (vm_held) noise_ctrl_release_start();   // a failed setup's session (if any) needn't wait
+#endif
     atomic_store(&s_setup_credentials_on_trial, false);   // committed, or its failure cleaned up
     // A setup that saved its network and then didn't commit (a committed one
     // has no copy left): the saved networks go back to what they were, and so
@@ -3370,7 +3755,7 @@ static bool send_cached_scan_to_client(void) {
     if (!json) return false;
 
     bool sent = ble_server_send_encrypted_json(json, session_generation);
-    free(json);
+    cJSON_free(json);
     return sent;
 }
 
@@ -3538,6 +3923,7 @@ static bool reset_setup_with_gate_held(const char *source,
 #if CONFIG_HOMEHUB_ERROR_REPORT
             if (scope != SETUP_RESET_KEEP_DEVICE_KEY) error_report_discard();
 #endif
+            (void)link_events_forget_owner();   // nor saved again by the restart (forget_owner_live() at boot)
         } else {
             queue_failed_reset(scope);
         }
@@ -3582,7 +3968,9 @@ static bool forget_owner_unpaired(const char *why) {
         return false;
     }
     if (!passcode_forget(why)) ESP_LOGE(TAG, "%s: the last owner's passcode or face wasn't erased", why);
-    if (!forget_owner_live(false)) ESP_LOGE(TAG, "%s: the last owner's bonded phones weren't erased", why);
+    if (!forget_owner_live(false)) {
+        ESP_LOGE(TAG, "%s: the last owner's bonded phones or saved connectivity history weren't erased", why);
+    }
     return true;
 }
 
@@ -3665,6 +4053,8 @@ static void boot_finish_late(bool setup_complete) {
     // A marker that can't be read counts as set up: a still-paired owner keeps their lock.
     if (setup_complete || config_setup_complete_or_unreadable() || !owner_data_late_owed()) return;
     ESP_LOGW(TAG, "an owner change's last part was cut short: finishing it");
+    // The connectivity history this boot restored first, out of RAM as well as NVS, whatever the sweep below does.
+    (void)link_events_forget_owner();
     // What a component wrote back between its forget and the cut goes too, as its restart would have taken it; not
     // all erased, the late part stays owed for the next boot to try both again.
     if (!owner_data_sweep_early()) {
@@ -3737,7 +4127,7 @@ static void on_get_device_info(void) {
     cJSON_Delete(root);
     if (json) {
         ble_server_send_chunked(json);
-        free(json);
+        cJSON_free(json);
     }
 }
 
@@ -3833,10 +4223,26 @@ static void discover_end(void) {
     atomic_store_explicit(&s_discover_running, false, memory_order_release);
 }
 
+#if CONFIG_HOMEHUB_DAILY_WAKE
+// daily_wake.h: the daily wake takes the scan slot into its deep sleep, so a
+// device.discover that outlasts its command minute isn't cut short.
+bool app_discover_claim(void) {
+    return discover_try_begin();
+}
+
+void app_discover_release(void) {
+    discover_end();
+}
+#endif
+
 static void discover_task(void *arg) {
     discover_task_args_t *args = (discover_task_args_t *)arg;
     ESP_LOGI(TAG, "starting network discovery scan");
     cJSON *result = net_discovery_run(args->params);
+    // A scan can outlast its command's minute: restart the daily wake's
+    // after-command minute here, before the slot opens to its sleep, so the
+    // board stays up to send the reply.
+    daily_wake_command();
     // The scan's sockets are closed: a scan sent once this result arrives can run.
     discover_end();
     cJSON *wrapper = result ? cJSON_CreateObject() : NULL;
@@ -3873,6 +4279,13 @@ static bool start_discover_task(discover_task_args_t *args) {
         || xTaskCreateWithCaps(discover_task, "discover", 8192, args, 4, NULL,
                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) == pdPASS;
 }
+#endif
+#if CONFIG_HOMEHUB_DAILY_WAKE && !CONFIG_HOMEHUB_TUNNEL
+bool app_discover_claim(void) {
+    return true;
+}
+
+void app_discover_release(void) {}
 #endif
 
 #if CONFIG_HOMEHUB_DISPLAY_COMMANDS
@@ -4019,7 +4432,7 @@ static cJSON *command_error(const char *code, const char *message) {
     cJSON *error = cJSON_CreateObject();
     cJSON_AddStringToObject(error, "code", code);
     cJSON_AddStringToObject(error, "message", message);
-    cJSON_AddItemToObject(result, "error", error);
+    if (!cJSON_AddItemToObject(result, "error", error)) cJSON_Delete(error);
     return result;
 }
 
@@ -4083,6 +4496,27 @@ static bool reset_setup_from_control(const char *source,
     return reset_setup_checked(source, scope, NULL, NULL, true);
 }
 
+#if CONFIG_HOMEHUB_DAILY_WAKE
+// daily_wake.h: a reset the app loop's next tick would run keeps the board up.
+// Outside the tunnel's code: a daily build without the tunnel needs it too.
+bool app_reset_pending(void) {
+    return atomic_load_explicit(&s_setup_reset_pending, memory_order_acquire)
+        || atomic_load_explicit(&s_unpair_pending, memory_order_acquire)
+        || atomic_load_explicit(&s_token_revoked_reset_pending, memory_order_acquire)
+        || atomic_load_explicit(&s_boot_unpair_pending, memory_order_acquire)
+        || atomic_load_explicit(&s_resets_running, memory_order_acquire) > 0;
+}
+#endif
+
+// A reset starts (+1) or has been tried (-1): see s_resets_running.
+static void note_reset_running(int delta) {
+#if CONFIG_HOMEHUB_DAILY_WAKE
+    atomic_fetch_add_explicit(&s_resets_running, delta, memory_order_acq_rel);
+#else
+    (void)delta;
+#endif
+}
+
 // The resets handed to the app task, on each tick of either loop (the BLE-only gadget's and app_run's): a factory
 // reset first, which covers everything below; then a boot's unpair that couldn't finish (writes held until it, and no
 // saved network joined); then an unpair, which covers a revoked token's. A revoked token's is for the pair it refused:
@@ -4105,6 +4539,7 @@ static void run_deferred_resets(void) {
     bool revoked = !boot_unpair && atomic_exchange_explicit(&s_token_revoked_reset_pending, false,
                                                             memory_order_acq_rel);
     if (!factory_reset && !boot_unpair && !unpair && !revoked) return;
+    note_reset_running(1);   // the flags taken above are off until it's done or queued again
     bool done;
     if (factory_reset) {
         done = reset_setup_from_control("deferred setup reset", SETUP_RESET_UNPAIR);
@@ -4165,11 +4600,13 @@ static void run_deferred_resets(void) {
             s_refused_refresh_digest = 0;
             unreadable = 0;
         }
+        note_reset_running(-1);
         return;
     }
     if (factory_reset) atomic_store_explicit(&s_setup_reset_pending, true, memory_order_release);
     if (unpair) atomic_store_explicit(&s_unpair_pending, true, memory_order_release);
     if (revoked) atomic_store_explicit(&s_token_revoked_reset_pending, true, memory_order_release);
+    note_reset_running(-1);
     failures++;
     wait = failures < 7 ? (1u << (failures - 1)) - 1 : DEFERRED_RESET_MAX_WAIT;   // 0, 1, 3, ... 63, then 64
     ESP_LOGE(TAG, "a deferred reset didn't go through (%u); trying again in %u heartbeat ticks", failures, wait + 1);
@@ -4267,6 +4704,7 @@ static cJSON *queue_ws_control(ws_control_action_t action, char *url) {
 #if CONFIG_HOMEHUB_ERROR_REPORT
                 error_report_discard();
 #endif
+                (void)link_events_forget_owner();   // nor the connectivity history saved again by the restart
                 restart_after_setup_reset();
             } else {
                 queue_failed_reset(SETUP_RESET_UNPAIR);
@@ -4289,7 +4727,7 @@ static cJSON *queue_ws_control(ws_control_action_t action, char *url) {
             // kept), so the device comes back unpaired and ready to be set up, and report the bonds.
             free_ws_control_args(args);
             restart_after_setup_reset();
-            return command_error("storage_error", "failed to clear the bonded phones");
+            return command_error("storage_error", "failed to clear the bonded phones or connectivity history");
         }
     }
 
@@ -4505,7 +4943,7 @@ static cJSON *refuse_vm_change_if_bound(void) {
 }
 
 #if CONFIG_HOMEHUB_BLE_COMMANDS
-// ---- BLE commands' hooks (main/ble_commands.c) ----
+// ---- BLE commands' hooks (xplat/ble_commands) ----
 
 #endif  // CONFIG_HOMEHUB_BLE_COMMANDS
 
@@ -4576,7 +5014,16 @@ static cJSON *wg1200_notify_command(cJSON *params) {
  * choice (Settings, the quick menu, serial), so no remote command can make
  * the gadget start sending audio. */
 static cJSON *wakeword_disable_command(void) {
+#if CONFIG_HOMEHUB_VOICE && !CONFIG_MUSE_ENABLED
+    // Off at once either way; one that wasn't saved comes back at the next
+    // restart, so it isn't reported as done.
+    if (!wake_word_disable()) {
+        return command_error("not_saved", "listening is off now, but the setting couldn't be saved: it comes back "
+                                          "on at the next restart");
+    }
+#else
     muse_wakeword_set_enabled(false);
+#endif
     muse_wakeword_status_t st;
     muse_wakeword_status(&st);
     cJSON *result = cJSON_CreateObject();
@@ -4590,6 +5037,152 @@ static cJSON *wakeword_disable_command(void) {
     cJSON_AddBoolToObject(payload, "listening", st.listening);
     cJSON_AddBoolToObject(result, "ok", true);
     cJSON_AddItemToObject(result, "payload", payload);
+    return result;
+}
+#endif
+
+#if CONFIG_MUSE_STACKCHAN_COMMANDS
+// stackchan.*'s integers: an absent one (or null) takes dflt; a whole number
+// in lo..hi is taken; anything else is refused.
+static bool stackchan_int(cJSON *params, const char *key, int lo, int hi, int dflt, int *out) {
+    cJSON *item = params ? cJSON_GetObjectItem(params, key) : NULL;
+    if (!item || cJSON_IsNull(item)) {
+        *out = dflt;
+        return true;
+    }
+    if (!cJSON_IsNumber(item) || !(item->valuedouble >= lo && item->valuedouble <= hi)
+        || item->valuedouble != (double)(int)item->valuedouble) {
+        return false;
+    }
+    *out = (int)item->valuedouble;
+    return true;
+}
+
+static cJSON *stackchan_refused(esp_err_t err, const char *why) {
+    return command_error(err == ESP_ERR_NO_MEM ? "busy" : err == ESP_ERR_INVALID_STATE ? "unavailable" : "failed",
+                         why ? why : "Stack-Chan couldn't do it");
+}
+
+// A result with its payload, built whole before the board is asked, so a
+// command it takes never answers out_of_memory. NULL: no memory.
+static cJSON *stackchan_result(cJSON **payload) {
+    cJSON *result = cJSON_CreateObject();
+    *payload = cJSON_CreateObject();
+    if (!result || !*payload || !cJSON_AddBoolToObject(result, "ok", true)
+        || !cJSON_AddItemToObject(result, "payload", *payload)) {
+        cJSON_Delete(result);   // the payload isn't in it
+        cJSON_Delete(*payload);
+        *payload = NULL;
+        return NULL;
+    }
+    return result;
+}
+
+// stackchan.look, stackchan.gesture and stackchan.lights
+// (boards/stackchan_commands.h): queued for the motion task, so none waits
+// for the head. NULL: not one of them.
+static cJSON *stackchan_command(const char *command, cJSON *params) {
+    const char *why = NULL;
+    stackchan_move_result_t r = {0};
+    cJSON *payload = NULL, *result = NULL;
+    if (strcmp(command, "stackchan.look") == 0) {
+        int yaw, pitch, hold_s, move_ms;
+        if (!params) {
+            /* {} takes every default; no params (or params that aren't an object, which arrive the same) don't
+             * move the head */
+            return command_error("invalid_params", "params is an object ({} for every default): yaw and pitch, in "
+                                                   "whole degrees");
+        }
+        if (!stackchan_int(params, "yaw", -180, 180, 0, &yaw) || !stackchan_int(params, "pitch", -90, 90, 0, &pitch)) {
+            return command_error("invalid_params",
+                                 "yaw and pitch are whole degrees (yaw -180 to 180, pitch -90 to 90 are taken); the "
+                                 "head turns yaw -80 (its left) to 80 and pitch -15 to 55, and clamps a goal past that");
+        }
+        if (!stackchan_int(params, "hold_s", 0, 60, 5, &hold_s)) {
+            return command_error("invalid_params", "hold_s is 0 to 60 whole seconds");
+        }
+        if (!stackchan_int(params, "move_ms", 200, 3000, 700, &move_ms)) {
+            return command_error("invalid_params", "move_ms is 200 to 3000, whole");
+        }
+        if (!(result = stackchan_result(&payload)) || !cJSON_AddNumberToObject(payload, "yaw", 0)
+            || !cJSON_AddNumberToObject(payload, "pitch", 0) || !cJSON_AddFalseToObject(payload, "clamped")
+            || !cJSON_AddNumberToObject(payload, "hold_s", hold_s)
+            || !cJSON_AddNumberToObject(payload, "starts_in_ms", 0)
+            || !cJSON_AddNumberToObject(payload, "duration_ms", 0)) {
+            cJSON_Delete(result);
+            return command_error("out_of_memory", "failed to build the result");
+        }
+        esp_err_t err = stackchan_move(STACKCHAN_LOOK, yaw, pitch, move_ms, hold_s * 1000, 1, &r, &why);
+        if (err != ESP_OK) {
+            cJSON_Delete(result);
+            return stackchan_refused(err, why);
+        }
+        cJSON_SetNumberValue(cJSON_GetObjectItem(payload, "yaw"), r.yaw_deg);
+        cJSON_SetNumberValue(cJSON_GetObjectItem(payload, "pitch"), r.pitch_deg);
+        cJSON_GetObjectItem(payload, "clamped")->type = r.clamped ? cJSON_True : cJSON_False;
+    } else if (strcmp(command, "stackchan.gesture") == 0) {
+        static const struct { const char *name; stackchan_move_kind_t kind; int count; } gestures[] = {
+            { "nod", STACKCHAN_NOD, 2 }, { "shake", STACKCHAN_SHAKE, 2 }, { "look_around", STACKCHAN_LOOK_AROUND, 1 },
+        };
+        cJSON *name = params ? cJSON_GetObjectItem(params, "name") : NULL;
+        if (!name) {
+            return command_error("missing_param", "name is required: nod, shake or look_around");
+        }
+        int g = -1;
+        for (int i = 0; cJSON_IsString(name) && name->valuestring && i < (int)(sizeof(gestures) / sizeof(gestures[0])); i++) {
+            if (strcmp(name->valuestring, gestures[i].name) == 0) g = i;
+        }
+        if (g < 0) {
+            return command_error("invalid_params", "name is nod, shake or look_around");
+        }
+        int count;
+        if (!stackchan_int(params, "count", 1, 5, gestures[g].count, &count)) {
+            return command_error("invalid_params", "count is 1 to 5, whole");
+        }
+        if (!(result = stackchan_result(&payload)) || !cJSON_AddStringToObject(payload, "gesture", gestures[g].name)
+            || !cJSON_AddNumberToObject(payload, "count", count)
+            || !cJSON_AddNumberToObject(payload, "starts_in_ms", 0)
+            || !cJSON_AddNumberToObject(payload, "duration_ms", 0)) {
+            cJSON_Delete(result);
+            return command_error("out_of_memory", "failed to build the result");
+        }
+        esp_err_t err = stackchan_move(gestures[g].kind, 0, 0, 0, 0, count, &r, &why);
+        if (err != ESP_OK) {
+            cJSON_Delete(result);
+            return stackchan_refused(err, why);
+        }
+    } else if (strcmp(command, "stackchan.lights") == 0) {
+        int rgb[3], hold_s;
+        static const char *const keys[] = { "r", "g", "b" };
+        for (int i = 0; i < 3; i++) {
+            cJSON *v = params ? cJSON_GetObjectItem(params, keys[i]) : NULL;
+            if (!v) {
+                return command_error("missing_param", "r, g and b are required, each 0 to 255");
+            }
+            if (!cJSON_IsNumber(v) || !stackchan_int(params, keys[i], 0, 255, 0, &rgb[i])) {
+                return command_error("invalid_params", "r, g and b are each 0 to 255, whole");
+            }
+        }
+        if (!stackchan_int(params, "hold_s", 0, 600, 10, &hold_s)) {
+            return command_error("invalid_params", "hold_s is 0 to 600 whole seconds");
+        }
+        if (!(result = stackchan_result(&payload)) || !cJSON_AddNumberToObject(payload, "r", rgb[0])
+            || !cJSON_AddNumberToObject(payload, "g", rgb[1]) || !cJSON_AddNumberToObject(payload, "b", rgb[2])
+            || !cJSON_AddNumberToObject(payload, "hold_s", hold_s)) {
+            cJSON_Delete(result);
+            return command_error("out_of_memory", "failed to build the result");
+        }
+        esp_err_t err = stackchan_lights(rgb[0], rgb[1], rgb[2], hold_s * 1000, &why);
+        if (err != ESP_OK) {
+            cJSON_Delete(result);
+            return stackchan_refused(err, why);
+        }
+        return result;
+    } else {
+        return NULL;
+    }
+    cJSON_SetNumberValue(cJSON_GetObjectItem(payload, "starts_in_ms"), r.starts_in_ms);
+    cJSON_SetNumberValue(cJSON_GetObjectItem(payload, "duration_ms"), r.duration_ms);
     return result;
 }
 #endif
@@ -4700,6 +5293,11 @@ static cJSON *on_ws_command(
         return result;
     }
 #endif
+#if CONFIG_MUSE_SOUND_PLAY
+    if (strcmp(command, "sound.play") == 0) {
+        return sound_play_command(params, request_id, session_generation);
+    }
+#endif
 #if CONFIG_MUSE_SESSION_IMAGE
     if (strcmp(command, "display.show_image") == 0) {
         return session_image_command(params, request_id, session_generation);
@@ -4803,6 +5401,12 @@ static cJSON *on_ws_command(
         cJSON *async = cJSON_CreateObject();
         cJSON_AddBoolToObject(async, "_async", true);
         return async;
+    }
+#endif
+#if CONFIG_MUSE_STACKCHAN_COMMANDS
+    if (strncmp(command, "stackchan.", 10) == 0) {
+        cJSON *result = stackchan_command(command, params);
+        if (result) return result;
     }
 #endif
 
@@ -5003,31 +5607,70 @@ static bool talk_press_dismisses(bool talk_key) {
 }
 #endif
 
-// The pairing prompt is on show: from on_pairing_client_finished() (after it's armed) until it's confirmed or its
-// link ends, through a takeover's hello too. Only a press once it shows confirms it.
-static bool prompt_shown(void) {
-    setup_window_lock_take();
-    bool shown = strcmp(s_setup_stage, "confirm") == 0;
-    setup_window_lock_give();
-    return shown;
+#if CONFIG_MUSE_ENABLED || CONFIG_MUSE_GADGET_BLE_AUDIO   /* its callers' builds */
+// The pairing prompt is up: from on_pairing_client_finished() (after it's armed) until it's confirmed or its link ends,
+// through a takeover's hello too, but never past its session: one that ran out with its link up (a takeover's hello
+// whose client_finished never came) took the prompt with it (*ran_out: that session, else 0). Any task, never waiting.
+static bool pairing_prompt_up(uint32_t *ran_out) {
+    bool stage = atomic_load(&s_stage_confirm);
+    *ran_out = stage ? link_pairing_ran_out_session() : 0;
+    return stage && !*ran_out;
 }
 
-void app_dismiss_pairing_prompt(void) {
-    bool waiting = link_pairing_confirmation_required();
-    if (!waiting && !prompt_shown()) return;
-    ble_server_resetup_prompt_ended(true);   // a hello on this link within 10 s shows nothing (release builds)
+// The pairing prompt is on show (pairing_prompt_up()): a press is its only then, and only one once it shows confirms
+// it. A press that finds its session ran out ends what's left of it, its link, as that session's end does (the stage
+// goes with the link), and isn't its.
+static bool prompt_shown(void) {
+    uint32_t ran_out;
     setup_window_lock_take();
+    bool shown = pairing_prompt_up(&ran_out);
+    setup_window_lock_give();
+    if (ran_out) {
+        ESP_LOGW(TAG, "the pairing prompt's session ran out with its link up: the prompt is gone, its link drops");
+        (void)ble_server_drop_pairing_link(ran_out, 100);
+    }
+    return shown;
+}
+#endif
+
+#if CONFIG_MUSE_ENABLED
+bool app_pairing_prompt_up(void) {
+    uint32_t ran_out;
+    return pairing_prompt_up(&ran_out);
+}
+#endif
+
+// press_session: the session a press or the back gesture was checked against (link_pairing_dismiss_session), which
+// alone it dismisses: a takeover's session since then stands. Checked under the setup lock, the one a confirm's own
+// step takes (notify_pairing_confirmed): a session confirmed by then isn't dismissed, and one confirmed after it keeps
+// the idle timer that confirm starts. True if it dismissed it.
+static bool dismiss_pairing_prompt(uint32_t press_session) {
+    setup_window_lock_take();
+    bool waiting = link_pairing_confirmation_armed();   // a showing armed (a takeover's confirm_required going out isn't)
+    bool shown = strcmp(s_setup_stage, "confirm") == 0;
+    if ((!waiting && !shown) || link_pairing_session_confirmed()
+        || !link_pairing_session_is_current(press_session)) {
+        setup_window_lock_give();
+        ESP_LOGI(TAG, "no pairing prompt of the press's session to dismiss (confirmed or taken over since)");
+        return false;
+    }
     uint32_t generation = advance_confirm_generation_locked();   // any timer stops; an earlier dismiss's task skips
-    uint32_t session_generation = link_pairing_session_generation();   // the prompt's session, as it is now
+    uint32_t session_generation = press_session;
     s_confirm_session_generation = session_generation;
+    ble_server_resetup_prompt_ended(true);   // a hello on this link within 10 s shows nothing (release builds)
+    // A takeover's confirm_required still going out (its arm comes under this lock, after the send): its session runs
+    // out now, so that arm finds nothing and its task ends it, the sealed pairing_confirm_timeout going out after the
+    // confirm_required, then the drop (end_unarmed_session).
+    bool sending = !waiting && link_pairing_dismiss_unarmed(session_generation);
     setup_window_lock_give();
     ESP_LOGI(TAG, "pairing prompt dismissed (Not now); the phone can start it again");
+    if (sending) return true;
     if (!waiting) {
-        // A takeover's hello is still being answered (or nothing is left behind the prompt): that session ends
-        // here, so it never finishes into a new prompt, and the prompt with the link.
-        if (session_generation) (void)link_pairing_reset_session(session_generation);
-        ble_server_delayed_disconnect(100);
-        return;
+        // A takeover's hello is still being answered (or nothing is left behind the prompt): that session ends here,
+        // so it never finishes into a new prompt, and the prompt with the link. A session that took over meanwhile
+        // keeps its link.
+        (void)ble_server_end_pairing_session(session_generation, 100);   // its link: one that connected since stays
+        return true;
     }
     link_pairing_disarm_confirmation(session_generation);   // no press confirms it from now on
     // The timeout's own end (status, then the session's disconnect), now.
@@ -5035,11 +5678,40 @@ void app_dismiss_pairing_prompt(void) {
         != pdPASS) {
         ble_server_disconnect_pairing_session(session_generation);
     }
+    return true;
+}
+
+bool app_dismiss_pairing_prompt(uint32_t confirm_seq) {
+    uint32_t press_session = link_pairing_dismiss_session(confirm_seq);
+    if (!press_session) {
+        ESP_LOGI(TAG, "back on the pairing prompt began before it, or a takeover's prompt armed since: nothing dismissed");
+        return false;
+    }
+    return dismiss_pairing_prompt(press_session);
+}
+
+// A session that ran out before its prompt was armed: its deadline (the hello's, a takeover's own) passed, or a dismiss
+// came (link_pairing_dismiss_unarmed), before or while its confirm_required went out. It ends as a timed-out prompt
+// does, its sealed status then the drop, so the phone never waits on it and a takeover's prompt never stays up
+// without a session.
+static void end_unarmed_session(uint32_t session_generation) {
+    setup_window_lock_take();
+    bool current = link_pairing_session_is_current(session_generation);   // not ended or replaced since
+    if (current) ui_set_status("pairing_confirm_timeout");
+    setup_window_lock_give();
+    if (!current) return;
+    ESP_LOGW(TAG, "pairing session ran out before its prompt was armed");
+    ble_server_send_pairing_status("pairing_confirm_timeout", session_generation);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    ble_server_disconnect_pairing_session(session_generation);
 }
 
 static void on_pairing_client_finished(uint32_t session_generation) {
-    if (!link_pairing_session_is_current(session_generation)) return;
-    if (!ble_server_has_connection() || !link_pairing_confirmation_required()) return;
+    if (!link_pairing_session_is_current(session_generation) || !ble_server_has_connection()) return;
+    if (!link_pairing_confirmation_required()) {
+        end_unarmed_session(session_generation);
+        return;
+    }
 
     // Emit the required prompt before arming the button. An early press must
     // not make pairing_confirmed overtake the record mobile expects first.
@@ -5050,6 +5722,7 @@ static void on_pairing_client_finished(uint32_t session_generation) {
     setup_window_lock_take();
     if (!link_pairing_arm_confirmation(session_generation)) {
         setup_window_lock_give();
+        end_unarmed_session(session_generation);
         return;
     }
     uint32_t generation = advance_confirm_generation_locked();
@@ -5057,6 +5730,9 @@ static void on_pairing_client_finished(uint32_t session_generation) {
     ui_set_status("confirm_required");
     led_status_set_state(LED_STATE_PAIRING_CONFIRM_REQUIRED);
     setup_window_lock_give();
+#if CONFIG_HOMEHUB_PAIR_CONFIRM_CONSOLE
+    pair_confirm_console_pending();   // a test rig answers ">pair.confirm"
+#endif
     if (config_setup_complete()) {
         ble_server_resetup_prompt_shown();   // the next hello on this link waits 10 s for another
     }
@@ -5197,7 +5873,7 @@ static void start_ble_setup_server_if_needed(void) {
 
 
 #if CONFIG_HOMEHUB_BLE_COMMANDS
-// Muse drives the Link's BLE through ble.* commands (main/ble_commands.c).
+// Muse drives the Link's BLE through ble.* commands (xplat/ble_commands).
 static bool ble_cmd_power(bool on) {
     if (!on) {
         if (!s_ble_started) return true;
@@ -5234,6 +5910,10 @@ static bool ble_cmd_wifi_first(void) {
     return ble_coex_active() && ble_coex_withheld() != 0;
 }
 
+static void *ble_cmd_alloc(size_t n) {
+    return heap_caps_calloc(1, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
 static const ble_commands_ops_t s_ble_cmd_ops = {
     .power = ble_cmd_power,
     .is_on = ble_cmd_is_on,
@@ -5245,6 +5925,7 @@ static const ble_commands_ops_t s_ble_cmd_ops = {
     .peripheral_connected = ble_server_has_connection,
     .set_wifi_first = ble_cmd_set_wifi_first,
     .wifi_first = ble_cmd_wifi_first,
+    .alloc = ble_cmd_alloc,
 };
 #endif
 
@@ -5275,7 +5956,7 @@ static void on_button_short_press(void) {
             return;
         }
         uint32_t session_generation =
-            link_pairing_confirm_active_session(button_pressed_after_us());
+            link_pairing_confirm_active_session(button_press_up_seq());
         if (session_generation) {
             notify_pairing_confirmed(session_generation);
             ESP_LOGI(TAG, "button short-press confirmed active pairing session");
@@ -5290,28 +5971,54 @@ static void on_button_short_press(void) {
         return;
     }
 
+#if CONFIG_HOMEHUB_DAILY_WAKE_REFRESH
+    daily_wake_refresh_press(button_press_held_at_start());   // the daily wake's refresh (daily_wake.h)
+#else
     ESP_LOGI(TAG, "button short-press ignored; setup already complete");
+#endif
 }
+
+#if CONFIG_HOMEHUB_PAIR_CONFIRM_CONSOLE
+// The button's pairing branch above, for a test rig's console: the press is taken under the prompt's current showing,
+// so it confirms only a prompt already armed and on show, as a press that began after it would.
+const char *app_console_pair_confirm(void) {
+    if (!link_pairing_confirmation_required()) return "not_waiting";
+    if (!ble_server_has_connection()) return "no_session";
+    if (config_setup_state() == CONFIG_SETUP_UNKNOWN) return "setup_unreadable";
+    uint32_t session_generation = link_pairing_confirm_active_session(link_pairing_confirm_seq());
+    if (!session_generation) return "not_confirmed";
+    notify_pairing_confirmed(session_generation);
+    ESP_LOGI(TAG, "console pair.confirm confirmed active pairing session");
+    return "confirmed";
+}
+#endif
 
 #if !CONFIG_MUSE_ENABLED && CONFIG_MUSE_GADGET_BLE_AUDIO
 // A Muse Gadget's setup prompt takes the button's press at its down edge
 // (button_set_confirm): one press confirms a first setup or a re-setup,
 // however long it's held; it's then no tap, double tap or setup reset.
-static bool on_button_confirm(void) {
+static bool on_button_confirm(uint32_t up_seq) {
     bool shown = prompt_shown();
     bool waiting = link_pairing_confirmation_required();
     if ((!shown && !waiting) || !ble_server_has_connection()) return false;
     factory_test_on_button_press();
     if (talk_press_dismisses(true)) {
+        uint32_t press_session = link_pairing_dismiss_session(up_seq);   // only a press begun under the prompt, a
+        if (!press_session) {                                             // takeover's hello still answered included
+            ESP_LOGI(TAG, "button press on the re-setup prompt began before it: nothing dismissed, press again");
+            return true;
+        }
         ESP_LOGI(TAG, "button press on the re-setup prompt outside setup mode: dismissed");
-        app_dismiss_pairing_prompt();
+        dismiss_pairing_prompt(press_session);
         return true;
     }
     if (!shown || !waiting) return true;   // not on show yet, or its new hello is being answered: nothing confirmed
-    uint32_t session_generation = link_pairing_confirm_active_session(0);
+    uint32_t session_generation = link_pairing_confirm_active_session(up_seq);
     if (session_generation) {
         notify_pairing_confirmed(session_generation);
         ESP_LOGI(TAG, "button press confirmed the pairing");
+    } else {
+        ESP_LOGI(TAG, "button press didn't confirm (it began before the prompt): press again");
     }
     return true;
 }
@@ -5325,7 +6032,9 @@ static void on_button_long_press(void) {
     // In SAFE mode the 5 s hold restarts normally (the user's way out
     // without USB); otherwise it resets setup.
     if (muse_bootguard_leave_safe("button held")) return;
+    note_reset_running(1);   // under way while it waits for the operation gate, too
     reset_setup_from_control("button long-press", SETUP_RESET_UNPAIR);
+    note_reset_running(-1);
 }
 
 #if !CONFIG_MUSE_ENABLED
@@ -5720,8 +6429,36 @@ void app_wifi_set_credentials(const char *ssid, const char *password, bool hidde
         ESP_LOGW(TAG, "the saved Wi-Fi networks can't be read: not saving another");
         return;
     }
+    // None for a network saved as secured (WPA2, WPA3) keeps its saved password and kind: picked again from a scan
+    // (where an open access point showing its name lists as saved too) or typed without one, it never becomes an open
+    // network any access point with that name could answer as, and a password that can't be read saves nothing.
+    // Saving it open takes forgetting it first. One saved with a kind this build can't name (never joined) is left as
+    // it is: neither open nor a guessed kind with its password; a password given saves it anew.
+    if (!pass[0] && saved_there && saved == WIFI_KNOWN_AUTH_UNKNOWN) {
+        ESP_LOGW(TAG, "a saved network of a kind this build can't name: not changed without a password");
+        return;
+    }
+    bool secured = saved == WIFI_KNOWN_AUTH_PSK || saved == WIFI_KNOWN_AUTH_SAE;
+    char kept[WIFI_KNOWN_PASS_MAX + 1] = "";
+    if (!pass[0] && saved_there && secured) {
+        // The whole list, read whole (wifi_known_snapshot(): none when part of it can't be read), so an entry whose
+        // password's read failed never passes for one saved without a password.
+        wifi_known_list_t *list = wifi_known_snapshot();
+        bool listed = false;   // the lookup found it: a list without it can't say its password
+        for (int i = 0; list && i < list->count && !listed; i++) {
+            listed = !strcmp(list->nets[i].ssid, ssid);
+            if (listed) snprintf(kept, sizeof(kept), "%s", list->nets[i].password);
+        }
+        wifi_known_drop(list);
+        if (!listed || !kept[0]) {
+            ESP_LOGW(TAG, "a saved secured network's password can't be read: not saving it open");
+            return;
+        }
+        pass = kept;
+    }
     wifi_known_auth_t heard = wifi_mgr_heard_network_auth(ssid, pass[0] != '\0');
-    wifi_known_auth_t kind = pass[0] ? (saved == WIFI_KNOWN_AUTH_SAE || heard == WIFI_KNOWN_AUTH_SAE
+    wifi_known_auth_t kind = kept[0] ? saved   // its saved kind too: what a scan heard under its name never changes it
+                             : pass[0] ? (saved == WIFI_KNOWN_AUTH_SAE || heard == WIFI_KNOWN_AUTH_SAE
                                             ? WIFI_KNOWN_AUTH_SAE : WIFI_KNOWN_AUTH_PSK)
                              : saved == WIFI_KNOWN_AUTH_OWE || heard == WIFI_KNOWN_AUTH_OWE ? WIFI_KNOWN_AUTH_OWE
                              : WIFI_KNOWN_AUTH_OPEN;
@@ -5731,7 +6468,9 @@ void app_wifi_set_credentials(const char *ssid, const char *password, bool hidde
     // takes broadcasts the name (join_saved_network()): another one showing
     // the name in a scan says nothing of a hidden one under it.
     int visibility = hidden ? 1 : saved_there ? -1 : WIFI_KNOWN_HIDDEN_UNKNOWN;
-    if (!wifi_known_remember(ssid, pass, kind, visibility)) {
+    bool remembered = wifi_known_remember(ssid, pass, kind, visibility);
+    mbedtls_platform_zeroize(kept, sizeof(kept));
+    if (!remembered) {
         ESP_LOGW(TAG, "failed to save wifi network");
     } else {
         // The person's own change ends a trial: a revert never undoes it.
@@ -5855,15 +6594,64 @@ unsigned app_setup_generation(void) {
     return atomic_load_explicit(&s_setup_gen, memory_order_acquire);
 }
 
-bool app_wifi_nap(void) {
-    if (!operation_gate_take(0, "Muse Wi-Fi nap")) return false;
+static void leave_wifi_locked(void) {
     s_muse_resume_vm = s_muse_resume_vm || noise_ctrl_is_running();
     disconnect_vm_transports();
     wifi_mgr_disconnect();
     s_muse_napping = true;
+}
+
+bool app_wifi_nap(void) {
+    if (!operation_gate_take(0, "Muse Wi-Fi nap")) return false;
+    leave_wifi_locked();
     operation_gate_give();
     return true;
 }
+
+#if CONFIG_MUSE_WIFI_PORTAL
+void app_portal_leave_wifi(void) {
+    leave_wifi_locked();
+}
+
+muse_portal_state_t app_portal_try_wifi(const char *ssid, const char *password, int timeout_ms) {
+    bool known;
+    wifi_known_auth_t saved;
+    if (!wifi_known_lookup(ssid, &known, &saved)) return PORTAL_STORAGE;
+    wifi_known_auth_t heard = wifi_mgr_heard_network_auth(ssid, *password != 0);
+    // As the keyboard's entry (app_wifi_set_credentials): no password never
+    // replaces a saved password-protected network, and leaves one saved with a
+    // kind this build can't name (never joined) as it is, neither open nor a
+    // guessed kind. A password given saves it anew.
+    if (!*password && known &&
+        (saved == WIFI_KNOWN_AUTH_PSK || saved == WIFI_KNOWN_AUTH_SAE || saved == WIFI_KNOWN_AUTH_UNKNOWN))
+        return PORTAL_FAILED;
+    wifi_known_auth_t auth = *password
+        ? (saved == WIFI_KNOWN_AUTH_SAE || heard == WIFI_KNOWN_AUTH_SAE ? WIFI_KNOWN_AUTH_SAE : WIFI_KNOWN_AUTH_PSK)
+        : (saved == WIFI_KNOWN_AUTH_OWE || heard == WIFI_KNOWN_AUTH_OWE ? WIFI_KNOWN_AUTH_OWE : WIFI_KNOWN_AUTH_OPEN);
+    if (muse_portal_cancelled()) return PORTAL_CANCELLED;
+    // Verify association and DHCP before changing NVS. The setup gate keeps
+    // normal joins, reset and BLE provisioning out until the trial finishes.
+    if (!wifi_mgr_connect(ssid, password, auth, timeout_ms)) {
+        wifi_mgr_disconnect();
+        return PORTAL_FAILED;
+    }
+    if (muse_portal_cancelled()) {
+        wifi_mgr_disconnect();
+        return PORTAL_CANCELLED;
+    }
+    if (!remember_joined_wifi(ssid, password, joined_kind(ssid, auth))) {
+        wifi_mgr_disconnect();
+        return PORTAL_STORAGE;
+    }
+    (void)wifi_known_trial_end();
+    persist_connected_wifi_channel();
+    s_muse_napping = false;
+    ui_set_wifi(ssid);
+    ui_set_status("wifi_connected");
+    if (config_is_provisioned()) xSemaphoreGive(s_muse_joined);
+    return PORTAL_SAVED;
+}
+#endif
 #endif  // CONFIG_MUSE_ENABLED
 
 #if CONFIG_MUSE_ENABLED || CONFIG_HOMEHUB_VOICE
@@ -5880,7 +6668,7 @@ typedef struct {
     muse_device_auth_t *auth;
     bool ok;
     TaskHandle_t waiter;
-} hatch_vm_request_t;
+} vm_credentials_request_t;
 
 // Muse's sessions on the paired VM authenticate like the device's control session:
 // a keyed device hands over its device key so Muse runs the device-key
@@ -5920,8 +6708,8 @@ static const vm_info_t *find_vm_by_id(const vm_info_t *vms, int count, const cha
 // (the caller's may be in PSRAM) unless code and rodata run from PSRAM and the
 // board puts setup task stacks there (helper_task.h): with live calls on, the
 // StopWatch has no 8 KB internal block left once Wi-Fi and Link are up.
-static void hatch_vm_task(void *arg) {
-    hatch_vm_request_t *req = arg;
+static void vm_credentials_task(void *arg) {
+    vm_credentials_request_t *req = arg;
     if (config_is_provisioned() && operation_gate_take(pdMS_TO_TICKS(15000), "Muse VM lookup")) {
         vm_info_t vms[VM_API_MAX_VMS];
         char bound_vm_id[DEVICE_KEY_VM_ID_MAX + 1];
@@ -5972,19 +6760,19 @@ static void hatch_vm_task(void *arg) {
     helper_task_delete(NULL);
 }
 
-bool app_hatch_vm_credentials(const char *want_vm, char *vm_id, size_t id_cap,
+bool app_vm_credentials(const char *want_vm, char *vm_id, size_t id_cap,
                               char *vm_name, size_t name_cap, char **vm_token,
                               char *host, size_t host_cap, muse_device_auth_t *auth) {
     *auth = (muse_device_auth_t){ .mode = MUSE_DEVICE_AUTH_KEYLESS };
     // No NVS read here: the caller (Muse chat) may run on a PSRAM stack, and a
     // flash read there asserts on boards that disable the cache for it (Voice
-    // PE). hatch_vm_task checks config_is_provisioned() on its own stack.
-    hatch_vm_request_t req = {
+    // PE). vm_credentials_task checks config_is_provisioned() on its own stack.
+    vm_credentials_request_t req = {
         .want_vm = want_vm, .vm_id = vm_id, .id_cap = id_cap,
         .vm_name = vm_name, .name_cap = name_cap, .host = host, .host_cap = host_cap,
         .auth = auth, .waiter = xTaskGetCurrentTaskHandle(),
     };
-    if (helper_task_create(hatch_vm_task, "muse_vm", 8192, &req, 4, NULL) != pdPASS) {
+    if (helper_task_create(vm_credentials_task, "muse_vm", 8192, &req, 4, NULL) != pdPASS) {
         ESP_LOGW(TAG, "Muse VM lookup: no memory for its task");
         return false;
     }
@@ -6001,7 +6789,7 @@ void app_ble_companion_set(bool advertise) {
     if (config_setup_complete()) ui_set_ble(advertise ? "companion" : "off");
 }
 
-bool app_confirm_pairing_press(int64_t pressed_after_us, bool talk_key) {
+bool app_confirm_pairing_press(uint32_t up_seq, bool talk_key) {
     factory_test_on_button_press();
     bool shown = prompt_shown();
     bool waiting = link_pairing_confirmation_required();
@@ -6009,8 +6797,13 @@ bool app_confirm_pairing_press(int64_t pressed_after_us, bool talk_key) {
         return false;
     }
     if (talk_press_dismisses(talk_key)) {
+        uint32_t press_session = link_pairing_dismiss_session(up_seq);   // only a press begun under the prompt, a
+        if (!press_session) {                                             // takeover's hello still answered included
+            ESP_LOGI(TAG, "talk press on the re-setup prompt began before it: nothing dismissed, press again");
+            return true;
+        }
         ESP_LOGI(TAG, "talk press on the re-setup prompt: dismissed (the talk key never confirms a re-setup)");
-        app_dismiss_pairing_prompt();
+        dismiss_pairing_prompt(press_session);
         return true;
     }
     if (!shown || !waiting) {
@@ -6019,7 +6812,7 @@ bool app_confirm_pairing_press(int64_t pressed_after_us, bool talk_key) {
         ESP_LOGI(TAG, "talk press didn't confirm (the prompt isn't on show, or its new hello is being answered)");
         return true;
     }
-    uint32_t session_generation = link_pairing_confirm_active_session(pressed_after_us);
+    uint32_t session_generation = link_pairing_confirm_active_session(up_seq);
     if (session_generation) {
         notify_pairing_confirmed(session_generation);
         ESP_LOGI(TAG, "talk button confirmed active pairing session");
@@ -6161,12 +6954,14 @@ static void on_device_auth_failure(noise_device_key_auth_result_t result) {
     if (result == NOISE_DEVICE_KEY_AUTH_REJECTED) refresh_after_device_rejection();
 }
 
+// Counted as running (note_reset_running) from before its start until it has tried.
 static void ws_unpaired_task(void *arg) {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(300));
     if (!reset_setup_from_control("server unpair (node.unpaired)", SETUP_RESET_UNPAIR)) {
         atomic_store_explicit(&s_unpair_pending, true, memory_order_release);   // not erased: the app task tries again
     }
+    note_reset_running(-1);
     stack_monitor_record(NULL);
     vTaskDelete(NULL);
 }
@@ -6178,15 +6973,21 @@ static void ws_unpaired_task(void *arg) {
 static void on_ble_session_status(const char *status) {
     if (strcmp(status, "ws_unpaired") != 0) return;
     ESP_LOGW(TAG, "server sent node.unpaired over the relay — clearing credentials and restarting");
+    note_reset_running(1);
     if (xTaskCreate(ws_unpaired_task, "ws_unpair", 4096, NULL, 4, NULL) != pdPASS) {
         // On the session's task: a reset inline would wait for that task.
         ESP_LOGE(TAG, "server unpair worker unavailable; deferring reset");
         atomic_store_explicit(&s_unpair_pending, true, memory_order_release);   // an unpair, its Wi-Fi with it
+        note_reset_running(-1);
     }
 }
 #endif
 
 static void on_ws_control_status(const char *status) {
+    // A server unpair counts as running from here, before anything that can
+    // wait (the BLE status below), until its worker has tried it.
+    bool unpaired = strcmp(status, "ws_unpaired") == 0;
+    if (unpaired) note_reset_running(1);
     ble_server_send_status(status);
     ui_set_status(status);
     if (strcmp(status, "ws_connected") == 0) {
@@ -6224,6 +7025,7 @@ static void on_ws_control_status(const char *status) {
             // would make noise_ctrl_disconnect() wait for its own task to exit.
             ESP_LOGE(TAG, "server unpair worker unavailable; deferring reset");
             atomic_store_explicit(&s_unpair_pending, true, memory_order_release);
+            note_reset_running(-1);
         }
     } else if (strcmp(status, "ws_auth_failed") == 0
                || strcmp(status, "ws_refresh_needed") == 0) {
@@ -6573,27 +7375,35 @@ void app_run(void) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
     muse_boot_mark("nvs");
+#if !CONFIG_MUSE_GADGET_BLE_STANDALONE
+    // The connectivity history saved while offline. A BLE-only gadget's session runs over the phone and its loop
+    // has no heartbeat to save it from: its history stays in RAM, an earlier image's saved copy unread.
+    link_events_restore();
+    config_store_set_make_room(link_events_make_room);   // the history gives a setting its room
+#endif
     owner_data_resume();   // the last owner's partitions, if a restart or power cut stopped their wipe
     wifi_known_init();
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     // A re-provisioning cut short by a power loss left the old setup aside:
     // put it back before anything reads the setup (with its clips).
     // A failed restore leaves the marker, so boot erases the clips.
-    // An owner change whose cleanup a power cut stopped (OWNER_WIPE_KEY): due if its setup committed (no journal
-    // left open); a setup rolled back here never changed hands.
-    config_key_lookup_t wipe_mark = config_key_lookup(OWNER_WIPE_KEY);
-    if (wipe_mark == CONFIG_KEY_LOOKUP_ERROR) wipe_mark = config_key_lookup(OWNER_WIPE_KEY);   // a read that failed: again
-    bool owner_wipe = wipe_mark != CONFIG_KEY_NOT_FOUND;   // a mark it still can't read is owed
-    // Put back, the setup erased the marks its commit wrote first (config_reprovision_rollback()): it never changed
-    // hands.
     bool rolled_back;
     (void)recover_cut_resetup(&rolled_back);
-    if (owner_wipe && !rolled_back) {
+    // Then an owner change whose cleanup a power cut stopped (OWNER_WIPE_KEY), and its clips' mark (below): read once
+    // the journal is put back, and owed when that recovery says they count (config_reprovision_marks_count()): it
+    // found no journal open, or put back a token update's, which leaves an earlier owner change's marks. Not after it
+    // put a re-setup back (its rollback erased the marks its commit wrote, verified, and none begins beside owed ones),
+    // so a read of them that fails then never wipes the owner kept; nor while a journal is still open or unread: any
+    // mark stays for a boot that can tell. Its own answer, never the journal read again.
+    bool marks_count = config_reprovision_marks_count();
+    config_key_lookup_t wipe_mark = marks_count ? config_key_lookup(OWNER_WIPE_KEY) : CONFIG_KEY_NOT_FOUND;
+    if (wipe_mark == CONFIG_KEY_LOOKUP_ERROR) wipe_mark = config_key_lookup(OWNER_WIPE_KEY);   // a read that failed: again
+    if (wipe_mark != CONFIG_KEY_NOT_FOUND) {   // a mark it still can't read is owed
         // Now, before Wi-Fi, BLE or SAFE mode let anyone use the gadget: the cleanup's mark retires once the passcode
         // store is clean too (owner_wipe_retire(), retried by the tick loops once Muse is up).
         s_owner_wipe_due = true;
         owner_wipe_replay();
-    }   // else put back, or the journal couldn't be read or put back: any mark stays for a boot that can tell
+    }
     muse_boot_mark("reprovision");   /* flash work before BLE: its own mark in the boot's marks line */
 #endif
 
@@ -6609,6 +7419,7 @@ void app_run(void) {
     s_heartbeat_wake = xSemaphoreCreateBinary();
 #endif
     vm_api_on_answer(wifi_mgr_note_answer);   // an answer over a network on trial keeps it (wifi_trial_tick())
+    muse_restart_set_drain(token_rotation_drain);   // planned restarts wait for a token refresh under way
     wifi_mgr_on_link_up(heartbeat_wake);
 #if CONFIG_MUSE_ENABLED
     muse_glue_storage_ready();
@@ -6617,9 +7428,12 @@ void app_run(void) {
     mg_glue_start();
     // A setup committed but cut short before the last owner's clips went:
     // they go now, before Bluetooth starts. Only once it's known committed
-    // (its journal closed): with one open, or unread, the mark may be a
-    // setup's that never committed, and the clips its owner's still.
-    if (!rolled_back && config_key_lookup("mg_q_forget") != CONFIG_KEY_NOT_FOUND
+    // (its recovery above says the marks count): with one open, or unread, the
+    // mark may be a setup's that never committed, and the clips its owner's
+    // still; after a re-setup put back, none is left to read.
+    config_key_lookup_t clips_mark = marks_count ? config_key_lookup("mg_q_forget") : CONFIG_KEY_NOT_FOUND;
+    if (clips_mark == CONFIG_KEY_LOOKUP_ERROR) clips_mark = config_key_lookup("mg_q_forget");   // failed: again
+    if (clips_mark != CONFIG_KEY_NOT_FOUND   // a mark it still can't read is owed, as the wipe's above
         && mg_glue_queue_forget("setup commit cut short")) {
         (void)config_erase_key("mg_q_forget");
     }
@@ -6642,10 +7456,14 @@ void app_run(void) {
     // ble_server.c refuses a setup with an ssid and the app sets up token-only.
     link_pairing_set_gadget(muse_bootguard_mode() == MUSE_BOOT_SAFE ? LINK_WIFI_NONE : LINK_WIFI_OPTIONAL, true);
 #endif
+    daily_wake_boot();   // why it woke, before the panel decides whether to redraw
     vm_api_set_sdk_token(identity_sdk_token());
 #if CONFIG_GADGET_SDK_TOKEN_CONSOLE && !CONFIG_MUSE_ENABLED
     // Muse boards' own console takes the command (muse_glue_start).
     sdk_token_console_start();
+#endif
+#if CONFIG_HOMEHUB_PAIR_CONFIRM_CONSOLE
+    pair_confirm_console_start();
 #endif
 
     if (!led_status_init()) {
@@ -6680,6 +7498,7 @@ void app_run(void) {
     noise_ctrl_init(identity_node_id(), identity_ble_name(), on_ws_control_status);
     noise_ctrl_set_command_cb(on_ws_command);
     noise_ctrl_set_agent_name_cb(led_status_set_title);
+    noise_ctrl_set_vm_unreachable_cb(on_vm_unreachable);
     mg_face_start();   // the avatar face: reads its picture over this session
     heap_snapshot("after noise_ctrl_init");
 #if CONFIG_HOMEHUB_BLE_COMMANDS
@@ -6981,6 +7800,7 @@ void app_run(void) {
     CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_IT8951
     reterminal_battery_init();
 #endif
+    daily_wake_start();
 
     // A held setup (config_hold_setup()) goes the set-up way: no setup window, the recovery BLE up as when set up.
     if (!setup_complete && !config_setup_held()) {
@@ -7282,6 +8102,7 @@ void app_run(void) {
 #if CONFIG_HOMEHUB_BLE_PERSISTENT
         ble_basic_notify_status();
 #endif
+        link_events_persist_tick(noise_ctrl_is_connected());
         stack_monitor_record(&stack);
 #if CONFIG_MUSE_ENABLED
         muse_heartbeat_pause();

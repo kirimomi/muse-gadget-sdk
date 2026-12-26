@@ -153,7 +153,7 @@ class CoreS3CameraTest(unittest.TestCase):
         self.assertIn("range 100 3000", kconfig)
         self.assertIn("default 300", kconfig)
         photo_notes_kconfig = kconfig[kconfig.index("config MUSE_PHOTO_NOTES"):kconfig.index("config MUSE_P4_CSI_CAMERA")]
-        self.assertIn("depends on MUSE_WATCHER_CAMERA && MUSE_HATCH", photo_notes_kconfig)
+        self.assertIn("depends on MUSE_WATCHER_CAMERA && MUSE_VOICE_SESSION", photo_notes_kconfig)
         self.assertNotIn("MUSE_CORES3_CAMERA", photo_notes_kconfig)
 
         photo_note_c = (MUSE / "muse_photo_note.c").read_text()
@@ -641,10 +641,18 @@ int main(void)
             )
             for name in (
                 "esp_err.h", "esp_log.h", "freertos/FreeRTOS.h",
-                "freertos/semphr.h", "nvs.h", "nvs_flash.h", "muse_link.h",
+                "freertos/semphr.h", "freertos/task.h", "nvs.h", "nvs_flash.h", "muse_link.h",
             ):
                 (out / name).parent.mkdir(parents=True, exist_ok=True)
-                (out / name).write_text("/* stub */\n")
+                if name == "freertos/task.h":
+                    (out / name).write_text(
+                        "#ifndef pdPASS\n#define pdPASS 1\n#endif\n"
+                        "static inline void vTaskDelete(void *t) { (void)t; }\n"
+                        "static inline int xTaskCreate(void (*f)(void *), const char *n, uint32_t s, void *p, int pr, void *h) {\n"
+                        "    (void)f; (void)n; (void)s; (void)p; (void)pr; (void)h; return pdPASS;\n}\n"
+                    )
+                else:
+                    (out / name).write_text("/* stub */\n")
             src = out / "countdown_settings_harness.c"
             binary = out / "countdown_settings_harness"
             src.write_text(harness)
@@ -733,36 +741,37 @@ static int64_t esp_timer_get_time(void) { return 3000000; }
 static bool muse_ble_setup_window_open(void) { return false; }
 
 typedef struct { int state; char ssid[MUSE_SSID_MAX + 1]; char ip[16]; int rssi; } muse_wifi_status_t;
-typedef struct { int state; } muse_hatch_status_t;
+typedef struct { int state; } muse_chat_status_t;
 typedef struct { int battery_pct; } muse_power_t;
 typedef struct { const char *version; } esp_app_desc_t;
 static const esp_app_desc_t s_app_desc = { "1.0.0-test" };
 static const esp_app_desc_t *esp_app_get_description(void) { return &s_app_desc; }
 static void muse_wifi_status(muse_wifi_status_t *w) { memset(w, 0, sizeof(*w)); strcpy(w->ip, "127.0.0.1"); }
-static void muse_hatch_status(muse_hatch_status_t *h) { h->state = 0; }
+static void muse_chat_status(muse_chat_status_t *h) { h->state = 0; }
 static muse_power_t muse_state_power(void) { muse_power_t p = { 90 }; return p; }
 static const char *wifi_state_name(int s) { (void)s; return "connected"; }
-static const char *muse_hatch_state_name(int s) { (void)s; return "ready"; }
-static bool muse_link_hatch_linked(void) { return true; }
+static const char *muse_chat_state_name(int s) { (void)s; return "ready"; }
+static bool muse_link_vm_linked(void) { return true; }
 static int muse_link_state(void) { return 0; }
 static const char *muse_link_state_name(int s) { (void)s; return "ok"; }
 static bool muse_settings_wifi_on(void) { return true; }
-static void muse_settings_hatch_host(char out[MUSE_HOST_MAX + 1]) { strcpy(out, "hatch.metaaivm.com"); }
-static void muse_settings_hatch_vm(char out[MUSE_VM_MAX + 1]) { out[0] = '\0'; }
-static size_t muse_settings_hatch_token_len(void) { return 1; }
+static void muse_settings_server_host(char out[MUSE_HOST_MAX + 1]) { strcpy(out, "hatch.metaaivm.com"); }
+static void muse_settings_vm_id(char out[MUSE_VM_MAX + 1]) { out[0] = '\0'; }
+static size_t muse_settings_device_token_len(void) { return 1; }
 static int muse_settings_volume(void) { return 80; }
 static bool muse_settings_speaker_on(void) { return true; }
 static int muse_settings_mic_gain(void) { return 30; }
 static int muse_settings_brightness(void) { return 100; }
+static int muse_settings_brightness_min(void) { return 10; }
 static int muse_settings_sleep_s(void) { return 120; }
 static int muse_settings_auto_power_off_s(void) { return 0; }
 static void muse_settings_set_wifi_on(bool on) { (void)on; }
 static void muse_settings_set_wifi(const char *s, const char *p) { (void)s; (void)p; }
 static void muse_wifi_forget(const char *s) { (void)s; }
-static bool muse_settings_set_hatch_host(const char *h) { (void)h; return true; }
-static void muse_settings_set_hatch_vm(const char *v) { (void)v; }
-static esp_err_t muse_settings_set_hatch_token(const char *t, bool a) { (void)t; (void)a; return ESP_OK; }
-static void muse_hatch_test(void) {}
+static bool muse_settings_set_server_host(const char *h) { (void)h; return true; }
+static void muse_settings_set_vm_id(const char *v) { (void)v; }
+static esp_err_t muse_settings_set_device_token(const char *t, bool a) { (void)t; (void)a; return ESP_OK; }
+static void muse_chat_test(void) {}
 static void muse_voice_request_loopback(void) {}
 static void muse_settings_set_volume_by(int v, int by) { (void)v; (void)by; }
 static void muse_settings_set_speaker_on_by(int v, int by) { (void)v; (void)by; }
@@ -953,10 +962,19 @@ typedef struct {
     esp_lv_adapter_tear_avoid_mode_t tear_avoid_mode;
 } esp_lv_adapter_display_config_t;
 typedef struct {
+    esp_err_t (*custom_draw_bitmap)(lv_display_t *disp, esp_lcd_panel_handle_t panel,
+                                    int x_start, int y_start, int x_end, int y_end,
+                                    const void *color_map, void *ctx);
+} esp_lv_adapter_draw_bitmap_callbacks_t;
+typedef struct {
     lv_display_t *disp;
     esp_lcd_touch_handle_t handle;
+    struct {
+        esp_err_t (*custom_touch_read)(esp_lcd_touch_handle_t tp, void *points,
+                                       uint8_t *count, uint8_t max_count, void *ctx);
+    } callbacks;
 } esp_lv_adapter_touch_config_t;
-#define ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(d, h) { .disp = (d), .handle = (h) }
+#define ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(d, h) { .disp = (d), .handle = (h), .callbacks = { 0 } }
 
 typedef struct { int clk; } i2s_std_clk_config_t;
 typedef struct { int slot; } i2s_std_slot_config_t;
@@ -1011,15 +1029,23 @@ esp_err_t esp_lcd_panel_disp_on_off(esp_lcd_panel_handle_t panel, bool on);
 esp_err_t esp_lcd_panel_disp_sleep(esp_lcd_panel_handle_t panel, bool sleep);
 esp_err_t esp_lv_adapter_init(const esp_lv_adapter_config_t *cfg);
 lv_display_t *esp_lv_adapter_register_display(const esp_lv_adapter_display_config_t *cfg);
+esp_err_t esp_lv_adapter_set_draw_bitmap_callbacks(lv_display_t *disp,
+                                                   const esp_lv_adapter_draw_bitmap_callbacks_t *cbs, void *ctx);
 lv_indev_t *esp_lv_adapter_register_touch(const esp_lv_adapter_touch_config_t *cfg);
 esp_err_t esp_lv_adapter_start(void);
 esp_err_t esp_lv_adapter_lock(int32_t timeout_ms);
 void esp_lv_adapter_unlock(void);
+esp_err_t muse_adapter_draw_bitmap(lv_display_t *disp, esp_lcd_panel_handle_t panel,
+                                   int x_start, int y_start, int x_end, int y_end,
+                                   const void *color_map, void *ctx);
+esp_err_t muse_lcd_touch_read(esp_lcd_touch_handle_t tp, void *points,
+                              uint8_t *count, uint8_t max_count, void *ctx);
 void cores3_camera_register(i2c_master_bus_handle_t bus);
 esp_err_t muse_pmu_init(i2c_master_bus_handle_t bus, bool latch_key);
 esp_err_t muse_pmu_set_key_shutdown(bool on);
 esp_err_t muse_pmu_set_ldo(uint16_t mask, bool on);
 esp_err_t muse_pmu_set_ldo_mv(uint16_t ldo, int mv);
+bool muse_pmu_key_due(unsigned *tick, unsigned every);
 unsigned muse_pmu_poll_key(void);
 esp_err_t muse_pmu_read_power(muse_power_t *out);
 esp_err_t muse_pmu_power_off(void);
@@ -1095,7 +1121,21 @@ esp_err_t muse_pmu_set_ldo_mv(uint16_t ldo, int mv)
     else { assert(0); }
     return ESP_OK;
 }
+bool muse_pmu_key_due(unsigned *tick, unsigned every) { return (*tick)++ % every == 0; }
 unsigned muse_pmu_poll_key(void) { return 0; }
+esp_err_t muse_adapter_draw_bitmap(lv_display_t *disp, esp_lcd_panel_handle_t panel,
+                                   int x_start, int y_start, int x_end, int y_end,
+                                   const void *color_map, void *ctx)
+{
+    (void)disp; (void)panel; (void)x_start; (void)y_start; (void)x_end; (void)y_end; (void)color_map; (void)ctx;
+    return ESP_OK;
+}
+esp_err_t muse_lcd_touch_read(esp_lcd_touch_handle_t tp, void *points,
+                              uint8_t *count, uint8_t max_count, void *ctx)
+{
+    (void)tp; (void)points; (void)count; (void)max_count; (void)ctx;
+    return ESP_OK;
+}
 esp_err_t muse_pmu_read_power(muse_power_t *out) { (void)out; return ESP_OK; }
 esp_err_t muse_pmu_power_off(void) { rec("pmu_off"); return s_pmu_off_ret; }
 esp_err_t bsp_display_brightness_set(int pct) { (void)pct; return ESP_OK; }
@@ -1144,6 +1184,13 @@ lv_display_t *esp_lv_adapter_register_display(const esp_lv_adapter_display_confi
     rec("reg_disp");
     return &s_fake_disp;
 }
+esp_err_t esp_lv_adapter_set_draw_bitmap_callbacks(lv_display_t *disp,
+                                                   const esp_lv_adapter_draw_bitmap_callbacks_t *cbs, void *ctx)
+{
+    assert(disp == &s_fake_disp && cbs && cbs->custom_draw_bitmap == muse_adapter_draw_bitmap && ctx == NULL);
+    rec("draw_cb");
+    return ESP_OK;
+}
 esp_err_t bsp_touch_new(const bsp_touch_config_t *cfg, esp_lcd_touch_handle_t *tp)
 {
     assert(cfg == NULL);
@@ -1154,6 +1201,7 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t *cfg, esp_lcd_touch_handle_t *t
 lv_indev_t *esp_lv_adapter_register_touch(const esp_lv_adapter_touch_config_t *cfg)
 {
     assert(cfg->disp == &s_fake_disp && cfg->handle == &s_fake_tp);
+    assert(cfg->callbacks.custom_touch_read == muse_lcd_touch_read);
     rec("reg_tp");
     return &s_fake_touch;
 }
@@ -1197,7 +1245,7 @@ int main(void)
     s_log[0] = '\0';
     lv_indev_t *touch = NULL;
     assert(b->display_start(&touch) == &s_fake_disp && touch == &s_fake_touch);
-    assert(strcmp(s_log, "lv_init,disp_new,disp_on,reg_disp,tp_new,reg_tp,lv_start") == 0);
+    assert(strcmp(s_log, "lv_init,disp_new,disp_on,reg_disp,draw_cb,tp_new,reg_tp,lv_start") == 0);
 
     s_log[0] = '\0';
     assert(b->display_lock(-1) && s_last_lock_ms == -1);
@@ -1236,8 +1284,10 @@ int main(void)
             "esp_lv_adapter.h",
             "freertos/FreeRTOS.h",
             "freertos/task.h",
+            "muse_adapter_draw.h",
             "muse_audio.h",
             "muse_board.h",
+            "muse_lcd_touch_read.h",
             "muse_pmu.h",
             "boards/cores3_camera.h",
             "sdkconfig.h",

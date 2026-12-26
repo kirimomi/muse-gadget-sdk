@@ -14,7 +14,6 @@
 
 import asyncio
 import base64
-import json
 
 import pytest
 
@@ -24,8 +23,10 @@ from test_voice_call import Output, TONE, admit, hangup, line, next_event, sourc
 from test_voice_lifecycle import wait_until
 
 
-@pytest.mark.parametrize("gate", ["hold", "hold_resume", "playback_flush", "end", "cancel"])
-def test_queued_microphone_is_rechecked_under_send_lock(gate):
+@pytest.mark.parametrize("gate, threshold", [
+    ("hold", 0), ("hold_resume", 0), ("hold_resume", 500), ("playback_flush", 0), ("end", 0), ("cancel", 0),
+])
+def test_queued_microphone_is_rechecked_under_send_lock(gate, threshold):
     async def scenario():
         async with connected(register_device=False) as (session, vm, unused):
             capture, next_capture, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -37,7 +38,8 @@ def test_queued_microphone_is_rechecked_under_send_lock(gate):
                 yield b"\x01\0" * 960
                 await asyncio.Future()
 
-            call = VoiceCall(session, device_id="gadget-synthetic")
+            call = VoiceCall(session, device_id="gadget-synthetic",
+                             mic_threshold=threshold, collect_mic_stats=True)
             task = asyncio.create_task(call.run(source(), Output(), realtime_input=True))
             media, start = await admit(vm)
             original = call._event
@@ -80,6 +82,7 @@ def test_queued_microphone_is_rechecked_under_send_lock(gate):
                 else:
                     with pytest.raises(asyncio.CancelledError):
                         await task
+                assert call.mic_stats.sent_samples == 0
                 return
             # A following request decrypts first: the old PCM never reached the wire.
             barrier = asyncio.create_task(session.request("GET", "/synthetic-barrier"))
@@ -87,12 +90,15 @@ def test_queued_microphone_is_rechecked_under_send_lock(gate):
             assert frame.kind == "request" and frame.value.path == "/synthetic-barrier"
             await response(vm, frame.stream_id, b"{}", end=True)
             assert (await barrier)["ok"] and not session._closed
+            assert call.mic_stats.sent_samples == 0
             if gate == "hold":
                 await chunk(vm, media, line({"type": "hatch.voice.switch_input_hold", "held": False}))
                 await wait_until(lambda: not call.held)
             next_capture.set()
             event = await next_event(vm)
-            assert base64.b64decode(event["audio"]) == b"\x01\0" * 960
+            # The discarded tone must not open a speech tail for this quiet frame.
+            expected = b"\0\0" if threshold else b"\x01\0"
+            assert base64.b64decode(event["audio"]) == expected * 960
             task.cancel()
             await hangup(vm, media, start)
             with pytest.raises(asyncio.CancelledError):

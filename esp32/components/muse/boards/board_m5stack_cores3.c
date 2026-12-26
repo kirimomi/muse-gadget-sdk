@@ -33,7 +33,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "muse_adapter_draw.h"
 #include "muse_board.h"
+#include "muse_lcd_touch_read.h"
 #include "muse_audio.h"
 #include "muse_lvgl_hold.h"   /* every pause bounded (muse_lvgl_hold.h) */
 #include "muse_mem.h"
@@ -88,12 +90,12 @@ static esp_err_t init(void)
     return ESP_OK;
 }
 
+/* Two 6.4 KB internal DMA buffers, not the BSP's default full-height one.
+ * Running LVGL through esp_lv_adapter lets display_pause() stop the worker
+ * and tick timer cleanly for tickless light sleep, while keeping the BSP's
+ * panel (ILI9342C/E auto-detect) and touch init. */
 static lv_display_t *display_start(lv_indev_t **touch)
 {
-    /* Two 6.4 KB internal DMA buffers, not the BSP's default full-height one.
-     * Running LVGL through esp_lv_adapter lets display_pause() stop the worker
-     * and tick timer cleanly for tickless light sleep, while keeping the BSP's
-     * panel (ILI9342C/E auto-detect) and touch init. */
     esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     adapter_cfg.task_core_id = MUSE_UI_CORE;
     adapter_cfg.task_priority = MUSE_UI_PRIORITY;
@@ -131,14 +133,16 @@ static lv_display_t *display_start(lv_indev_t **touch)
         .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
     };
     lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
-    if (!disp) {
+    const esp_lv_adapter_draw_bitmap_callbacks_t draw = { .custom_draw_bitmap = muse_adapter_draw_bitmap };
+    if (!disp || esp_lv_adapter_set_draw_bitmap_callbacks(disp, &draw, NULL) != ESP_OK) {
         return NULL;
     }
 
     if (bsp_touch_new(NULL, &s_tp) != ESP_OK) {
         return NULL;
     }
-    const esp_lv_adapter_touch_config_t tp_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    esp_lv_adapter_touch_config_t tp_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    tp_cfg.callbacks.custom_touch_read = muse_lcd_touch_read;   /* a failed read is no lift */
     *touch = esp_lv_adapter_register_touch(&tp_cfg);
     if (!*touch || esp_lv_adapter_start() != ESP_OK) {
         return NULL;
@@ -209,29 +213,39 @@ static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
 static unsigned poll_buttons(void)
 {
     static unsigned tick;
-    static bool held;
+    static bool held, click_down;   /* PWR down at the last read; a click's release, due at this poll */
     static unsigned held_polls;
-    if (!s_pmu || tick++ % PMU_KEY_EVERY) {
-        return 0;
+    unsigned ev = click_down ? MUSE_BTN_TALK_RELEASE : 0;
+    click_down = false;
+    if (!s_pmu || !muse_pmu_key_due(&tick, PMU_KEY_EVERY)) {
+        return ev;
     }
     unsigned key = muse_pmu_poll_key();
-    bool press = key & MUSE_PMU_KEY_PRESS, release = key & MUSE_PMU_KEY_RELEASE;
-    /* A talk can outlast the PMU's hold-off: held, PWR mustn't power off.
-     * Both edges in one read leave PWR as it was (talk_button's order).
-     * Re-enable key shutdown after 20 s without a release (> MAX_SECS) so a
-     * lost release edge cannot leave 10 s hardware power-off disabled. */
-    if (press != release) {
-        held = press;
-        held_polls = 0;
-        (void)muse_pmu_set_key_shutdown(release);   /* logs if it can't */
-    } else if (press) {
-        held_polls = 0;
-    } else if (held && ++held_polls >= 1000) {      /* 1000 * 20 ms = 20 s */
+    bool press = key & MUSE_PMU_KEY_PRESS, release = key & MUSE_PMU_KEY_RELEASE, was_held = held;
+    if (press && release) {
+        /* Both edges in one read: a click from up (a press and its release, a tap); held at the last read, its
+         * release, a new press and that one's release too (a new press still down comes at the next read:
+         * muse_pmu_poll_key). Either way PWR counts as up after it: held, the new press takes the turn (talk_button's order) and lets it go at the next poll, so
+         * a turn never stays open with PWR up (one still held talks again at its next press). */
+        ev |= MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE;
+        click_down = held;
         held = false;
         held_polls = 0;
-        (void)muse_pmu_set_key_shutdown(true);
+    } else if (press || release) {
+        held = press;
+        held_polls = 0;
+        ev |= press ? MUSE_BTN_TALK_PRESS : MUSE_BTN_TALK_RELEASE;
+    } else if (held && ++held_polls >= 1000) {      /* 1000 * 20 ms = 20 s */
+        /* Re-enable key shutdown after 20 s without a release (> MAX_SECS) so a
+         * lost release edge cannot leave 10 s hardware power-off disabled. */
+        held = false;
+        held_polls = 0;
     }
-    return (press ? MUSE_BTN_TALK_PRESS : 0) | (release ? MUSE_BTN_TALK_RELEASE : 0);
+    /* A talk can outlast the PMU's hold-off: held, PWR mustn't power off. */
+    if (held != was_held) {
+        (void)muse_pmu_set_key_shutdown(!held);   /* logs if it can't */
+    }
+    return ev;
 }
 
 static esp_err_t read_power(muse_power_t *out)

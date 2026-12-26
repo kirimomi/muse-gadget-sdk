@@ -18,7 +18,8 @@ in RAM too, before the old setup's tokens are used again; a first setup's
 wipe leaves the defaults. A re-setup whose rollback fails is wiped too, and
 the last owner's things go with it as at any unpair. On the host, with the real setters and
 muse_server_hosts.h: a release build puts a stored server it doesn't allow
-back as the default."""
+back as the default. A failure with no session drops the link it ran on,
+never one that connected while its wipe ran."""
 
 from __future__ import annotations
 
@@ -125,10 +126,14 @@ typedef enum { SETUP_RESET_UNPAIR, SETUP_RESET_KEEP_DEVICE_KEY, SETUP_RESET_FAIL
 static int s_queued;   /* a failed unpair queued again, writes held */
 static void queue_failed_reset(setup_reset_scope_t scope) { assert(scope == SETUP_RESET_UNPAIR); s_queued++; }
 static bool wipe_fails;   /* the erase fails part-way */
+/* The BLE link up now (ble_server_link()); while the wipe runs, the phone's link may drop and a phone connect again. */
+static uint32_t current_link = 1;
+static bool reconnect_during_wipe;
 static bool setup_wipe_to_clean(setup_reset_scope_t scope) {
     /* A failed setup's clean-up keeps its network; one that leaves the gadget with no owner (its old setup not put
      * back) is an unpair, the networks with it. */
     assert(scope == (rollback_fails || committed_unfinished ? SETUP_RESET_UNPAIR : SETUP_RESET_FAILED_SETUP));
+    if (reconnect_during_wipe) current_link++;
     if (wipe_fails) return false;
     stored_api[0] = stored_noise[0] = '\0';
     wiped = true;
@@ -147,7 +152,11 @@ static bool forget_owner_live(bool keep_phone) { assert(wiped && !keep_phone); o
 /* A re-setup that ended with no owner restarts before a new one (owner_data_restart_owed()). */
 static int restarts;
 static bool owner_data_restart_owed(void) { return owner_wipes > 0; }
-static void restart_after_setup_reset(void) { restarts++; }
+/* The connectivity history saved while offline (its own test: test_link_events.py), and how often it was
+ * forgotten by the time of the last restart. */
+static int history_forgets, history_forgets_at_restart;
+static bool link_events_forget_owner(void) { history_forgets++; return true; }
+static void restart_after_setup_reset(void) { restarts++; history_forgets_at_restart = history_forgets; }
 static bool s_unpair_took_part;   /* a fallback unpair whose record is stored, then failed */
 static bool config_owner_reset_recorded(void) { return s_unpair_took_part; }
 
@@ -174,7 +183,9 @@ static void start_confirm_timeout(int to, uint32_t a, uint32_t b) { (void)to; (v
 static uint32_t link_pairing_session_generation(void) { return 1; }
 static void ble_server_disconnect_pairing_session(uint32_t g) { (void)g; }
 static void link_pairing_reset(void) {}
-static void ble_server_delayed_disconnect(uint32_t ms) { (void)ms; }
+static uint32_t ble_server_link(void) { return current_link; }
+static uint32_t dropped_link, drop_ms;   /* the delayed disconnect asked for: which link, how long on */
+static void ble_server_delayed_disconnect(uint32_t link, uint32_t ms) { dropped_link = link; drop_ms = ms; }
 @FAIL@
 
 static void new_setup_live(void) {
@@ -190,8 +201,12 @@ static void new_setup_live(void) {
     owes = vm_forgets = setup_changes = unmarks = 0;
     s_unpair_took_part = wipe_fails = false;
     owner_wipes = passcode_forgets = owner_links = restarts = s_queued = 0;
+    history_forgets = history_forgets_at_restart = 0;
     join_failure = "wrong_password";
     sent_status = sent_reason = "";
+    current_link = 1;
+    reconnect_during_wipe = false;
+    dropped_link = drop_ms = 0;
 }
 
 int main(void) {
@@ -247,6 +262,7 @@ int main(void) {
         rollback_fails = wipe_fails = s_unpair_took_part = true;
         setup_fail_for_session(stages[i], "auth_failed", reasons[i], 1);
         assert(restarts == 1 && !strcmp(sent_status, "error_storage"));
+        assert(history_forgets_at_restart == 1);   /* nor saved again by that restart */
         new_setup_live();
         journal_open = true;
         rollback_fails = wipe_fails = true;
@@ -293,6 +309,23 @@ int main(void) {
         assert(!strcmp(s_api_base, VM_API_DEFAULT_BASE_URL) && !strcmp(s_noise_host, NOISE_DEFAULT_HOST));
         assert(owner_wipes == 0);   /* no owner before it */
     }
+    /* A failure with no session (a provision refused before pairing) drops its link 500 ms on: the link it ran on,
+     * read before the wipe, so a phone that connected while the wipe ran keeps its link (ble_server drops nothing
+     * for a link that has ended). */
+    new_setup_live();
+    journal_open = false;
+    setup_fail_for_session("pairing", "auth_failed", "", 0);
+    assert(wiped && dropped_link == 1 && drop_ms == 500);
+    new_setup_live();
+    journal_open = false;
+    reconnect_during_wipe = true;
+    setup_fail_for_session("pairing", "auth_failed", "", 0);
+    assert(wiped && current_link == 2);
+    if (dropped_link != 1) {
+        printf("a failure with no session asked to drop link %u, which connected during its wipe\n",
+               (unsigned)dropped_link);
+        return 1;
+    }
     puts("setup failure: servers restored, stored and in RAM");
     return 0;
 }
@@ -329,8 +362,9 @@ class SetupFailureRestoresServers(unittest.TestCase):
                                  "-include", str(ROOT / "tests/host_compat.h"),
                                  "-I", str(ROOT / "main"), "-I", str(ROOT / "components/muse"),
                                  str(d / "t.c"), "-o", exe], check=True)
-            out = subprocess.run([exe], check=True, capture_output=True, text=True).stdout
-            self.assertIn("servers restored", out)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("servers restored", run.stdout)
 
     def test_gadget_with_resetup(self) -> None:
         self.run_profile(True)

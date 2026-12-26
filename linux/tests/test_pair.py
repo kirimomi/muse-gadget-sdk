@@ -18,6 +18,7 @@ import importlib.util
 import json
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -67,6 +68,7 @@ def state(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "musegadget.ble_server",
                         types.SimpleNamespace(BleServer=FakeBleServer))
     monkeypatch.setattr(pair_module, "BLE_SHUTDOWN_DELAY_S", 0)
+    monkeypatch.setattr(pair_module.network, "is_online", lambda timeout=5.0: True)  # no network in tests
     (tmp_path / config.IDENTITY_FILE).write_text(json.dumps({"mac": "02:00:00:ab:cd:ef"}))
     return tmp_path
 
@@ -164,6 +166,99 @@ def _credentials(access: str = "a"):
         api_url="https://api.example", api_url_v2="https://api.example")
 
 
+def test_setup_probes_the_network_before_it_opens_and_never_on_a_request(state, monkeypatch):
+    events = []
+    monkeypatch.setattr(pair_module.network, "is_online",
+                        lambda timeout=5.0: events.append("probe") or True)
+    handed = {}
+
+    class NetworkCapturingController(CompletingController):
+        def __init__(self, *, network, **kwargs):
+            super().__init__(**kwargs)
+            handed["network"] = network
+
+    monkeypatch.setattr(pair_module, "SetupController", NetworkCapturingController)
+    assert pair(on_open=lambda window: events.append("open"), timeout_s=60).outcome is PairOutcome.PAIRED
+    assert events == ["probe", "open"]
+    assert handed["network"].cached_online() is True
+    assert events == ["probe", "open"]  # answered from that probe
+
+
+def test_a_slow_first_probe_does_not_hold_setup_back(state, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(pair_module.network, "is_online", lambda timeout=5.0: release.wait(5))
+    monkeypatch.setattr(pair_module, "FIRST_PROBE_WAIT_S", 0.2, raising=False)
+    seen = {}
+
+    class NetworkCapturingController(SilentController):
+        def __init__(self, *, network, **kwargs):
+            super().__init__(**kwargs)
+            seen["network"] = network
+
+    def on_open(window):
+        seen["opened_after"] = time.monotonic() - start
+        seen["online_at_open"] = seen["network"].cached_online()
+
+    monkeypatch.setattr(pair_module, "SetupController", NetworkCapturingController)
+    answer = threading.Timer(2.0, release.set)  # the probe answers after 2 s
+    answer.start()
+    start = time.monotonic()
+    try:
+        assert pair(on_open=on_open, timeout_s=60).outcome is PairOutcome.WINDOW_CLOSED
+    finally:
+        release.set()
+        answer.cancel()
+    assert seen["opened_after"] < 1.0
+    assert seen["online_at_open"] is False  # offline until the probe answers
+
+
+def test_ctrl_c_while_the_first_probe_runs_closes_setup_quietly(state, monkeypatch):
+    made = []
+
+    class InterruptedNetwork(pair_module._SystemNetwork):
+        def start(self, *args):
+            made.append(self)
+            super().start(*args)
+            raise KeyboardInterrupt  # Ctrl-C while pair() waits for the first answer
+
+    monkeypatch.setattr(pair_module, "_SystemNetwork", InterruptedNetwork)
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    opened = []
+    try:
+        result = pair(on_open=opened.append, timeout_s=60)
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C while the network was probed escaped pair()")
+    assert result.outcome is PairOutcome.WINDOW_CLOSED and opened == []
+    assert made[0]._stopped.is_set()  # its probe thread stops with setup
+
+
+def test_bluetooth_that_wont_turn_on_is_reported_without_probing_the_network(state, monkeypatch):
+    probes = []
+    release = threading.Event()
+
+    def slow_probe(timeout=5.0):
+        probes.append(timeout)
+        return release.wait(5)
+
+    class BlockedBleServer(FakeBleServer):
+        def open(self):
+            raise pair_module.BluetoothUnavailable("Bluetooth is turned off (rfkill soft block).")
+
+    monkeypatch.setattr(pair_module.network, "is_online", slow_probe)
+    monkeypatch.setitem(sys.modules, "musegadget.ble_server", types.SimpleNamespace(BleServer=BlockedBleServer))
+    answer = threading.Timer(2.0, release.set)
+    answer.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(pair_module.BluetoothUnavailable):
+            pair(on_open=lambda window: None, timeout_s=60)
+    finally:
+        release.set()
+        answer.cancel()
+    assert time.monotonic() - start < 1.0
+    assert probes == []
+
+
 def test_a_new_pairing_offers_and_stores_its_node_id(state, monkeypatch):
     # A new pairing offers gadget- + the identity's six hex digits in
     # get_device_info and the transcript, and stores it in the same write as
@@ -207,6 +302,177 @@ def test_a_pairing_without_a_node_id_is_paired_again(state, capsys):
     out = capsys.readouterr().out
     assert "node id:   gadget-abcdef (when paired)\n" in out
     assert "paired:    no. Saved pairing has no node id" in out and "musegadget pair --force" in out
+
+
+def _removed_pairing(state):
+    (state / config.OWNED_MARK_FILE).touch()   # a state directory of this package's
+    pairing = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1, "node_id": "gadget-abcdef"}
+    config.save_json(config.PAIRING_FILE, pairing)
+    config.mark_rejected(pairing)
+
+
+def test_a_pairing_the_muse_removed_doesn_t_keep_setup_from_opening(state, monkeypatch):
+    _removed_pairing(state)
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    windows = []
+    assert pair(on_open=windows.append, timeout_s=120) == PairResult(PairOutcome.PAIRED)
+    assert windows
+
+
+def test_info_says_a_pairing_the_muse_removed_isn_t_paired(state, capsys):
+    _removed_pairing(state)
+    assert cli.main(["info"]) == 0
+    assert "paired:    no. The Muse removed this device" in capsys.readouterr().out
+
+
+def test_a_forced_pairing_isn_t_stopped_by_a_removal_mark_that_isn_t_text(state, monkeypatch):
+    _removed_pairing(state)
+    (state / config.REJECTED_FILE).write_bytes(b"\xff\xfe")
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    assert pair(on_open=lambda window: None, force=True, timeout_s=120) == PairResult(PairOutcome.PAIRED)
+
+
+@pytest.mark.parametrize("saved", ["", '{"access_token": "a"', "[]"])
+def test_a_pairing_file_that_holds_no_record_doesn_t_keep_setup_from_opening(state, monkeypatch, saved):
+    (state / config.PAIRING_FILE).write_text(saved)   # empty, a partial write, not a record
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    assert pair(on_open=lambda window: None, timeout_s=120) == PairResult(PairOutcome.PAIRED)
+
+
+def test_plain_pair_leaves_a_pairing_whose_removal_mark_can_t_be_read(state, monkeypatch):
+    (state / config.OWNED_MARK_FILE).touch()
+    pairing = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1, "node_id": "gadget-abcdef"}
+    config.save_json(config.PAIRING_FILE, pairing)
+    config.save_json("owner-notes.json", {"kept": True})
+    (state / config.REJECTED_FILE).write_text('{"pairing": "ab')   # can't be read
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    assert pair(on_open=lambda window: None, timeout_s=120) == PairResult(PairOutcome.ALREADY_PAIRED)
+    assert config.load_json(config.PAIRING_FILE) == pairing
+    assert config.load_json("owner-notes.json") == {"kept": True}
+
+
+def test_plain_pair_leaves_a_pairing_it_couldn_t_read_for_a_moment(state, monkeypatch):
+    (state / config.OWNED_MARK_FILE).touch()
+    pairing = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1, "node_id": "gadget-abcdef"}
+    config.save_json(config.PAIRING_FILE, pairing)
+    config.save_json("owner-notes.json", {"kept": True})
+    real_load, denied = config.load_json, []
+
+    def once_denied(name, *args, **kwargs):   # a transient EACCES
+        if name == config.PAIRING_FILE and not denied:
+            denied.append(True)
+            raise PermissionError(13, "Permission denied")
+        return real_load(name, *args, **kwargs)
+    monkeypatch.setattr(config, "load_json", once_denied)
+    monkeypatch.setattr(pair_module, "SetupController", CompletingController)
+    assert pair(on_open=lambda window: None, timeout_s=120) == PairResult(PairOutcome.ALREADY_PAIRED)
+    assert config.load_json(config.PAIRING_FILE) == pairing
+    assert config.load_json("owner-notes.json") == {"kept": True}
+
+
+def test_a_pairing_saved_while_setup_is_open_survives_a_plain_pair(state, monkeypatch):
+    # Setup opened over a pairing the Muse removed; another setup saves a
+    # valid one before this one completes: it stays.
+    (state / config.OWNED_MARK_FILE).touch()
+    old = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1, "node_id": "gadget-abcdef"}
+    config.save_json(config.PAIRING_FILE, old)
+    config.mark_rejected(old)
+    newer = {**old, "access_token": "newer"}
+    monkeypatch.setattr(pair_module.muse_api, "fetch_vms_with_status", lambda *args: ([{"vm_id": "vm"}], 200))
+    statuses, saved = [], []
+
+    class ProvisioningController:
+        def __init__(self, *, transport, on_complete, provision, **kwargs):
+            self.transport, self.provision = transport, provision
+
+        def start(self):
+            config.save_pairing(newer)   # the other setup, meanwhile
+            saved.append(config.load_json(config.PAIRING_FILE))
+            try:
+                self.provision(_credentials("this one"), lambda save: save())
+            except pair_module.ProvisionFailed as err:
+                statuses.append(err.status)
+            self.transport.stop()
+
+        def stop(self):
+            pass
+    monkeypatch.setattr(pair_module, "SetupController", ProvisioningController)
+    pair(on_open=lambda window: None, timeout_s=120)
+    assert statuses == ["error_storage"] and config.load_json(config.PAIRING_FILE) == saved[0]
+    assert saved[0]["access_token"] == "newer"
+
+
+def test_a_pairing_that_can_t_be_saved_for_an_ownership_error_tells_the_app(state, monkeypatch):
+    # The state directory's ownership can't be looked at (EIO): nothing is
+    # written, and setup reports a storage error instead of going silent.
+    custom = state / "custom"
+    custom.mkdir()
+    (custom / config.OWNED_MARK_FILE).touch()
+    monkeypatch.setenv(config.STATE_DIR_ENV, str(custom))
+    real_stat = config.os.stat
+
+    def eio(path, *args, **kwargs):
+        if str(path).endswith(config.OWNED_MARK_FILE):
+            raise OSError(5, "Input/output error")
+        return real_stat(path, *args, **kwargs)
+    monkeypatch.setattr(config.os, "stat", eio)
+    monkeypatch.setattr(pair_module.muse_api, "fetch_vms_with_status", lambda *args: ([{"vm_id": "vm"}], 200))
+    with pytest.raises(pair_module.ProvisionFailed) as failed:
+        pair_module._verify_and_save(_credentials("new"), lambda save: save(), "gadget-abcdef")
+    assert failed.value.status == "error_storage" and not (custom / config.PAIRING_FILE).exists()
+
+
+def test_a_forced_pairing_whose_unclear_mark_won_t_go_tells_the_app(state, monkeypatch):
+    # The new pairing is saved, but a mark that can't be read stays (EIO
+    # removing it): the service won't use the pairing, so the app is told.
+    (state / config.OWNED_MARK_FILE).touch()
+    (state / config.REJECTED_FILE).write_text("not a mark")
+    path_type = type(state)
+    real_unlink = path_type.unlink
+
+    def eio(self, *args, **kwargs):
+        if self.name == config.REJECTED_FILE:
+            raise OSError(5, "Input/output error")
+        return real_unlink(self, *args, **kwargs)
+    monkeypatch.setattr(path_type, "unlink", eio)
+    monkeypatch.setattr(pair_module.muse_api, "fetch_vms_with_status", lambda *args: ([{"vm_id": "vm"}], 200))
+    with pytest.raises(pair_module.ProvisionFailed) as failed:
+        pair_module._verify_and_save(_credentials("new"), lambda save: save(), "gadget-abcdef")
+    assert failed.value.status == "error_storage" and config.pairing_state()[0] == config.UNCLEAR
+
+
+def test_a_pairing_whose_mark_can_t_be_looked_at_saves_nothing_and_tells_the_app(state, monkeypatch):
+    # An EIO looking for the removal mark, before anything is written: the
+    # app is told, and nothing is saved (no pairing the service would use).
+    (state / config.OWNED_MARK_FILE).touch()
+    real_stat = config.os.stat
+
+    def eio(path, *args, **kwargs):
+        if str(path).endswith(config.REJECTED_FILE):
+            raise OSError(5, "Input/output error")
+        return real_stat(path, *args, **kwargs)
+    monkeypatch.setattr(config.os, "stat", eio)
+    monkeypatch.setattr(pair_module.muse_api, "fetch_vms_with_status", lambda *args: ([{"vm_id": "vm"}], 200))
+    with pytest.raises(pair_module.ProvisionFailed) as failed:
+        pair_module._verify_and_save(_credentials("new"), lambda save: save(), "gadget-abcdef")
+    assert failed.value.status == "error_storage" and not (state / config.PAIRING_FILE).exists()
+
+
+def test_plain_pair_without_access_to_the_state_says_to_use_sudo(state, monkeypatch, capsys):
+    real_load = config.load_json
+
+    def no_access(name, *args, **kwargs):   # the installed root-only state directory, as an ordinary user
+        if name == config.PAIRING_FILE:
+            raise PermissionError(13, "Permission denied", str(state / name))
+        return real_load(name, *args, **kwargs)
+
+    def never_opened(*args, **kwargs):
+        raise AssertionError("setup opened")
+    monkeypatch.setattr(config, "load_json", no_access)
+    monkeypatch.setattr(pair_module, "SetupController", never_opened)
+    assert cli.main(["pair", "--timeout", "60"]) == 1
+    err = capsys.readouterr().err
+    assert "run this with sudo" in err and "Already paired" not in err
 
 
 def test_setup_closed_before_its_shutdown_delay_leaves_nothing_running(state, monkeypatch):
