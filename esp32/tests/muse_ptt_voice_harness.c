@@ -1227,7 +1227,7 @@ bool muse_state_usb_hold(void) { return false; }   /* no battery reading: nothin
 muse_power_t muse_state_power(void) { muse_power_t p = { .battery_pct = -1 }; return p; }
 void muse_state_set_power(const muse_power_t *p) { (void)p; }
 void muse_state_set_power_unknown(void) {}
-bool muse_state_replace_caption(uint32_t tok, const char *fmt, ...) { (void)tok; (void)fmt; return true; }
+bool muse_state_replace_caption(uint32_t token, const char *text) { (void)token; (void)text; return true; }
 bool muse_battery_recheck(const muse_power_t *p) { (void)p; return false; }
 void muse_battery_call_off(const char *why) { (void)why; }
 bool muse_ui_dark(void) { return false; }

@@ -1305,6 +1305,8 @@ int main(void)
                     (out / name).write_text('#include "board_fakes.h"\n')
             harness_path = out / "board_harness.c"
             harness_path.write_text(board_harness)
+            board_src = out / "board_m5stack_cores3.c"
+            board_src.write_text((BOARDS / "board_m5stack_cores3.c").read_text())
             binary = out / "board_harness"
             proc = subprocess.run(
                 [
@@ -1317,7 +1319,7 @@ int main(void)
                     "-I", str(out),
                     "-I", str(MUSE),
                     str(harness_path),
-                    str(BOARDS / "board_m5stack_cores3.c"),
+                    str(board_src),
                     "-o", str(binary),
                 ],
                 text=True,

@@ -852,7 +852,7 @@ int main(int argc,char **argv) {
          * voice/call/mic/notes/charged/button activity. */
         clock_us=1000000000; sleep_s=120; auto_power_off_s=0;
         asleep=true; mode=MUSE_MODE_IDLE; own_turn=false; idle_s=10000;
-        powered_off=0; shutdown=0;
+        powered_off=0; shutdown=cancels=0;
         check_sleep(); assert(powered_off==0);   /* disabled (default): never powers off */
 
         /* Normal: sleep_s=120, auto_power_off_s=300. Screen sleeps at >120 s, powers off at >300 s. */
@@ -863,13 +863,13 @@ int main(int argc,char **argv) {
         /* Failed power_off() does not tight-loop on the next tick. */
         check_sleep(); assert(powered_off==1);
         clock_us += 301000000LL;   /* full interval elapsed again */
-        shutdown=0;
+        shutdown=cancels=0;
         check_sleep(); assert(powered_off==2 && shutdown==1);
 
         /* Screen timeout > auto power-off (e.g. StickS3 Auto-sleep=10 min, Auto-off=5 min):
          * effective screen sleep runs FIRST (at 150 s), then power-off at 300 s. */
         clock_us += 400000000LL;
-        sleep_s=600; auto_power_off_s=300; asleep=false; slept=0; shutdown=0;
+        sleep_s=600; auto_power_off_s=300; asleep=false; slept=0; shutdown=cancels=0;
         idle_s=149; check_sleep(); assert(!asleep && powered_off==2);
         idle_s=151; check_sleep(); assert(asleep && slept==1 && powered_off==2);
         idle_s=299; check_sleep(); assert(powered_off==2);
@@ -877,20 +877,20 @@ int main(int argc,char **argv) {
 
         /* Even if idle jumps past both thresholds while screen is still lit, screen sleeps first. */
         clock_us += 400000000LL;
-        sleep_s=120; auto_power_off_s=300; asleep=false; shutdown=0; idle_s=500;
+        sleep_s=120; auto_power_off_s=300; asleep=false; shutdown=cancels=0; idle_s=500;
         check_sleep(); assert(asleep && powered_off==3);
         check_sleep(); assert(powered_off==4 && shutdown==1);
 
         /* Screen timeout disabled (sleep_s=0): auto power-off still works while lit. */
         clock_us += 400000000LL;
-        sleep_s=0; auto_power_off_s=300; asleep=false; shutdown=0; idle_s=301;
+        sleep_s=0; auto_power_off_s=300; asleep=false; shutdown=cancels=0; idle_s=301;
         check_sleep(); assert(powered_off==5 && shutdown==1);
 
         /* Activity blockers: call, mic capture, active turn, reply audio, queued voice notes,
          * held talk button, and Sleep-when-charged hold all prevent auto power-off and
          * require a full auto_power_off_s after ending. */
         clock_us += 400000000LL;
-        sleep_s=120; auto_power_off_s=300; asleep=true; idle_s=500; shutdown=0;
+        sleep_s=120; auto_power_off_s=300; asleep=true; idle_s=500; shutdown=cancels=0;
         call=true; check_sleep(); assert(powered_off==5); call=false;
         check_sleep(); assert(powered_off==5);   /* just ended call: must wait full 300 s */
         clock_us += 301000000LL;
@@ -919,7 +919,7 @@ int main(int argc,char **argv) {
         idle_s=500;
         check_sleep(); assert(powered_off==6 && shutdown==1);
         /* Sleep when charged: Never on USB + charged blocks auto power-off too. */
-        clock_us += 400000000LL; shutdown=0;
+        clock_us += 400000000LL; shutdown=cancels=0;
         muse_board=&done_board; on_battery=false; sleep_when_charged=false;
         reading(false,50,false); reading(true,100,true); asleep=true;
         check_sleep(); assert(muse_input_charged_hold() && powered_off==6);

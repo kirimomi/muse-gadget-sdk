@@ -2437,7 +2437,7 @@ class MuseTtsCoreTest(unittest.TestCase):
         (d / "settings_harness.c").write_text(SETTINGS_HARNESS)
         cls.settings_exe = d / "settings_harness"
         subprocess.run(
-            cc + ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", *san,
+            cc + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", *san,
                   "-I", str(inc), "-I", str(ROOT / "tests"), "-I", str(MUSE),
                   str(d / "settings_harness.c"), str(MUSE / "muse_tts_core.c"),
                   "-o", str(cls.settings_exe)],
