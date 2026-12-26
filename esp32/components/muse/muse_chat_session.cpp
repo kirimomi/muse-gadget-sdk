@@ -95,7 +95,7 @@ extern "C" {
 #include "muse_resend.h"
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
-#include "muse_tts.h"
+#include "muse_cloud_tts.h"
 #endif
 
 #include "noise_device_key_attestation.h"
@@ -1379,7 +1379,7 @@ static void turn_finish(void)
     s_turn.tts_msg = -1;
     s_turn.silent = false;
 #if CONFIG_MUSE_GEMINI_TTS
-    muse_tts_cancel();
+    muse_cloud_tts_cancel();
     s_turn.tts_gemini = false;
 #endif
     s_turn.mp3_len = 0;
@@ -2674,7 +2674,7 @@ static void start_tts(void)
         if (can_speak) {
             const char *text = s_turn.texts + i * TEXT_MAX;
             size_t tlen = CAPTION_LEN(text);
-            if (tlen > 0 && muse_tts_start(text, tlen)) {
+            if (tlen > 0 && muse_cloud_tts_start(text, tlen)) {
                 m.pcm_start = s_turn.pcm_out;
                 m.pcm_frames = 0;
                 m.tts = TTS_ACTIVE;
@@ -2804,12 +2804,12 @@ static void decode_gemini_tts(void)
 {
     /* Read status before draining: once the worker reports DONE, no more PCM
      * will be queued for this job, so draining until empty is complete. */
-    muse_tts_status_t st = muse_tts_status();
+    muse_cloud_tts_status_t st = muse_cloud_tts_status();
     enum { IN_CHUNK = 256, OUT_ROOM = 520 };
     bool drained = false;
     while (xStreamBufferSpacesAvailable(s_out) >= OUT_ROOM * sizeof(int16_t)) {
         int rate = 0;
-        size_t samples = muse_tts_read_pcm(s_pcm, IN_CHUNK, &rate);
+        size_t samples = muse_cloud_tts_read_pcm(s_pcm, IN_CHUNK, &rate);
         if (!samples) {
             drained = true;
             break;
@@ -2837,12 +2837,12 @@ static void decode_gemini_tts(void)
         }
         s_turn.pcm_out += n;
     }
-    if (st == MUSE_TTS_RUNNING || !drained) {
+    if (st == MUSE_CLOUD_TTS_RUNNING || !drained) {
         return;
     }
     msg_t &m = s_turn.msgs[s_turn.tts_msg];
     s_turn.tts_gemini = false;
-    if (st == MUSE_TTS_DONE_ERROR) {
+    if (st == MUSE_CLOUD_TTS_DONE_ERROR) {
         size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + s_turn.tts_msg * TEXT_MAX) : m.len;
         if (s_turn.pcm_out == m.pcm_start) {
             /* TTS failed before any audio played: fall back cleanly to reading-pace captions. */
@@ -2851,7 +2851,7 @@ static void decode_gemini_tts(void)
             ESP_LOGW(TAG, "TTS failed for %s; falling back to text captions", m.id);
             return;
         }
-        size_t spoken = muse_tts_spoken_bytes();
+        size_t spoken = muse_cloud_tts_spoken_bytes();
         if (spoken < shown) {
             /* A later chunk failed after earlier chunks played: pace the unspoken remainder
              * silently so the user can finish reading the rest of the reply on screen. */
@@ -3658,7 +3658,7 @@ extern "C" void muse_hatch_start(void)
         }
     } else {
 #if CONFIG_MUSE_GEMINI_TTS
-        muse_tts_init();   /* replies stay text-only if TTS init fails */
+        muse_cloud_tts_init();   /* replies stay text-only if TTS init fails */
 #endif
     }
 }

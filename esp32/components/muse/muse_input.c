@@ -72,7 +72,7 @@
 #include "muse_video.h"
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
-#include "muse_tts.h"
+#include "muse_cloud_tts.h"
 #endif
 #include "muse_mem.h"
 #include "muse_motion.h"
@@ -110,7 +110,7 @@
 #include "muse_video.h"
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
-#include "muse_tts.h"
+#include "muse_cloud_tts.h"
 #endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
 #include "muse_review.h"
@@ -1305,7 +1305,7 @@ static bool update_wifi_nap(TickType_t now, bool paused)
         ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
 #if CONFIG_MUSE_GEMINI_TTS
         if (nap) {
-            muse_tts_close_idle();
+            muse_cloud_tts_close_idle();
         }
 #endif
         muse_wifi_nap(nap);

@@ -43,7 +43,7 @@
 #endif
 #include "muse_settings.h"
 #if CONFIG_MUSE_GEMINI_TTS
-#include "muse_tts.h"
+#include "muse_cloud_tts.h"
 #endif
 #include "muse_motion.h"
 #include "muse_state.h"
@@ -1360,7 +1360,7 @@ static void set_resting(bool rest)
     }
 #if CONFIG_MUSE_GEMINI_TTS
     if (rest) {
-        muse_tts_close_idle();
+        muse_cloud_tts_close_idle();
     }
 #endif
     AT("voice session rest");

@@ -429,7 +429,7 @@ esp_err_t muse_settings_init(void)
              "network saved by Link", s.ble_on ? "on" : "off", s.token[0] ? "token set" : "no token");
 #if CONFIG_MUSE_GEMINI_TTS
     ESP_LOGI(TAG, "tts provider %s (+%u dB); gemini: %s (%s, %s); cartesia: %s (%s, %s, idle %us); elevenlabs: %s (%s, %s)",
-             muse_settings_tts_provider_name((muse_tts_provider_t)s.tts_provider), (unsigned)s.tts_gain_db,
+             muse_settings_tts_provider_name((muse_cloud_tts_provider_t)s.tts_provider), (unsigned)s.tts_gain_db,
              s.gemini_key[0] ? "key set" : "no key", s.tts_voice, s.tts_model,
              s.cartesia_key[0] ? "key set" : "no key", s.cartesia_voice, s.cartesia_model, (unsigned)s.cartesia_idle_s,
              s.elevenlabs_key[0] ? "key set" : "no key", s.elevenlabs_voice, s.elevenlabs_model);
@@ -1199,7 +1199,7 @@ static esp_err_t set_tts_ident_field(const char *nvs_key, const char *label,
     return err;
 }
 
-const char *muse_settings_tts_provider_name(muse_tts_provider_t provider)
+const char *muse_settings_tts_provider_name(muse_cloud_tts_provider_t provider)
 {
     switch (provider) {
     case MUSE_TTS_PROVIDER_CARTESIA:
@@ -1212,7 +1212,7 @@ const char *muse_settings_tts_provider_name(muse_tts_provider_t provider)
     }
 }
 
-muse_tts_provider_t muse_settings_tts_provider(void)
+muse_cloud_tts_provider_t muse_settings_tts_provider(void)
 {
     uint8_t p;
     if (s_lock) {
@@ -1229,7 +1229,7 @@ muse_tts_provider_t muse_settings_tts_provider(void)
     return MUSE_TTS_PROVIDER_GEMINI;
 }
 
-esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t provider)
+esp_err_t muse_settings_set_tts_provider(muse_cloud_tts_provider_t provider)
 {
     if (provider != MUSE_TTS_PROVIDER_GEMINI &&
         provider != MUSE_TTS_PROVIDER_CARTESIA &&

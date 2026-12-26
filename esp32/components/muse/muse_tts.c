@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "muse_tts.h"
+#include "muse_cloud_tts.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1342,7 +1342,7 @@ static void tts_worker_task(void *arg)
             continue;
         }
 
-        muse_tts_provider_t provider = muse_settings_tts_provider();
+        muse_cloud_tts_provider_t provider = muse_settings_tts_provider();
 
         /* Consumer only reads s_pcm_sb when s_stream_gen == s_active_gen, so
          * resetting here before publishing s_stream_gen has no concurrent reader. */
@@ -1374,7 +1374,7 @@ static void tts_worker_task(void *arg)
     }
 }
 
-bool muse_tts_init(void)
+bool muse_cloud_tts_init(void)
 {
     if (s_task) {
         return true;
@@ -1413,9 +1413,9 @@ bool muse_tts_init(void)
     return true;
 }
 
-bool muse_tts_start(const char *text, size_t len)
+bool muse_cloud_tts_start(const char *text, size_t len)
 {
-    if (!text || !len || !muse_tts_init()) {
+    if (!text || !len || !muse_cloud_tts_init()) {
         return false;
     }
     size_t copy = len < TTS_TEXT_MAX - 1 ? len : utf8_whole_chars(text, TTS_TEXT_MAX - 1);
@@ -1443,7 +1443,7 @@ bool muse_tts_start(const char *text, size_t len)
     return true;
 }
 
-size_t muse_tts_read_pcm(int16_t *out, size_t max_samples, int *rate_hz)
+size_t muse_cloud_tts_read_pcm(int16_t *out, size_t max_samples, int *rate_hz)
 {
     uint32_t gen = (uint32_t)atomic_load(&s_active_gen);
     if (!gen || !out || !max_samples || !s_pcm_sb) {
@@ -1462,19 +1462,19 @@ size_t muse_tts_read_pcm(int16_t *out, size_t max_samples, int *rate_hz)
     return got;
 }
 
-muse_tts_status_t muse_tts_status(void)
+muse_cloud_tts_status_t muse_cloud_tts_status(void)
 {
     uint32_t gen = (uint32_t)atomic_load(&s_active_gen);
     if (!gen) {
-        return MUSE_TTS_IDLE;
+        return MUSE_CLOUD_TTS_IDLE;
     }
     if ((uint32_t)atomic_load(&s_done_gen) == gen) {
-        return atomic_load(&s_done_ok) ? MUSE_TTS_DONE_OK : MUSE_TTS_DONE_ERROR;
+        return atomic_load(&s_done_ok) ? MUSE_CLOUD_TTS_DONE_OK : MUSE_CLOUD_TTS_DONE_ERROR;
     }
-    return MUSE_TTS_RUNNING;
+    return MUSE_CLOUD_TTS_RUNNING;
 }
 
-size_t muse_tts_spoken_bytes(void)
+size_t muse_cloud_tts_spoken_bytes(void)
 {
     uint32_t gen = (uint32_t)atomic_load(&s_active_gen);
     if (!gen || (uint32_t)atomic_load(&s_stream_gen) != gen) {
@@ -1483,7 +1483,7 @@ size_t muse_tts_spoken_bytes(void)
     return atomic_load(&s_spoken_bytes);
 }
 
-void muse_tts_cancel(void)
+void muse_cloud_tts_cancel(void)
 {
     uint32_t gen = (uint32_t)atomic_fetch_add(&s_job_gen, 1) + 1;
     if (!gen) {
@@ -1492,7 +1492,7 @@ void muse_tts_cancel(void)
     atomic_store(&s_active_gen, 0);
 }
 
-void muse_tts_close_idle(void)
+void muse_cloud_tts_close_idle(void)
 {
     if (!s_task) {
         return;

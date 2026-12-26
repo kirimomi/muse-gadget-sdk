@@ -377,7 +377,7 @@ static void run_command(char *cmd, muse_line_origin_t origin)
 #endif
 #if CONFIG_MUSE_GEMINI_TTS
     } else if (!strcmp(cmd, "tts.provider")) {
-        muse_tts_provider_t prov = MUSE_TTS_PROVIDER_GEMINI;
+        muse_cloud_tts_provider_t prov = MUSE_TTS_PROVIDER_GEMINI;
         bool valid = true;
         if (!strcmp(v, "gemini") || !strcmp(v, "Gemini") || !strcmp(v, "GEMINI")) {
             prov = MUSE_TTS_PROVIDER_GEMINI;

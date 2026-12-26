@@ -285,13 +285,13 @@ typedef enum {
     MUSE_TTS_PROVIDER_GEMINI = 0,
     MUSE_TTS_PROVIDER_CARTESIA = 1,
     MUSE_TTS_PROVIDER_ELEVENLABS = 2,
-} muse_tts_provider_t;
+} muse_cloud_tts_provider_t;
 
 /* TTS settings (CONFIG_MUSE_GEMINI_TTS): kept in RAM for PSRAM-stack
  * callers and persisted in NVS under MUSE_SETTINGS_NS (wiped on owner change). */
-muse_tts_provider_t muse_settings_tts_provider(void);
-const char *muse_settings_tts_provider_name(muse_tts_provider_t provider);
-esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t provider);
+muse_cloud_tts_provider_t muse_settings_tts_provider(void);
+const char *muse_settings_tts_provider_name(muse_cloud_tts_provider_t provider);
+esp_err_t muse_settings_set_tts_provider(muse_cloud_tts_provider_t provider);
 int muse_settings_tts_gain_db(void);     /* dB, MUSE_TTS_GAIN_MIN..MUSE_TTS_GAIN_MAX */
 esp_err_t muse_settings_set_tts_gain_db(int db);
 /* True if the currently selected TTS provider has an API key configured. */

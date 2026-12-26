@@ -1916,7 +1916,7 @@ static void tick_elevenlabs_voice(void);
 static void build_elevenlabs_voice_page(lv_obj_t *tile);
 static const page_t ELEVENLABS_VOICE = { &s_elevenlabs_voice_p, build_elevenlabs_voice_page, &SOUND };
 
-static const char *tts_provider_label(muse_tts_provider_t provider)
+static const char *tts_provider_label(muse_cloud_tts_provider_t provider)
 {
     switch (provider) {
     case MUSE_TTS_PROVIDER_CARTESIA:
@@ -1932,8 +1932,8 @@ static const char *tts_provider_label(muse_tts_provider_t provider)
 static void on_tts_provider(lv_event_t *e)
 {
     (void)e;
-    muse_tts_provider_t cur = muse_settings_tts_provider();
-    muse_tts_provider_t next;
+    muse_cloud_tts_provider_t cur = muse_settings_tts_provider();
+    muse_cloud_tts_provider_t next;
     if (cur == MUSE_TTS_PROVIDER_GEMINI) {
         next = MUSE_TTS_PROVIDER_CARTESIA;
     } else if (cur == MUSE_TTS_PROVIDER_CARTESIA) {

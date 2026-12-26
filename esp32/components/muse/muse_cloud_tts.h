@@ -36,43 +36,43 @@ extern "C" {
  * responsive to WebSocket keepalives and barge-in cancellations. Decoded mono
  * PCM16 streams out via a PSRAM stream buffer for playback at speaker volume.
  *
- * All functions except muse_tts_init() are called from muse_chat_session's task.
+ * All functions except muse_cloud_tts_init() are called from muse_chat_session's task.
  */
 
 typedef enum {
-    MUSE_TTS_IDLE = 0,
-    MUSE_TTS_RUNNING,
-    MUSE_TTS_DONE_OK,
-    MUSE_TTS_DONE_ERROR,
-} muse_tts_status_t;
+    MUSE_CLOUD_TTS_IDLE = 0,
+    MUSE_CLOUD_TTS_RUNNING,
+    MUSE_CLOUD_TTS_DONE_OK,
+    MUSE_CLOUD_TTS_DONE_ERROR,
+} muse_cloud_tts_status_t;
 
 /* Creates the worker task and PSRAM buffers (idempotent). */
-bool muse_tts_init(void);
+bool muse_cloud_tts_init(void);
 
 /* Starts streaming TTS for UTF-8 `text` (`len` bytes). Cancels any prior job.
  * Returns false if the worker isn't initialized or `text` is empty. */
-bool muse_tts_start(const char *text, size_t len);
+bool muse_cloud_tts_start(const char *text, size_t len);
 
 /* Non-blocking read of decoded mono PCM16 samples for the active job, with the
  * configured playback gain and soft clipping applied.
  * Sets *rate_hz to the audio sample rate (e.g. 24000). Returns samples read. */
-size_t muse_tts_read_pcm(int16_t *out, size_t max_samples, int *rate_hz);
+size_t muse_cloud_tts_read_pcm(int16_t *out, size_t max_samples, int *rate_hz);
 
 /* Status of the active job. Even after DONE_OK/DONE_ERROR, call
- * muse_tts_read_pcm() until it returns 0 to drain buffered audio. */
-muse_tts_status_t muse_tts_status(void);
+ * muse_cloud_tts_read_pcm() until it returns 0 to drain buffered audio. */
+muse_cloud_tts_status_t muse_cloud_tts_status(void);
 
 /* Byte offset in the active job's input text already synthesized into PCM.
  * Used on mid-reply DONE_ERROR to pace only the unspoken remainder silently. */
-size_t muse_tts_spoken_bytes(void);
+size_t muse_cloud_tts_spoken_bytes(void);
 
 /* Immediately cancels any active TTS request. */
-void muse_tts_cancel(void);
+void muse_cloud_tts_cancel(void);
 
 /* Closes any idle persistent TTS connection (e.g. Cartesia WebSocket) on the
  * worker task so light sleep / Wi-Fi nap don't keep polling a dead socket.
  * Thread-safe; no-op while a job is active or no worker exists. */
-void muse_tts_close_idle(void);
+void muse_cloud_tts_close_idle(void);
 
 #ifdef __cplusplus
 }

@@ -709,7 +709,7 @@ int main(void)
     /* Active provider determines tts_configured() */
     assert(muse_settings_set_gemini_key("AI" "za" "0" "00000000000000000000000000000000") == ESP_OK);
     assert(muse_settings_tts_configured());
-    assert(muse_settings_set_tts_provider((muse_tts_provider_t)99) == ESP_ERR_INVALID_ARG);
+    assert(muse_settings_set_tts_provider((muse_cloud_tts_provider_t)99) == ESP_ERR_INVALID_ARG);
     assert(muse_settings_set_tts_provider(MUSE_TTS_PROVIDER_CARTESIA) == ESP_OK);
     assert(muse_settings_tts_provider() == MUSE_TTS_PROVIDER_CARTESIA);
     assert(!muse_settings_tts_configured());  /* Cartesia selected, but Cartesia key not set */
@@ -1470,7 +1470,7 @@ static char s_stub_ekey[MUSE_ELEVENLABS_KEY_MAX + 1];
 static char s_stub_evoice[MUSE_ELEVENLABS_VOICE_MAX + 1] = "Morioki";
 static char s_stub_emodel[MUSE_TTS_MODEL_MAX + 1] = "eleven_flash_v2_5";
 
-muse_tts_provider_t muse_settings_tts_provider(void) { return (muse_tts_provider_t)atomic_load(&s_stub_provider); }
+muse_cloud_tts_provider_t muse_settings_tts_provider(void) { return (muse_cloud_tts_provider_t)atomic_load(&s_stub_provider); }
 int muse_settings_tts_gain_db(void) { return atomic_load(&s_stub_gain_db); }
 void muse_settings_gemini_key(char out[MUSE_GEMINI_KEY_MAX + 1]) { strcpy(out, "dummy-" "gemini-" "key"); }
 void muse_settings_tts_voice(char out[MUSE_TTS_VOICE_MAX + 1]) { strcpy(out, "Kore"); }
@@ -1729,18 +1729,18 @@ static void set_sse_pcm_resp(int idx, const char *b64_pcm) {
     r->body_len = (size_t)n;
 }
 
-static size_t drain_until_done_rate(int16_t *dst, size_t cap, muse_tts_status_t *out_st, int expected_rate) {
+static size_t drain_until_done_rate(int16_t *dst, size_t cap, muse_cloud_tts_status_t *out_st, int expected_rate) {
     size_t total = 0;
     for (int iter = 0; iter < 5000; iter++) {
-        muse_tts_status_t st = muse_tts_status();
+        muse_cloud_tts_status_t st = muse_cloud_tts_status();
         int rate = 0;
         size_t got = 0;
-        while ((got = muse_tts_read_pcm(dst + total, cap - total, &rate)) > 0) {
+        while ((got = muse_cloud_tts_read_pcm(dst + total, cap - total, &rate)) > 0) {
             assert(rate == expected_rate);
             total += got;
             assert(total <= cap);
         }
-        if (st != MUSE_TTS_RUNNING) {
+        if (st != MUSE_CLOUD_TTS_RUNNING) {
             *out_st = st;
             return total;
         }
@@ -1750,7 +1750,7 @@ static size_t drain_until_done_rate(int16_t *dst, size_t cap, muse_tts_status_t 
     return 0;
 }
 
-static size_t drain_until_done(int16_t *dst, size_t cap, muse_tts_status_t *out_st) {
+static size_t drain_until_done(int16_t *dst, size_t cap, muse_cloud_tts_status_t *out_st) {
     return drain_until_done_rate(dst, cap, out_st, 24000);
 }
 
@@ -1779,7 +1779,7 @@ int main(int argc, char **argv) {
     size_t chunk_samples = (size_t)strtoul(argv[4], NULL, 10);
     const char *b64_gain = argv[5];
 
-    assert(muse_tts_init());
+    assert(muse_cloud_tts_init());
 
     /* 3-chunk Japanese reply */
     const char *reply =
@@ -1801,19 +1801,19 @@ int main(int argc, char **argv) {
     set_sse_pcm_resp(2, b64_2);
     s_resps[1].wait_gate = true;  /* Block chunk 1 until consumer has read chunk 0 PCM! */
 
-    assert(muse_tts_start(reply, reply_len));
+    assert(muse_cloud_tts_start(reply, reply_len));
 
     /* Wait until consumer receives chunk 0 PCM while chunk 1 is still blocked at gate. */
     int16_t buf[1024];
     size_t read0 = 0;
     for (int iter = 0; iter < 1000 && read0 < chunk_samples; iter++) {
         int rate = 0;
-        read0 += muse_tts_read_pcm(buf + read0, chunk_samples - read0, &rate);
+        read0 += muse_cloud_tts_read_pcm(buf + read0, chunk_samples - read0, &rate);
         if (read0 < chunk_samples) vTaskDelay(2);
     }
     assert(read0 == chunk_samples);
-    assert(muse_tts_status() == MUSE_TTS_RUNNING);
-    assert(muse_tts_spoken_bytes() == c0_cur);
+    assert(muse_cloud_tts_status() == MUSE_CLOUD_TTS_RUNNING);
+    assert(muse_cloud_tts_spoken_bytes() == c0_cur);
 
     /* Verify worker already entered chunk 1 while we read chunk 0, then release gate. */
     pthread_mutex_lock(&s_mock_mu);
@@ -1824,11 +1824,11 @@ int main(int argc, char **argv) {
     pthread_cond_broadcast(&s_mock_cv);
     pthread_mutex_unlock(&s_mock_mu);
 
-    muse_tts_status_t st = MUSE_TTS_IDLE;
+    muse_cloud_tts_status_t st = MUSE_CLOUD_TTS_IDLE;
     size_t read_rest = drain_until_done(buf + read0, 1024 - read0, &st);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(read0 + read_rest == chunk_samples * 3);
-    assert(muse_tts_spoken_bytes() == reply_len);
+    assert(muse_cloud_tts_spoken_bytes() == reply_len);
     assert(s_req_count == 3);
     assert(s_open_calls == 3);  /* keep-alive reused cleanly, no extra retries */
     assert(strstr(s_req_bodies[0], "はい、わかりました。") != NULL);
@@ -1844,9 +1844,9 @@ int main(int argc, char **argv) {
     s_resps[1].fail_headers_zero_once = true;
     s_resps[2].fail_open_once = true;
 
-    assert(muse_tts_start(reply, reply_len));
+    assert(muse_cloud_tts_start(reply, reply_len));
     size_t got2 = drain_until_done(buf, 1024, &st);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(got2 == chunk_samples * 3);
     assert(s_req_count == 3);
     assert(s_open_calls == 5);  /* 3 chunks + 2 stale-conn retries */
@@ -1861,11 +1861,11 @@ int main(int argc, char **argv) {
     s_resps[1].complete = true;
     set_sse_pcm_resp(2, b64_2);
 
-    assert(muse_tts_start(reply, reply_len));
+    assert(muse_cloud_tts_start(reply, reply_len));
     size_t got3 = drain_until_done(buf, 1024, &st);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got3 == chunk_samples);          /* chunk 0 audio was still delivered */
-    assert(muse_tts_spoken_bytes() == c0_cur); /* exact byte offset for silent remainder */
+    assert(muse_cloud_tts_spoken_bytes() == c0_cur); /* exact byte offset for silent remainder */
     assert(s_req_count == 2);               /* chunk 2 was NOT requested */
 
     /* ---- Test 4: First-chunk error (chunk 0 HTTP 403) -> 0 audio, 0 spoken bytes ---- */
@@ -1876,11 +1876,11 @@ int main(int argc, char **argv) {
     s_resps[0].complete = true;
     set_sse_pcm_resp(1, b64_1);
 
-    assert(muse_tts_start(reply, reply_len));
+    assert(muse_cloud_tts_start(reply, reply_len));
     size_t got4 = drain_until_done(buf, 1024, &st);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got4 == 0);
-    assert(muse_tts_spoken_bytes() == 0);
+    assert(muse_cloud_tts_spoken_bytes() == 0);
     assert(s_req_count == 1);               /* chunk 1 was NOT requested */
 
     /* ---- Test 5: Talk button barge-in / cancel while chunk 1 is streaming ---- */
@@ -1890,7 +1890,7 @@ int main(int argc, char **argv) {
     s_resps[1].block_on_read = true;
     set_sse_pcm_resp(2, b64_2);
 
-    assert(muse_tts_start(reply, reply_len));
+    assert(muse_cloud_tts_start(reply, reply_len));
     /* Wait until chunk 1 enters read loop, then cancel immediately. */
     pthread_mutex_lock(&s_mock_mu);
     while (!s_chunk1_entered) {
@@ -1898,10 +1898,10 @@ int main(int argc, char **argv) {
     }
     pthread_mutex_unlock(&s_mock_mu);
 
-    muse_tts_cancel();
-    assert(muse_tts_status() == MUSE_TTS_IDLE);
-    assert(muse_tts_read_pcm(buf, 64, NULL) == 0);
-    assert(muse_tts_spoken_bytes() == 0);
+    muse_cloud_tts_cancel();
+    assert(muse_cloud_tts_status() == MUSE_CLOUD_TTS_IDLE);
+    assert(muse_cloud_tts_read_pcm(buf, 64, NULL) == 0);
+    assert(muse_cloud_tts_spoken_bytes() == 0);
 
     /* Wait briefly for worker to unwind, then verify a fresh job works cleanly. */
     vTaskDelay(30);
@@ -1910,16 +1910,16 @@ int main(int argc, char **argv) {
     reset_mock(1);
     set_sse_pcm_resp(0, b64_0);
     const char *short_reply = "了解しました。";
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got5 = drain_until_done(buf, 1024, &st);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(got5 == chunk_samples);
-    assert(muse_tts_spoken_bytes() == strlen(short_reply));
+    assert(muse_cloud_tts_spoken_bytes() == strlen(short_reply));
 
     /* ---- Test 6: Whitespace-only input rejected before waking worker ---- */
     reset_mock(1);
     const char *ws = "  \n\t\xe3\x80\x80 \r\n";
-    assert(!muse_tts_start(ws, strlen(ws)));
+    assert(!muse_cloud_tts_start(ws, strlen(ws)));
     assert(s_req_count == 0);
 
     /* ---- Test 7: Cartesia WS multi-chunk streaming, fragmented frame + server Ping/Pong ---- */
@@ -1938,11 +1938,11 @@ int main(int argc, char **argv) {
     s_ws_fragment_chunk = true;
     s_ws_send_ping_first = true;
 
-    assert(muse_tts_start(reply, reply_len));
+    assert(muse_cloud_tts_start(reply, reply_len));
     size_t got7 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(got7 == chunk_samples * 3);
-    assert(muse_tts_spoken_bytes() == reply_len);
+    assert(muse_cloud_tts_spoken_bytes() == reply_len);
     assert(s_ws_connect_calls == 1);
     assert(s_ws_destroy_calls == 0);   /* persistent WS stays open! */
     assert(s_ws_req_count == 3);
@@ -1955,9 +1955,9 @@ int main(int argc, char **argv) {
 
     /* ---- Test 8: Persistent WS reused on second reply (0 extra connects) ---- */
     reset_ws_mock();
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got8 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(got8 == chunk_samples);
     assert(s_ws_connect_calls == 1);   /* STILL 1: zero reconnect latency! */
     assert(s_ws_destroy_calls == 0);
@@ -1965,9 +1965,9 @@ int main(int argc, char **argv) {
     /* ---- Test 9: Stale persistent WS closes on write/read -> reconnects fresh once ---- */
     reset_ws_mock();
     s_ws_stale_close_once = true;
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got9 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(got9 == chunk_samples);
     assert(s_ws_connect_calls == 2);   /* 1 fresh reconnect */
     assert(s_ws_destroy_calls == 1);
@@ -1975,11 +1975,11 @@ int main(int argc, char **argv) {
     /* ---- Test 10: Cartesia API error -> DONE_ERROR, 0 samples, closes WS ---- */
     reset_ws_mock();
     s_ws_error_mode = true;
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got10 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got10 == 0);
-    assert(muse_tts_spoken_bytes() == 0);
+    assert(muse_cloud_tts_spoken_bytes() == 0);
     assert(s_ws_destroy_calls == 2);
 
     /* ---- Test 11: Empty Cartesia API key -> DONE_ERROR without connecting ---- */
@@ -1989,9 +1989,9 @@ int main(int argc, char **argv) {
     atomic_fetch_add(&s_stub_ckey_gen, 1);
     pthread_mutex_unlock(&s_ws_mu);
     int connects_before = s_ws_connect_calls;
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got11 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got11 == 0);
     assert(s_ws_connect_calls == connects_before);
 
@@ -2002,22 +2002,22 @@ int main(int argc, char **argv) {
     atomic_fetch_add(&s_stub_ckey_gen, 1);
     s_ws_block_on_req = true;
     pthread_mutex_unlock(&s_ws_mu);
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     pthread_mutex_lock(&s_ws_mu);
     while (!s_ws_blocked_entered) {
         pthread_cond_wait(&s_ws_cv, &s_ws_mu);
     }
     pthread_mutex_unlock(&s_ws_mu);
-    muse_tts_cancel();
-    assert(muse_tts_status() == MUSE_TTS_IDLE);
+    muse_cloud_tts_cancel();
+    assert(muse_cloud_tts_status() == MUSE_CLOUD_TTS_IDLE);
     vTaskDelay(30);
     assert(s_ws_cancel_count == 1);
 
     /* Fresh Cartesia job after cancel works and leaves WS open */
     reset_ws_mock();
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got12 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(got12 == chunk_samples);
     int destroys_before_switch = s_ws_destroy_calls;
 
@@ -2025,9 +2025,9 @@ int main(int argc, char **argv) {
     atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_GEMINI);
     reset_mock(1);
     set_sse_pcm_resp(0, b64_0);
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got13 = drain_until_done(buf, 1024, &st);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(got13 == chunk_samples);
     assert(s_ws_destroy_calls == destroys_before_switch + 1);
 
@@ -2046,11 +2046,11 @@ int main(int argc, char **argv) {
     s_ws_fragment_chunk = true;
     s_ws_send_ping_first = true;
 
-    assert(muse_tts_start(reply, reply_len));
+    assert(muse_cloud_tts_start(reply, reply_len));
     size_t got14 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(got14 == chunk_samples * 3);
-    assert(muse_tts_spoken_bytes() == reply_len);
+    assert(muse_cloud_tts_spoken_bytes() == reply_len);
     assert(s_ws_connect_calls == 1);
     assert(s_ws_destroy_calls == 1);   /* closed cleanly after stream completes */
     assert(strcmp(s_ws_last_host, "api.elevenlabs.io") == 0);
@@ -2071,29 +2071,29 @@ int main(int argc, char **argv) {
     /* ---- Test 15: ElevenLabs HTTP 401 upgrade rejection -> DONE_ERROR, 0 samples ---- */
     reset_ws_mock();
     s_ws_upgrade_status = 401;
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got15 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got15 == 0);
-    assert(muse_tts_spoken_bytes() == 0);
+    assert(muse_cloud_tts_spoken_bytes() == 0);
 
     /* ---- Test 16: ElevenLabs in-band JSON error (e.g. 402 library voice on Free) ---- */
     reset_ws_mock();
     s_ws_error_mode = true;
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got16 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got16 == 0);
-    assert(muse_tts_spoken_bytes() == 0);
+    assert(muse_cloud_tts_spoken_bytes() == 0);
 
     /* ---- Test 17: ElevenLabs abnormal WS close (1008 model_not_found) -> DONE_ERROR ---- */
     reset_ws_mock();
     s_ws_close_code = 1008;
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got17 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got17 == 0);
-    assert(muse_tts_spoken_bytes() == 0);
+    assert(muse_cloud_tts_spoken_bytes() == 0);
 
     /* ---- Test 18: Empty ElevenLabs API key -> DONE_ERROR without connecting ---- */
     reset_ws_mock();
@@ -2101,9 +2101,9 @@ int main(int argc, char **argv) {
     s_stub_ekey[0] = '\0';
     pthread_mutex_unlock(&s_ws_mu);
     int el_connects_before = s_ws_connect_calls;
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got18 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got18 == 0);
     assert(s_ws_connect_calls == el_connects_before);
 
@@ -2114,35 +2114,35 @@ int main(int argc, char **argv) {
     s_ws_script_n = 1;
     s_ws_block_on_req = true;
     pthread_mutex_unlock(&s_ws_mu);
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     pthread_mutex_lock(&s_ws_mu);
     while (!s_ws_blocked_entered) {
         pthread_cond_wait(&s_ws_cv, &s_ws_mu);
     }
     pthread_mutex_unlock(&s_ws_mu);
-    muse_tts_cancel();
-    assert(muse_tts_status() == MUSE_TTS_IDLE);
+    muse_cloud_tts_cancel();
+    assert(muse_cloud_tts_status() == MUSE_CLOUD_TTS_IDLE);
     vTaskDelay(30);
 
     reset_ws_mock();
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got19 = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(got19 == chunk_samples);
 
     /* ---- Test 20: Switching Cartesia -> ElevenLabs closes persistent Cartesia WS ---- */
     atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_CARTESIA);
     reset_ws_mock();
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got20a = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_OK && got20a == chunk_samples);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK && got20a == chunk_samples);
     int destroys_before_el = s_ws_destroy_calls;
 
     atomic_store(&s_stub_provider, MUSE_TTS_PROVIDER_ELEVENLABS);
     reset_ws_mock();
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got20b = drain_until_done_rate(buf, 1024, &st, 16000);
-    assert(st == MUSE_TTS_DONE_OK && got20b == chunk_samples);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK && got20b == chunk_samples);
     /* +1 for closing persistent Cartesia WS, +1 for closing ElevenLabs WS after done */
     assert(s_ws_destroy_calls == destroys_before_el + 2);
 
@@ -2151,7 +2151,7 @@ int main(int argc, char **argv) {
         0, 1000, -1000, 10000, -10000, 20000, 32767, -32768
     };
     const int gain_levels[3] = { 0, 6, 12 };
-    const muse_tts_provider_t providers[3] = {
+    const muse_cloud_tts_provider_t providers[3] = {
         MUSE_TTS_PROVIDER_GEMINI,
         MUSE_TTS_PROVIDER_CARTESIA,
         MUSE_TTS_PROVIDER_ELEVENLABS,
@@ -2177,10 +2177,10 @@ int main(int argc, char **argv) {
                 pthread_mutex_unlock(&s_ws_mu);
                 reset_ws_mock();
             }
-            assert(muse_tts_start(short_reply, strlen(short_reply)));
+            assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
             int16_t got_buf[32];
             size_t got_n = drain_until_done_rate(got_buf, 32, &st, expected_rates[pi]);
-            assert(st == MUSE_TTS_DONE_OK);
+            assert(st == MUSE_CLOUD_TTS_DONE_OK);
             assert(got_n == 8);
             assert(memcmp(got_buf, expected, sizeof(expected)) == 0);
             if (db == 0) {
@@ -2228,11 +2228,11 @@ int main(int argc, char **argv) {
         r->body_len = (size_t)(n1 + n2);
     }
 
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t sse_read0 = 0;
     for (int iter = 0; iter < 1000 && sse_read0 < chunk_samples; iter++) {
         int rate = 0;
-        size_t got = muse_tts_read_pcm(buf + sse_read0, chunk_samples - sse_read0, &rate);
+        size_t got = muse_cloud_tts_read_pcm(buf + sse_read0, chunk_samples - sse_read0, &rate);
         if (got > 0) {
             assert(rate == 24000);
             sse_read0 += got;
@@ -2243,7 +2243,7 @@ int main(int argc, char **argv) {
     /* SSE event #1's PCM is already decoded & readable while SSE events #2/#3 are still blocked! */
     assert(sse_read0 == chunk_samples);
     assert(buf[0] == 100 && buf[chunk_samples - 1] == (int16_t)(100 + chunk_samples - 1));
-    assert(muse_tts_status() == MUSE_TTS_RUNNING);
+    assert(muse_cloud_tts_status() == MUSE_CLOUD_TTS_RUNNING);
 
     pthread_mutex_lock(&s_mock_mu);
     while (!s_sse_gate_entered) {
@@ -2260,7 +2260,7 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&s_mock_mu);
 
     size_t sse_read_rest = drain_until_done(buf + sse_read0, 1024 - sse_read0, &st);
-    assert(st == MUSE_TTS_DONE_OK);
+    assert(st == MUSE_CLOUD_TTS_DONE_OK);
     assert(sse_read0 + sse_read_rest == chunk_samples * 3);
     assert(buf[chunk_samples] == 200);
     assert(buf[chunk_samples * 2] == 300);
@@ -2284,9 +2284,9 @@ int main(int argc, char **argv) {
     set_sse_pcm_resp(1, b64_1);
     set_sse_pcm_resp(2, b64_2);
 
-    assert(muse_tts_start(reply, reply_len));
+    assert(muse_cloud_tts_start(reply, reply_len));
     size_t got23 = drain_until_done(buf, 1024, &st);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got23 == chunk_samples);  /* audio before error still played */
     assert(s_req_count == 1);        /* did not request subsequent sentence chunks */
 
@@ -2302,9 +2302,9 @@ int main(int argc, char **argv) {
         assert(n > 0 && (size_t)n < sizeof(r->body));
         r->body_len = (size_t)n;
     }
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
     size_t got24 = drain_until_done(buf, 1024, &st);
-    assert(st == MUSE_TTS_DONE_ERROR);
+    assert(st == MUSE_CLOUD_TTS_DONE_ERROR);
     assert(got24 == 0);
 
     /* ---- Test 25: Cartesia WS default 60 s idle keepalive keeps before 60 s and closes at >= 60 s ---- */
@@ -2316,8 +2316,8 @@ int main(int argc, char **argv) {
     s_ws_script_n = 1;
     pthread_mutex_unlock(&s_ws_mu);
     reset_ws_mock();
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
-    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_CLOUD_TTS_DONE_OK);
     int conn25 = s_ws_connect_calls;
     int dest25 = s_ws_destroy_calls;
 
@@ -2325,8 +2325,8 @@ int main(int argc, char **argv) {
     atomic_fetch_add(&s_time_offset_us, 50LL * 1000000LL);
     vTaskDelay(650);
     assert(s_ws_destroy_calls == dest25);
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
-    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_CLOUD_TTS_DONE_OK);
     assert(s_ws_connect_calls == conn25);
 
     /* Advance 61 s (>= 60 s): idle tick closes the WebSocket */
@@ -2339,8 +2339,8 @@ int main(int argc, char **argv) {
     /* ---- Test 26: Custom Cartesia WS idle keepalive (300 s) holds past 60 s and closes at 300 s ---- */
     atomic_store(&s_stub_cartesia_idle_s, 300);
     reset_ws_mock();
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
-    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_CLOUD_TTS_DONE_OK);
     int dest26 = s_ws_destroy_calls;
     atomic_fetch_add(&s_time_offset_us, 120LL * 1000000LL);
     vTaskDelay(650);
@@ -2356,31 +2356,31 @@ int main(int argc, char **argv) {
     reset_ws_mock();
     int conn27 = s_ws_connect_calls;
     int dest27 = s_ws_destroy_calls;
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
-    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_CLOUD_TTS_DONE_OK);
     for (int i = 0; i < 20 && s_ws_destroy_calls == dest27; i++) {
         vTaskDelay(10);
     }
     assert(s_ws_connect_calls == conn27 + 1);
     assert(s_ws_destroy_calls == dest27 + 1);
     /* Next reply opens a fresh connection and closes it again */
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
-    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_CLOUD_TTS_DONE_OK);
     for (int i = 0; i < 20 && s_ws_destroy_calls == dest27 + 1; i++) {
         vTaskDelay(10);
     }
     assert(s_ws_connect_calls == conn27 + 2);
     assert(s_ws_destroy_calls == dest27 + 2);
 
-    /* ---- Test 28: muse_tts_close_idle() (screen-off / rest) closes immediately before timeout ---- */
+    /* ---- Test 28: muse_cloud_tts_close_idle() (screen-off / rest) closes immediately before timeout ---- */
     atomic_store(&s_stub_cartesia_idle_s, 300);
     reset_ws_mock();
     int dest28 = s_ws_destroy_calls;
-    assert(muse_tts_start(short_reply, strlen(short_reply)));
-    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_TTS_DONE_OK);
+    assert(muse_cloud_tts_start(short_reply, strlen(short_reply)));
+    assert(drain_until_done_rate(buf, 1024, &st, 16000) == chunk_samples && st == MUSE_CLOUD_TTS_DONE_OK);
     vTaskDelay(20);
     assert(s_ws_destroy_calls == dest28);
-    muse_tts_close_idle();
+    muse_cloud_tts_close_idle();
     for (int i = 0; i < 20 && s_ws_destroy_calls == dest28; i++) {
         vTaskDelay(10);
     }
@@ -3151,19 +3151,19 @@ typedef enum {
     MUSE_TTS_PROVIDER_GEMINI = 0,
     MUSE_TTS_PROVIDER_CARTESIA = 1,
     MUSE_TTS_PROVIDER_ELEVENLABS = 2,
-} muse_tts_provider_t;
-static muse_tts_provider_t s_prov = MUSE_TTS_PROVIDER_CARTESIA;
+} muse_cloud_tts_provider_t;
+static muse_cloud_tts_provider_t s_prov = MUSE_TTS_PROVIDER_CARTESIA;
 static int s_gain_db = MUSE_TTS_GAIN_DEFAULT;
 static esp_err_t s_gain_save_err = ESP_OK;
 static int s_cartesia_idle_s = MUSE_CARTESIA_IDLE_DEFAULT_S;
 static esp_err_t s_idle_save_err = ESP_OK;
 static bool muse_settings_tts_configured(void) { return true; }
-static muse_tts_provider_t muse_settings_tts_provider(void) { return s_prov; }
-static const char *muse_settings_tts_provider_name(muse_tts_provider_t p) {
+static muse_cloud_tts_provider_t muse_settings_tts_provider(void) { return s_prov; }
+static const char *muse_settings_tts_provider_name(muse_cloud_tts_provider_t p) {
     return p == MUSE_TTS_PROVIDER_CARTESIA ? "cartesia" :
            p == MUSE_TTS_PROVIDER_ELEVENLABS ? "elevenlabs" : "gemini";
 }
-static esp_err_t muse_settings_set_tts_provider(muse_tts_provider_t p) { s_prov = p; return ESP_OK; }
+static esp_err_t muse_settings_set_tts_provider(muse_cloud_tts_provider_t p) { s_prov = p; return ESP_OK; }
 static int muse_settings_tts_gain_db(void) { return s_gain_db; }
 static esp_err_t muse_settings_set_tts_gain_db(int db) {
     if (s_gain_save_err != ESP_OK) return s_gain_save_err;
@@ -3293,7 +3293,7 @@ int main(void) {
     def test_screen_off_and_settings_ui_cartesia_idle(self) -> None:
         ui_src = (MUSE / "muse_ui.c").read_text()
         sleep_fn = ui_src[ui_src.index("static bool update_sleep(void)"):ui_src.index("static bool update_sleep(void)") + 1200]
-        self.assertIn("muse_tts_close_idle();", sleep_fn)
+        self.assertIn("muse_cloud_tts_close_idle();", sleep_fn)
 
         settings_ui_src = (MUSE / "muse_settings_ui.c").read_text()
         self.assertIn('"Cartesia idle"', settings_ui_src)
