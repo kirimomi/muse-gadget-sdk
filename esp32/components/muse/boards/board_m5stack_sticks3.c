@@ -454,6 +454,10 @@ static const muse_board_t s_board = {
     .read_power = read_power,
     .charged = MUSE_CHARGED_DONE,   /* the charger's CHRG through the PM1 */
     .power_off = power_off,
+    /* On USB power the gadget stays awake: the screen is kept on and
+     * auto power-off does not fire. Both apply on battery as usual. */
+    .screen_on_external_power = true,
+    .power_off_battery_only = true,
     .safe_key = safe_key,
 };
 
