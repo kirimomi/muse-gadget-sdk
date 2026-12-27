@@ -93,7 +93,7 @@ size_t camera_chat_image_head(char *out, size_t cap, const char *node_id)
 #include "freertos/semphr.h"
 #include "noise_control.h"
 
-static const char *TAG = "cam_chat";
+static const char *TAG = "link.cam_chat";
 
 typedef struct {
     SemaphoreHandle_t lock;

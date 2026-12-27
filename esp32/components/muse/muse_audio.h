@@ -50,6 +50,7 @@ void muse_audio_refresh_volume(void);
  * USB-powered operation was also observed to cut out at 100% (#27). */
 static inline int muse_audio_effective_volume(int volume, int battery_max_volume, bool usb_powered)
 {
+    (void)usb_powered; /* cap applies on USB too (#27) */
     if (volume < 0) {
         volume = 0;
     } else if (volume > 100) {
