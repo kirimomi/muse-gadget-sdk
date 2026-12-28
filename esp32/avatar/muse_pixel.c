@@ -71,18 +71,18 @@ static const scheme_t SCHEMES[MUSE_MODE_COUNT] = {
 /* THINKING while Muse works on a call (pose->working): warm and busy. */
 static const scheme_t WORKING_SCHEME = { { 0xfff4dc, 0xffcf7a, 0xffa23f, 0xc9651f }, 0xffb54d };
 
-/* Cream fur and a peach face. */
+/* Pink fur and a cream face (Nyotto palette, fork-local). */
 static const uint32_t FIXED[C_COUNT] = {
     [C_BG] = 0x000000,
     [C_OUT] = 0x3a2b22,
-    [C_OUT2] = 0x8c7560,
-    [C_BD] = 0xae987e,
-    [C_BM] = 0xcfbc9f,
-    [C_BL] = 0xe6d7bd,
-    [C_BH] = 0xf8eedc,
-    [C_SKIND] = 0xe9cba4,
-    [C_SKIN] = 0xf6dfbd,
-    [C_SKINL] = 0xfdeed6,
+    [C_OUT2] = 0xb98a97,
+    [C_BD] = 0xcf8b9d,
+    [C_BM] = 0xe7aebd,
+    [C_BL] = 0xf3cdd7,
+    [C_BH] = 0xfcebee,
+    [C_SKIND] = 0xecd3ac,
+    [C_SKIN] = 0xf7e3c0,
+    [C_SKINL] = 0xfdf3da,
     [C_IRIS] = 0x120d0b,
     [C_SHINE] = 0xffffff,
     [C_BROW] = 0x6b5444,
